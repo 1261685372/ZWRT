@@ -9491,7 +9491,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  		entry->host = zte_nppt_host_get(offload->np,
  						spec.data.eth.h_dest,
  						spec.gemport);
-@@ -2834,14 +2887,43 @@
+@@ -2840,14 +2893,43 @@
  	return zx279133_flow_setup_block(priv, dev, data, type == TC_SETUP_FT);
  }
  
@@ -9536,7 +9536,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  }
  
  static const struct zte_nppt_client_ops zx279133_offload_ops = {
-@@ -2849,6 +2931,7 @@
+@@ -2855,6 +2937,7 @@
  	.detach = zx279133_offload_detach,
  	.setup_tc = zx279133_offload_setup_tc,
  	.active = zx279133_offload_active,

@@ -433,7 +433,7 @@
  #include "zx279133-policy.h"
  
  /* Admission and the NPU cold-load key layout are enabled together by the
-@@ -3185,21 +3188,688 @@
+@@ -3191,21 +3194,688 @@
  	.resync = zx279133_offload_resync,
  };
  

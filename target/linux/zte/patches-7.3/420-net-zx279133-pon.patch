@@ -7963,7 +7963,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
  	/* Invalidate before the final read, retaining its index until settled. */
  	if (stats || retire || entry->stat_group) {
  		ret = zx279133_flow_counter_collect(offload, entry,
-@@ -2772,6 +2978,44 @@
+@@ -2778,6 +2984,44 @@
  	.notifier_call = zx279133_offload_inetaddr_event,
  };
  
@@ -8008,7 +8008,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
  static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
  {
  	struct zx279133_flow_offload *offload;
-@@ -2814,7 +3058,9 @@
+@@ -2820,7 +3064,9 @@
  	zx279133_diag_init(offload);
  	mutex_lock(&zx279133_offload_instances_lock);
  	list_add_tail(&offload->instance_node, &zx279133_offload_instances);
@@ -8018,7 +8018,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
  	return offload;
  keys:
  	rhashtable_destroy(&offload->key_flows);
-@@ -2858,7 +3104,10 @@
+@@ -2864,7 +3110,10 @@
  	unsigned int i;
  
  	WRITE_ONCE(offload->detached, true);

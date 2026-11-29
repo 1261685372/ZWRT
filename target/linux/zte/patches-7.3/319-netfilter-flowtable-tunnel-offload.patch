@@ -27,7 +27,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  };
  
  struct nf_flowtable_type {
-@@ -87,6 +89,7 @@
+@@ -91,6 +93,7 @@
  	struct list_head		list;		/* slowpath parts */
  	const struct nf_flowtable_type	*type;
  	struct delayed_work		gc_work;
@@ -35,7 +35,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
  	u64 clients_polled_ms;
  	bool clients_aggregate_stats;
-@@ -126,8 +129,30 @@
+@@ -136,8 +139,30 @@
  		struct in_addr	dst_v4;
  		struct in6_addr	dst_v6;
  	};
@@ -67,7 +67,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  };
  
  struct flow_offload_tuple {
-@@ -182,6 +207,7 @@
+@@ -192,6 +217,7 @@
  			u32		iifidx;
  		} tc;
  	};
@@ -75,7 +75,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  };
  
  struct flow_offload_tuple_rhash {
-@@ -305,9 +331,11 @@
+@@ -315,9 +341,11 @@
  		struct {
  			u32			ifindex;
  			u32			hw_ifindex;
@@ -87,7 +87,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  		} out;
  		enum flow_offload_xmit_type	xmit_type;
  	} tuple[FLOW_OFFLOAD_DIR_MAX];
-@@ -402,6 +430,9 @@
+@@ -412,6 +440,9 @@
  						     struct flow_offload_tuple *tuple);
  void nf_flow_table_gc_run(struct nf_flowtable *flow_table);
  void nf_flow_table_kick_gc(struct net *net);
@@ -97,7 +97,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  void nf_flow_table_gc_cleanup(struct nf_flowtable *flowtable,
  			      struct net_device *dev);
  void nf_flow_table_cleanup(struct net_device *dev);
-@@ -524,7 +555,6 @@
+@@ -534,7 +565,6 @@
  void nf_flow_clients_batch_error(struct net *net);
  int nf_flow_clients_seq_show(struct seq_file *seq, void *v);
  bool nf_flow_offload_stats_aggregate(struct nf_flowtable *table);
@@ -208,7 +208,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  		break;
  	default:
  		WARN_ON_ONCE(1);
-@@ -700,12 +727,10 @@
+@@ -704,12 +731,10 @@
  	} else if (test_bit(NF_FLOW_HW, &flow->flags)) {
  		/* Reuse the existing GC tick for due retries, even on idle peers. */
  		nf_flow_offload_add(flow_table, flow);
@@ -221,7 +221,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  			nf_flow_offload_stats(flow_table, flow);
  	}
  }
-@@ -729,9 +754,26 @@
+@@ -734,9 +759,27 @@
  }
  EXPORT_SYMBOL_GPL(nf_flow_table_kick_gc);
  
@@ -231,7 +231,8 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
 +
 +	mutex_lock(&flowtable_lock);
 +	list_for_each_entry(flowtable, &flowtables, list) {
-+		if (!net_eq(read_pnet(&flowtable->net), net))
++		if (!net_eq(read_pnet(&flowtable->net), net) ||
++		    nf_flowtable_closing(flowtable))
 +			continue;
 +		WRITE_ONCE(flowtable->hw_resync_pending, true);
 +		mod_delayed_work(system_power_efficient_wq,
@@ -248,15 +249,17 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
  	struct net *net;
  	u64 now;
-@@ -739,6 +781,7 @@
+@@ -744,6 +787,9 @@
  #endif
  
  	flow_table = container_of(work, struct nf_flowtable, gc_work.work);
++	if (nf_flowtable_closing(flow_table))
++		return;
 +	force_resync = xchg(&flow_table->hw_resync_pending, false);
  #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
  	net = read_pnet(&flow_table->net);
  	now = ktime_to_ms(ktime_get_boottime());
-@@ -748,15 +791,16 @@
+@@ -753,15 +799,16 @@
  		flow_table->clients_aggregate_stats =
  			nf_flow_offload_stats_aggregate(flow_table);
  	nf_flow_table_iterate(flow_table, nf_flow_offload_gc_step,
@@ -276,7 +279,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  		mutex_lock(&net->ft.clients_sample_lock);
  		now = ktime_to_ms(ktime_get_boottime());
  		if (!net->ft.clients_sequence ||
-@@ -771,7 +815,8 @@
+@@ -776,9 +823,11 @@
  		mutex_unlock(&net->ft.clients_sample_lock);
  	}
  #else
@@ -284,9 +287,13 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
 +	nf_flow_table_iterate(flow_table, nf_flow_offload_gc_step,
 +			      force_resync ? flow_table : NULL);
  #endif
- 	queue_delayed_work(system_power_efficient_wq, &flow_table->gc_work, HZ);
+-	queue_delayed_work(system_power_efficient_wq, &flow_table->gc_work, HZ);
++	if (!nf_flowtable_closing(flow_table))
++		queue_delayed_work(system_power_efficient_wq, &flow_table->gc_work, HZ);
  }
-@@ -891,6 +936,69 @@
+ 
+ static void nf_flow_nat_port_tcp(struct sk_buff *skb, unsigned int thoff,
+@@ -897,6 +946,69 @@
  }
  EXPORT_SYMBOL_GPL(nf_flow_table_init);
  
@@ -356,7 +363,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  static void nf_flow_table_do_cleanup(struct nf_flowtable *flow_table,
  				     struct flow_offload *flow, void *data)
  {
-@@ -902,8 +1010,10 @@
+@@ -908,8 +1020,10 @@
  	}
  
  	if (net_eq(nf_ct_net(flow->ct), dev_net(dev)) &&
@@ -1583,7 +1590,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  
  	other_tuple = &flow->tuplehash[!dir].tuple;
  	if (other_tuple->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT)
-@@ -1536,10 +1572,30 @@
+@@ -1543,10 +1579,30 @@
  	return offload;
  }
  
@@ -1616,7 +1623,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  		return true;
  
  	return false;
-@@ -1641,6 +1697,20 @@
+@@ -1654,6 +1710,24 @@
  	flow_offload_queue_work(offload);
  }
  
@@ -1624,7 +1631,11 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
 +{
 +	struct flow_offload_work *offload;
 +
-+	if (!nf_flow_offload_has_hw(flow))
++	if (nf_flowtable_closing(table) ||
++	    test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
++	    test_bit(NF_FLOW_HW_DYING, &flow->flags) ||
++	    test_bit(NF_FLOW_HW_DEAD, &flow->flags) ||
++	    !nf_flow_offload_has_hw(flow))
 +		return;
 +#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
 +	WRITE_ONCE(flow->hw_stats_next, 1);
@@ -1637,7 +1648,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
  bool nf_flow_offload_stats_aggregate(struct nf_flowtable *table)
  {
-@@ -1663,17 +1733,6 @@
+@@ -1679,17 +1753,6 @@
  	}
  	up_read(&table->flow_block_lock);
  	return found && supported;
