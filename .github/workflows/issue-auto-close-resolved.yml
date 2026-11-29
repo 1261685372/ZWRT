@@ -1,0 +1,169 @@
+name: Auto-Close Resolved Issues (2-Day Feedback Window)
+
+on:
+  schedule:
+    # Check every 4 hours for issues awaiting feedback beyond 48 hours
+    - cron: '0 */4 * * *'
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+concurrency:
+  group: issue-auto-close-resolved-${{ github.event.issue.number || 'scheduled' }}
+  cancel-in-progress: false
+
+jobs:
+  manage-awaiting-feedback:
+    name: Manage awaiting-feedback lifecycle
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Clear awaiting-feedback on follow-up user comment
+        if: github.event_name == 'issue_comment'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const comment = context.payload.comment;
+            if (!issue || issue.pull_request || issue.state !== 'open') return;
+            const hasLabel = (issue.labels || []).some(l => l.name === 'awaiting-feedback');
+            if (!hasLabel) return;
+
+            const commenter = comment.user?.login || '';
+            const isBot = comment.user?.type === 'Bot' || commenter.endsWith('[bot]');
+            const isOwner = commenter.toLowerCase() === context.repo.owner.toLowerCase();
+            if (isBot || isOwner) {
+              core.info(`Ignoring owner/bot comment by ${commenter} on #${issue.number}`);
+              return;
+            }
+
+            core.info(`Follow-up feedback from @${commenter} on #${issue.number}; removing awaiting-feedback label`);
+            try {
+              await github.rest.issues.removeLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                name: 'awaiting-feedback',
+              });
+            } catch (err) {
+              if (err.status !== 404) throw err;
+            }
+
+      - name: Auto-close awaiting-feedback issues after 2 days
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
+            const now = Date.now();
+            const ownerLower = context.repo.owner.toLowerCase();
+
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'awaiting-feedback',
+              per_page: 100,
+            });
+
+            for (const issue of issues) {
+              if (issue.pull_request) continue;
+
+              const events = await github.paginate(github.rest.issues.listEvents, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                per_page: 100,
+              });
+
+              let labeledAt = 0;
+              for (const ev of events) {
+                if (ev.event === 'labeled' && ev.label?.name === 'awaiting-feedback') {
+                  const ts = Date.parse(ev.created_at);
+                  if (ts > labeledAt) labeledAt = ts;
+                }
+              }
+
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                per_page: 100,
+              });
+
+              const userFollowUp = comments.find(c => {
+                const login = (c.user?.login || '').toLowerCase();
+                const isBot = c.user?.type === 'Bot' || login.endsWith('[bot]');
+                return !isBot && login !== ownerLower && Date.parse(c.created_at) > labeledAt;
+              });
+
+              if (userFollowUp) {
+                core.info(`Issue #${issue.number} has follow-up from @${userFollowUp.user.login}; removing awaiting-feedback.`);
+                try {
+                  await github.rest.issues.removeLabel({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    issue_number: issue.number,
+                    name: 'awaiting-feedback',
+                  });
+                } catch (err) {
+                  if (err.status !== 404) throw err;
+                }
+                continue;
+              }
+
+              const lastCommentAt = comments.length
+                ? Math.max(...comments.map(c => Date.parse(c.created_at)))
+                : 0;
+              const refTime = Math.max(labeledAt, lastCommentAt, Date.parse(issue.created_at));
+              const ageHours = (now - refTime) / (60 * 60 * 1000);
+
+              core.info(`Issue #${issue.number}: idle ${ageHours.toFixed(1)}h (threshold 48.0h)`);
+              if (now - refTime < TWO_DAYS_MS) continue;
+
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                body: [
+                  '本 Issue 对应修复已合入主线并等待反馈超过 2 天，期间未收到进一步复现或异常反馈，现自动标记为已解决并关闭。',
+                  '',
+                  '如后续实机验证仍有问题，欢迎随时在此回复并附日志，我们会重新打开跟进。',
+                ].join('\n'),
+              });
+
+              try {
+                await github.rest.issues.removeLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  name: 'awaiting-feedback',
+                });
+              } catch (err) {
+                if (err.status !== 404) throw err;
+              }
+
+              try {
+                await github.rest.issues.addLabels({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  labels: ['resolved'],
+                });
+              } catch (err) {
+                core.warning(`Could not add resolved label on #${issue.number}: ${err.message}`);
+              }
+
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                state: 'closed',
+                state_reason: 'completed',
+              });
+
+              core.info(`Auto-closed issue #${issue.number} as completed.`);
+            }
