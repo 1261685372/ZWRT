@@ -10,7 +10,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
 ---
 --- a/include/linux/netdevice.h
 +++ b/include/linux/netdevice.h
-@@ -890,6 +890,8 @@
+@@ -892,6 +892,8 @@
  	DEV_PATH_IEEE80211,
  };
  
@@ -19,7 +19,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  struct net_device_path {
  	enum net_device_path_type	type;
  	const struct net_device		*dev;
-@@ -909,8 +911,15 @@
+@@ -911,8 +913,15 @@
  				struct in_addr	dst_v4;
  				struct in6_addr	dst_v6;
  			};
@@ -36,7 +36,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  		} tun;
  		struct {
  			enum {
-@@ -955,6 +964,8 @@
+@@ -957,6 +966,8 @@
  		__be16		proto;
  	} vlan[NET_DEVICE_PATH_VLAN_MAX];
  
@@ -315,7 +315,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  static void ipip6_dev_free(struct net_device *dev)
 --- a/net/xfrm/xfrm_interface_core.c
 +++ b/net/xfrm/xfrm_interface_core.c
-@@ -728,12 +728,54 @@
+@@ -736,12 +736,54 @@
  	return READ_ONCE(xi->p.link);
  }
  

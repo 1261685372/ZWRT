@@ -569,7 +569,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
  
 --- a/net/netfilter/nf_flow_table_ip.c
 +++ b/net/netfilter/nf_flow_table_ip.c
-@@ -512,6 +512,8 @@
+@@ -513,6 +513,8 @@
  	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
  		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
  	nf_flow_clients_account(flow, dir, skb->len, false);
@@ -578,7 +578,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
  	/* Sending through the upper device counts there, receiving does not. */
  	if (tuplehash->tuple.encap_num)
  		nf_flow_encap_rx_acct(flow, dir, 1, skb->len);
-@@ -1111,6 +1113,8 @@
+@@ -1113,6 +1115,8 @@
  	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
  		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
  	nf_flow_clients_account(flow, dir, skb->len, false);
@@ -9176,10 +9176,10 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +EXPORT_SYMBOL_GPL(nf_flow_sqm_set_hw_ops);
 --- a/include/linux/skbuff.h
 +++ b/include/linux/skbuff.h
-@@ -1037,6 +1037,9 @@
+@@ -1035,6 +1035,9 @@
+ #if defined(CONFIG_NET_SCHED) || defined(CONFIG_NET_XGRESS)
+ 	__u16			tc_index;	/* traffic control index */
  #endif
- 
- 	u16			alloc_cpu;
 +#ifdef CONFIG_NF_FLOW_TABLE_SQM
 +	__u16			zte_sqm_hint;
 +#endif

@@ -536,7 +536,7 @@ Subject: [PATCH] netfilter: flowtable: track hardware lifecycle and fallback
  
 --- a/net/netfilter/nf_flow_table_ip.c
 +++ b/net/netfilter/nf_flow_table_ip.c
-@@ -511,6 +511,10 @@
+@@ -512,6 +512,10 @@
  
  	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
  		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
@@ -547,7 +547,7 @@ Subject: [PATCH] netfilter: flowtable: track hardware lifecycle and fallback
  
  	return 1;
  }
-@@ -1106,6 +1110,10 @@
+@@ -1108,6 +1112,10 @@
  
  	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
  		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
