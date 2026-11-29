@@ -904,6 +904,7 @@ config BUSYBOX_DEFAULT_UNLINK
 	default n
 config BUSYBOX_DEFAULT_USLEEP
 	bool
+	default y if TARGET_zte_zx279133
 	default n
 config BUSYBOX_DEFAULT_UUDECODE
 	bool
@@ -2041,6 +2042,7 @@ config BUSYBOX_DEFAULT_FEATURE_DEVFS
 	default n
 config BUSYBOX_DEFAULT_DEVMEM
 	bool
+	default y if TARGET_zte_zx279133
 	default n
 config BUSYBOX_DEFAULT_FBSPLASH
 	bool

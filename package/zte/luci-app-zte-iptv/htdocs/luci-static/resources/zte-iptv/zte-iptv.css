@@ -1,0 +1,387 @@
+.ziptv-wrap {
+	display: flex;
+	flex-direction: column;
+	gap: 14px;
+}
+
+/* ==================== Top 3 Big Card Tabs ==================== */
+.ziptv-nav-grid {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 12px;
+}
+
+@media (max-width: 860px) {
+	.ziptv-nav-grid {
+		grid-template-columns: 1fr;
+	}
+}
+
+.ziptv-nav-card {
+	position: relative;
+	padding: 14px 16px;
+	border-radius: 10px;
+	border: 1.5px solid rgba(128, 128, 128, 0.24);
+	background: rgba(128, 128, 128, 0.03);
+	cursor: pointer;
+	user-select: none;
+	transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	text-align: left;
+}
+
+.ziptv-nav-card:hover {
+	border-color: rgba(37, 99, 235, 0.48);
+	background: rgba(37, 99, 235, 0.04);
+}
+
+.ziptv-nav-card.is-active {
+	border-color: #2563eb;
+	background: rgba(37, 99, 235, 0.08);
+	box-shadow: 0 2px 10px rgba(37, 99, 235, 0.12);
+}
+
+.ziptv-nav-top {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+
+.ziptv-nav-title {
+	font-size: 15px;
+	font-weight: 700;
+	display: flex;
+	align-items: center;
+	gap: 7px;
+}
+
+.ziptv-nav-step {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 20px;
+	height: 20px;
+	border-radius: 6px;
+	font-size: 12px;
+	font-weight: 700;
+	background: rgba(37, 99, 235, 0.14);
+	color: #1d4ed8;
+}
+
+.ziptv-nav-card.is-active .ziptv-nav-step {
+	background: #2563eb;
+	color: #ffffff;
+}
+
+.ziptv-nav-metric {
+	font-size: 13px;
+	font-weight: 600;
+	font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+	word-break: break-all;
+}
+
+.ziptv-nav-desc {
+	font-size: 12px;
+	opacity: 0.76;
+	line-height: 1.4;
+}
+
+/* ==================== Panel Status & Telemetry Cards ==================== */
+.ziptv-panel {
+	display: none;
+	flex-direction: column;
+	gap: 14px;
+}
+
+.ziptv-panel.is-active {
+	display: flex;
+}
+
+.ziptv-status-card {
+	padding: 15px 18px;
+	border-radius: 10px;
+	border: 1px solid rgba(128, 128, 128, 0.22);
+	background: rgba(128, 128, 128, 0.03);
+}
+
+.ziptv-header {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 10px;
+	margin-bottom: 12px;
+}
+
+.ziptv-title-row {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	flex-wrap: wrap;
+}
+
+.ziptv-title {
+	margin: 0;
+	font-size: 15px;
+	font-weight: 700;
+}
+
+.ziptv-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+	gap: 12px;
+}
+
+.ziptv-tile {
+	padding: 12px 14px;
+	border-radius: 8px;
+	border: 1px solid rgba(128, 128, 128, 0.18);
+	background: rgba(128, 128, 128, 0.04);
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+}
+
+.ziptv-tile-label {
+	font-size: 12px;
+	opacity: 0.72;
+	font-weight: 600;
+}
+
+.ziptv-tile-main {
+	font-size: 15px;
+	font-weight: 700;
+	word-break: break-all;
+}
+
+.ziptv-tile-sub {
+	font-size: 12px;
+	opacity: 0.82;
+	line-height: 1.48;
+}
+
+.ziptv-pill {
+	display: inline-flex;
+	align-items: center;
+	padding: 2px 9px;
+	border-radius: 999px;
+	font-size: 12px;
+	font-weight: 600;
+	line-height: 1.5;
+	white-space: nowrap;
+}
+
+.ziptv-pill-ok {
+	background: rgba(22, 163, 74, 0.14);
+	color: #15803d;
+	border: 1px solid rgba(22, 163, 74, 0.32);
+}
+
+.ziptv-pill-warn {
+	background: rgba(217, 119, 6, 0.14);
+	color: #b45309;
+	border: 1px solid rgba(217, 119, 6, 0.32);
+}
+
+.ziptv-pill-info {
+	background: rgba(37, 99, 235, 0.13);
+	color: #1d4ed8;
+	border: 1px solid rgba(37, 99, 235, 0.3);
+}
+
+.ziptv-pill-muted {
+	background: rgba(107, 114, 128, 0.14);
+	color: #4b5563;
+	border: 1px solid rgba(107, 114, 128, 0.28);
+}
+
+.ziptv-ports-row {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-top: 3px;
+}
+
+.ziptv-port-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 2px 8px;
+	border-radius: 6px;
+	font-size: 12px;
+	font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+	border: 1px solid rgba(128, 128, 128, 0.25);
+	background: rgba(128, 128, 128, 0.06);
+}
+
+.ziptv-port-chip.is-iptv {
+	border-color: rgba(37, 99, 235, 0.45);
+	background: rgba(37, 99, 235, 0.1);
+	font-weight: 600;
+}
+
+.ziptv-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: #9ca3af;
+	display: inline-block;
+}
+
+.ziptv-dot.is-up {
+	background: #16a34a;
+}
+
+.ziptv-olt-bar {
+	margin-top: 12px;
+	padding: 10px 12px;
+	border-radius: 8px;
+	border: 1px dashed rgba(37, 99, 235, 0.38);
+	background: rgba(37, 99, 235, 0.05);
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.ziptv-olt-flows {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	align-items: center;
+}
+
+.ziptv-vlan-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 3px 9px;
+	border-radius: 6px;
+	font-size: 12px;
+	border: 1px solid rgba(128, 128, 128, 0.28);
+	background: rgba(255, 255, 255, 0.55);
+}
+
+.ziptv-mini-btn {
+	padding: 1px 6px !important;
+	font-size: 11px !important;
+	line-height: 1.4 !important;
+	min-height: 20px !important;
+}
+
+.ziptv-port-selector {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 10px;
+}
+
+.ziptv-port-check {
+	display: inline-flex;
+	align-items: center;
+	gap: 7px;
+	padding: 6px 12px;
+	border-radius: 7px;
+	border: 1px solid rgba(128, 128, 128, 0.28);
+	background: rgba(128, 128, 128, 0.04);
+	cursor: pointer;
+	user-select: none;
+}
+
+.ziptv-port-check:hover {
+	border-color: rgba(37, 99, 235, 0.5);
+}
+
+/* ==================== Live Stream / Group Table ==================== */
+.ziptv-mini-table {
+	width: 100%;
+	border-collapse: collapse;
+	margin-top: 12px;
+	font-size: 12.5px;
+}
+
+.ziptv-mini-table th,
+.ziptv-mini-table td {
+	padding: 7px 10px;
+	border-bottom: 1px solid rgba(128, 128, 128, 0.16);
+	text-align: left;
+}
+
+.ziptv-mini-table th {
+	font-weight: 600;
+	opacity: 0.75;
+}
+
+/* ==================== M3U Converter Card ==================== */
+.ziptv-m3u-box {
+	padding: 16px 18px;
+	border-radius: 10px;
+	border: 1px solid rgba(128, 128, 128, 0.22);
+	background: rgba(128, 128, 128, 0.03);
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+}
+
+.ziptv-m3u-controls {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+	gap: 10px;
+}
+
+.ziptv-m3u-field {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.ziptv-m3u-field label {
+	font-size: 12px;
+	font-weight: 600;
+	opacity: 0.8;
+}
+
+.ziptv-m3u-panes {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 12px;
+}
+
+@media (max-width: 860px) {
+	.ziptv-m3u-panes {
+		grid-template-columns: 1fr;
+	}
+}
+
+.ziptv-m3u-textarea {
+	width: 100%;
+	min-height: 190px;
+	font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+	font-size: 12px;
+	line-height: 1.45;
+	padding: 8px 10px;
+	border-radius: 7px;
+	border: 1px solid rgba(128, 128, 128, 0.3);
+	resize: vertical;
+	box-sizing: border-box;
+}
+
+.ziptv-footer {
+	display: flex;
+	justify-content: flex-end;
+	align-items: center;
+	gap: 10px;
+	flex-wrap: wrap;
+	padding: 10px 4px 4px 4px;
+}
+
+@media (prefers-color-scheme: dark) {
+	.ziptv-pill-ok { color: #4ade80; }
+	.ziptv-pill-warn { color: #fbbf24; }
+	.ziptv-pill-info { color: #60a5fa; }
+	.ziptv-pill-muted { color: #d1d5db; }
+	.ziptv-nav-step { color: #60a5fa; }
+	.ziptv-vlan-chip { background: rgba(30, 41, 59, 0.55); }
+}

@@ -1,0 +1,62 @@
+#!/bin/sh
+# Preserve existing user settings while migrating upstream and auto-update defaults.
+
+# Migrate upstream monitor_* options if present
+if [ -z "$(uci -q get flowproxy.global.device_fallback_enabled)" ] && [ -n "$(uci -q get flowproxy.global.monitor_enabled)" ]; then
+	uci set "flowproxy.global.device_fallback_enabled=$(uci -q get flowproxy.global.monitor_enabled)"
+fi
+if [ -z "$(uci -q get flowproxy.global.health_interval)" ] && [ -n "$(uci -q get flowproxy.global.monitor_interval)" ]; then
+	uci set "flowproxy.global.health_interval=$(uci -q get flowproxy.global.monitor_interval)"
+fi
+if [ -z "$(uci -q get flowproxy.global.health_failures)" ] && [ -n "$(uci -q get flowproxy.global.monitor_fail_threshold)" ]; then
+	uci set "flowproxy.global.health_failures=$(uci -q get flowproxy.global.monitor_fail_threshold)"
+fi
+if [ -z "$(uci -q get flowproxy.global.health_successes)" ] && [ -n "$(uci -q get flowproxy.global.monitor_recover_threshold)" ]; then
+	uci set "flowproxy.global.health_successes=$(uci -q get flowproxy.global.monitor_recover_threshold)"
+fi
+
+for item in \
+	interface:auto \
+	rule_priority:10000 \
+	proxy_server_dns_port:53 \
+	device_fallback_enabled:1 \
+	device_probe_mode:arp \
+	node_fallback_enabled:0 \
+	health_socks_port:7890 \
+	health_interval:5 \
+	health_timeout:5 \
+	health_failures:3 \
+	health_successes:2 \
+	log_level:info \
+	log_size:1024 \
+	log_count:3
+do
+	key=${item%:*}
+	value=${item#*:}
+	uci -q get "flowproxy.global.$key" >/dev/null || uci set "flowproxy.global.$key=$value"
+done
+
+uci -q get flowproxy.global.node_probe_url >/dev/null || \
+	uci add_list flowproxy.global.node_probe_url='https://www.youtube.com/generate_204'
+
+if uci -q get flowproxy.chnroute_dst_ip_v4 >/dev/null; then
+	uci -q get flowproxy.chnroute_dst_ip_v4.auto_update >/dev/null || \
+		uci set flowproxy.chnroute_dst_ip_v4.auto_update='1'
+	uci -q get flowproxy.chnroute_dst_ip_v4.update_interval >/dev/null || \
+		uci set flowproxy.chnroute_dst_ip_v4.update_interval='168'
+fi
+
+for legacy in monitor_enabled monitor_interval monitor_fail_threshold monitor_recover_threshold; do
+	uci -q delete "flowproxy.global.$legacy" || true
+done
+
+uci commit flowproxy
+
+# Clean up legacy standalone guard/dns init links; /etc/init.d/flowproxy manages all instances.
+if [ -x /etc/init.d/flowproxy-guard ]; then
+	/etc/init.d/flowproxy-guard stop >/dev/null 2>&1 || true
+	/etc/init.d/flowproxy-guard disable >/dev/null 2>&1 || true
+fi
+rm -f /etc/rc.d/*flowproxy-guard /etc/rc.d/*flowproxy-dns
+/etc/init.d/flowproxy enable >/dev/null 2>&1 || true
+exit 0

@@ -19,7 +19,9 @@ export REVISION
 export SOURCE_DATE_EPOCH
 export GIT_CONFIG_PARAMETERS='core.autocrlf=false'
 export GIT_ASKPASS:=/bin/true
-export MAKE_JOBSERVER=$(filter --jobserver%,$(MAKEFLAGS))
+_RAW_MAKE_JOBSERVER=$(filter --jobserver-auth=% --jobserver-fds=%,$(MAKEFLAGS))
+_FIFO_MAKE_JOBSERVER=$(filter --jobserver-auth=fifo:%,$(_RAW_MAKE_JOBSERVER))
+export MAKE_JOBSERVER=$(if $(_FIFO_MAKE_JOBSERVER),$(shell p="$(patsubst --jobserver-auth=fifo:%,%,$(firstword $(_FIFO_MAKE_JOBSERVER)))"; [ -p "$$p" ] && printf '%s' "$(firstword $(_FIFO_MAKE_JOBSERVER))"),$(_RAW_MAKE_JOBSERVER))
 export GNU_HOST_NAME:=$(shell $(TOPDIR)/scripts/config.guess)
 export HOST_OS:=$(shell uname)
 export HOST_ARCH:=$(shell uname -m)
@@ -47,9 +49,13 @@ export LDFLAGS=
 
 empty:=
 space:= $(empty) $(empty)
-path:=$(subst :,$(space),$(PATH))
-path:=$(filter-out .%,$(path))
-path:=$(subst $(space),:,$(path))
+ifeq ($(HOST_OS),Darwin)
+  path:=$(shell printf '%s' '$(PATH)' | awk -v RS=: 'substr($$0,1,1)=="/" && $$0 !~ /[[:space:]]/ { out = out (out ? ":" : "") $$0 } END { printf "%s", out }')
+else
+  path:=$(subst :,$(space),$(PATH))
+  path:=$(filter-out .%,$(path))
+  path:=$(subst $(space),:,$(path))
+endif
 export ORIG_PATH:=$(if $(ORIG_PATH),$(ORIG_PATH),$(PATH))
 export PATH:=$(path)
 export STAGING_DIR_HOST:=$(if $(STAGING_DIR),$(abspath $(STAGING_DIR)/../host),$(TOPDIR)/staging_dir/host)

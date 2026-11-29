@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Keep secondary multicast VLAN bridge port non-learning across netifd device recreate / reload
+
+[ "${ACTION:-}" = "add" ] || exit 0
+DEV="${DEVICENAME:-${INTERFACE:-}}"
+[ -n "$DEV" ] || exit 0
+
+[ "$(uci -q get zte_iptv.main.enabled 2>/dev/null)" = "1" ] || exit 0
+[ "$(uci -q get zte_iptv.main.mode 2>/dev/null)" = "ipoe_bridge" ] || exit 0
+
+MCAST_VLAN="$(uci -q get zte_iptv.main.mcast_vlan 2>/dev/null || true)"
+VLAN_ID="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || true)"
+[ -n "$MCAST_VLAN" ] && [ "$MCAST_VLAN" != "$VLAN_ID" ] || exit 0
+
+MCAST_DEV="$(uci -q get network.zte_iptv_mcast_dev.name 2>/dev/null || true)"
+[ -n "$MCAST_DEV" ] && [ "$DEV" = "$MCAST_DEV" ] || exit 0
+
+(
+	i=0
+	while [ "$i" -lt 10 ] && [ ! -d "/sys/class/net/br-iptv/brif/$MCAST_DEV" ]; do
+		i=$((i + 1))
+		sleep 1
+	done
+	if [ -d "/sys/class/net/br-iptv/brif/$MCAST_DEV" ]; then
+		[ -w "/sys/class/net/br-iptv/brif/$MCAST_DEV/unicast_flood" ] && \
+			echo 0 > "/sys/class/net/br-iptv/brif/$MCAST_DEV/unicast_flood" 2>/dev/null || true
+		[ -w "/sys/class/net/br-iptv/brif/$MCAST_DEV/learning" ] && \
+			echo 0 > "/sys/class/net/br-iptv/brif/$MCAST_DEV/learning" 2>/dev/null || true
+		command -v bridge >/dev/null 2>&1 && \
+			bridge link set dev "$MCAST_DEV" learning off flood off 2>/dev/null || true
+	fi
+) >/dev/null 2>&1 &
+
+exit 0

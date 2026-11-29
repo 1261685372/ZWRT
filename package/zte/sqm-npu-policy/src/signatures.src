@@ -1,0 +1,116 @@
+# ZX279133 / ZX279132 Smart Hardware SQM v5 - Built-in Chinese OAF App & DPI Rule Database
+# Compiled at build time by scripts/compile-oaf-db.py into /usr/share/sqm-npu/oaf.db (ZOAF v2)
+
+#class 游戏对战 @game
+domain parsec.app q1 云游戏串流
+domain nvidiagrid.net q1 云游戏串流
+domain steamgames.com game Steam联机对战
+domain xboxlive.com game 主机联机服务
+domain playstation.net game 主机联机服务
+domain nintendo.net game 主机联机服务
+sig moba_udp udp 0 10000-10150 - game - - # 王者荣耀
+sig tactical_a udp 0 10151-10400 - game - - # 手游竞技对战
+sig tactical_b udp 0 17000-17500 - game - - # 手游竞技对战
+sig moba_pc_udp udp 0 5000-5500 - game - - # 英雄联盟
+sig fps_tac_udp udp 0 7000-8100 - game - - # 无畏契约
+sig openw_a_udp udp 0 22101-22102 - game - - # 原神
+sig openw_b_udp udp 0 23301-23302 - game - - # 星穹铁道
+sig action_udp udp 0 26500-26600 - game - - # 永劫无间
+sig source_udp udp 0 27015-27060 - game - - # Steam联机对战
+sig arena_udp udp 0 37000-37025 - game - - # 端游射击联机
+sig console_dst udp 0 3074 - game - - # 主机联机服务
+sig console_src udp 3074 1024-65535 - game - - # 主机联机服务
+sig cloud_game udp 0 47998-48010 - q1 - - # 云游戏串流
+
+#class 实时通话 @q0
+domain facetime.apple.com q0 Apple通话
+sig im_voip_udp udp 0 16285 - q0 - - # 即时音视频通话
+sig facetime_udp udp 0 16384-16402 - q0 - - # Apple通话
+sig rtc_voice_udp udp 0 50000-50100 - q0 - - # 语音开黑通话
+sig stun_rtc_udp udp 0 3478-3479 - q0 - - # 实时音视频通话
+
+#class 办公协作 @q1
+domain zoom.us q1 Zoom会议
+domain voovmeeting.com q1 腾讯会议
+domain feishu.cn q1 飞书协作
+domain dingtalk.com q1 钉钉办公
+domain teams.microsoft.com q1 微软Teams
+domain github.com q2 代码研发协作
+sig meet_cn_udp udp 0 8801-8810,14000-14020 - q1 - - # 腾讯会议
+sig teams_udp udp 0 3480-3481 - q1 - - # 微软Teams
+
+#class 社交通讯 @q2
+domain servicewechat.com q2 微信生态服务
+domain qpic.cn q2 社交通讯服务
+domain myqcloud.com q2 社交通讯服务
+
+#class 直播互动 @q3
+domain acgvideo.com q3 哔哩哔哩直播
+domain ttvnw.net q3 游戏直播流
+sig rtmp_live tcp 0 1935 - q3 - - # 推拉流直播
+
+#class 影音流媒 @q4
+domain bilivideo.com q4 哔哩哔哩
+domain bilivideo.cn q4 哔哩哔哩
+domain hdslb.com q4 哔哩哔哩
+domain douyinvod.com q4 抖音视频
+domain kuaishou.com q4 快手视频
+domain iqiyi.com q4 爱奇艺视频
+domain youku.com q4 优酷视频
+domain mgtv.com q4 芒果TV
+domain googlevideo.com q4 在线高清视频
+domain nflxvideo.net q4 影视流媒体
+domain music.126.net q3 网易云音乐
+
+#class 网页资讯 @q3
+domain taobao.com q3 淘宝天猫
+domain jd.com q3 京东商城
+domain pinduoduo.com q3 拼多多
+domain meituan.com q3 美团生活
+domain zhihu.com q3 知乎社区
+domain baidu.com q3 百度搜索
+domain bing.com q3 必应搜索
+
+#class 代理隧道 @q3
+sig mesh_51820 udp 0 51820 - q2 - - # 加密组网互联
+sig mesh_9993 udp 0 9993 - q2 - - # 异地组网互联
+sig mesh_11010 udp 0 11010 - q2 - - # 异地组网互联
+
+#class 云盘同步 @bulk
+domain baidupcs.com bulk 百度网盘
+domain aliyundrive.net bulk 阿里云盘
+domain alipan.com bulk 阿里云盘
+domain 123pan.cn bulk 123云盘
+domain quark.cn bulk 夸克网盘
+domain pan.xunlei.com bulk 迅雷云盘
+domain icloud-content.com bulk iCloud云同步
+domain onedrive.com bulk OneDrive同步
+domain synology.com bulk NAS私有云同步
+
+#class 高速下载 @bulk
+domain steamcontent.com bulk Steam游戏下载
+domain steamserver.net bulk Steam游戏下载
+domain epicgames.dev bulk Epic商店下载
+domain dl.playstation.net bulk 主机游戏下载
+domain cdn.nintendo.net bulk 主机游戏下载
+domain windowsupdate.com bulk Windows系统更新
+domain swcdn.apple.com bulk Apple系统更新
+domain cdn-apple.com bulk Apple应用商店
+
+#class p2p @bt
+domain *tracker* bt BT种子追踪
+domain *pcdn* bt PCDN边缘缓存
+domain onethingpcs.com bt 网心云PCDN
+domain xycdn.com bt 星域PCDN
+domain szbdyd.com bt 百度PCDN
+domain sandai.net bt 迅雷P2P加速
+domain mcdn.bilivideo.cn bt 哔哩MCDN节点
+sig bt_tcp tcp 0 6881-6889 - bt - - # BT下载传输
+sig bt_utp udp 0 6881-6889 - bt - - # BT下载传输
+sig emule_tcp tcp 0 4662 - bt - - # 电驴P2P传输
+sig emule_udp udp 0 4672 - bt - - # 电驴P2P节点
+
+#class 系统控制 @q0
+domain dns.alidns.com q0 阿里加密DNS
+domain doh.pub q0 腾讯加密DNS
+sig ntp_sync udp 0 123 - q0 - - # NTP时间同步

@@ -1,0 +1,889 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: zh_Hans\n"
+
+msgid "PON Access"
+msgstr "PON 光口接入"
+
+msgid "Link & Optical"
+msgstr "链路与光功率"
+
+msgid "Parameters"
+msgstr "自定义参数"
+
+msgid "Diagnostics & Backup"
+msgstr "诊断与备份"
+
+msgid "Invalid JSON response from zte-pon-mgr %s"
+msgstr "zte-pon-mgr %s 返回了无效的 JSON 数据"
+
+msgid "RX Optical Power"
+msgstr "接收光功率 (RX)"
+
+msgid "TX Optical Power"
+msgstr "发送光功率 (TX)"
+
+msgid "TX Bias Current"
+msgstr "激光器偏置电流"
+
+msgid "Module Temperature"
+msgstr "光模块温度"
+
+msgid "Supply Voltage"
+msgstr "供电电压"
+
+msgid "N/A"
+msgstr "无数据"
+
+msgid "Optimal"
+msgstr "正常"
+
+msgid "Marginal"
+msgstr "边缘"
+
+msgid "No Signal"
+msgstr "无光信号"
+
+msgid "Alert"
+msgstr "告警"
+
+msgid "Safe: %s..%s"
+msgstr "安全区间: %s..%s"
+
+msgid "ON"
+msgstr "开启"
+
+msgid "OFF"
+msgstr "关闭"
+
+msgid "ALARM"
+msgstr "告警"
+
+msgid "OK"
+msgstr "正常"
+
+msgid "LOCKED"
+msgstr "已锁定"
+
+msgid "UNLOCKED"
+msgstr "未锁定"
+
+msgid "VERIFIED"
+msgstr "已校验"
+
+msgid "PENDING"
+msgstr "待校验"
+
+msgid "Initial"
+msgstr "初始"
+
+msgid "Success"
+msgstr "认证成功"
+
+msgid "LOID Not Found"
+msgstr "LOID 不存在"
+
+msgid "Password Mismatch"
+msgstr "密码错误"
+
+msgid "Duplicate LOID"
+msgstr "LOID 冲突"
+
+msgid "Unreported"
+msgstr "未上报"
+
+msgid "%s completed successfully."
+msgstr "%s 执行成功。"
+
+msgid "%s failed: %s"
+msgstr "%s 执行失败：%s"
+
+msgid "Confirm Action"
+msgstr "确认操作"
+
+msgid "Cancel"
+msgstr "取消"
+
+msgid "Stopped"
+msgstr "已停止"
+
+msgid "Driver Unavailable"
+msgstr "驱动未就绪"
+
+msgid "Datapath Ready"
+msgstr "业务通道就绪"
+
+msgid "Provisioning"
+msgstr "下发配置中"
+
+msgid "Optical LOS"
+msgstr "光信号丢失 (LOS)"
+
+msgid "Signal Present"
+msgstr "光信号正常"
+
+msgid "TX Laser ON"
+msgstr "激光发射开"
+
+msgid "TX Laser OFF"
+msgstr "激光发射关"
+
+msgid "Apply Settings"
+msgstr "应用配置"
+
+msgid "Apply"
+msgstr "应用配置"
+
+msgid "Re-register ONU"
+msgstr "重新注册 ONU"
+
+msgid "Re-register"
+msgstr "重新注册"
+
+msgid "BOSA Calibration"
+msgstr "光模块校准"
+
+msgid "Calibrate BOSA"
+msgstr "重新校准光模块"
+
+msgid "Re-init PON"
+msgstr "重置 PON"
+
+msgid "Re-init"
+msgstr "重置光口"
+
+msgid "Re-initializing the PON MAC & SerDes will temporarily drop the optical link and PPPoE sessions. Continue?"
+msgstr "重置 PON MAC 与 SerDes 将导致光链路与 PPPoE 拨号短暂中断，是否继续？"
+
+msgid "Stop Laser"
+msgstr "关闭激光"
+
+msgid "This will shut down the PON daemon and disable the TX optical laser until re-applied. Continue?"
+msgstr "该操作将停止 zte-pond 进程并关闭光口激光发射，直到重新应用配置后恢复，是否继续？"
+
+msgid "Auto: 5s"
+msgstr "自动刷新: 5秒"
+
+msgid "Auto: Paused"
+msgstr "自动刷新: 已暂停"
+
+msgid "Refresh"
+msgstr "刷新"
+
+msgid "OLT Vendor / Ver"
+msgstr "OLT 厂商 / 版本"
+
+msgid "ONU-ID"
+msgstr "ONU-ID"
+
+msgid "EqD"
+msgstr "测距均衡延迟 (EqD)"
+
+msgid "Alloc / GEM"
+msgstr "活跃 Alloc / GEM"
+
+msgid "LOID / Auth"
+msgstr "LOID / 认证状态"
+
+msgid "Control Plane"
+msgstr "控制面状态"
+
+msgid "Optical Transceiver Telemetry (SFF-8472 DDM)"
+msgstr "光模块实时遥测 (SFF-8472 DDM)"
+
+msgid "Real-time BOSA optical power, bias, temperature, and calibration status"
+msgstr "实时监测 BOSA 收发光功率、偏置电流、温度、电压与出厂校准状态"
+
+msgid "Calibration: %s"
+msgstr "校准状态: %s"
+
+msgid "unknown"
+msgstr "未知"
+
+msgid "Chip: "
+msgstr "光芯片: "
+
+msgid "I2C Bus: "
+msgstr "I2C 总线: "
+
+msgid "Partition: "
+msgstr "校准分区: "
+
+msgid "Calib Bytes: "
+msgstr "写入字节: "
+
+msgid "A2 Status: "
+msgstr "A2 状态: "
+
+msgid "APD LUT: "
+msgstr "APD 查表头: "
+
+msgid "State %s"
+msgstr "状态 %s"
+
+msgid "Disabled"
+msgstr "已禁用"
+
+msgid "Physical Layer & Security"
+msgstr "物理层锁定与安全通道"
+
+msgid "SerDes Sequence"
+msgstr "SerDes 锁定序列"
+
+msgid "Init Stage"
+msgstr "初始化阶段"
+
+msgid "PON Tag"
+msgstr "PON Tag"
+
+msgid "Enhanced Security"
+msgstr "OMCI 增强安全"
+
+msgid "OMCI TX / IK Mode"
+msgstr "OMCI 发送 / IK 模式"
+
+msgid "OMCC Version"
+msgstr "OMCC 协议版本"
+
+msgid "Protocol & Reliability Counters"
+msgstr "协议帧统计与可靠性计数"
+
+msgid "PLOAM RX / TX"
+msgstr "PLOAM 收 / 发"
+
+msgid "Last PLOAM ID"
+msgstr "最近 PLOAM 消息 ID"
+
+msgid "OMCI RX / TX"
+msgstr "OMCI 收 / 发"
+
+msgid "UGEM OMCC TX"
+msgstr "UGEM OMCC 发送帧"
+
+msgid "Hardware IRQs"
+msgstr "硬件中断次数"
+
+msgid "Key Ctrl / Reports"
+msgstr "密钥请求 / 上报"
+
+msgid "Deactivate / Disable-SN"
+msgstr "去激活 / 禁 SN 次数"
+
+msgid "FIFO / O5 Recoveries"
+msgstr "FIFO / O5 恢复次数"
+
+msgid "T-CONT / GEM / VLAN Rules"
+msgstr "T-CONT / GEM / VLAN 规则"
+
+msgid "OMCI Parse Errors"
+msgstr "OMCI 解析错误"
+
+msgid "PON Base"
+msgstr "PON 物理口"
+
+msgid "VLAN Subif"
+msgstr "VLAN 子接口"
+
+msgid "Interface"
+msgstr "网络接口"
+
+msgid "Role"
+msgstr "角色"
+
+msgid "Link State"
+msgstr "接口状态"
+
+msgid "Carrier"
+msgstr "载波状态"
+
+msgid "RX Packets / Bytes"
+msgstr "接收包 / 字节"
+
+msgid "TX Packets / Bytes"
+msgstr "发送包 / 字节"
+
+msgid "UP"
+msgstr "已连接"
+
+msgid "NO CARRIER"
+msgstr "无载波"
+
+msgid "No active PON network interfaces detected."
+msgstr "暂未检测到活跃的 PON 网络接口。"
+
+msgid "PON Network Interfaces & VLAN Offload"
+msgstr "PON 网络接口与 VLAN 硬件卸载"
+
+msgid "Hardware NPU WAN offload automatically attaches to any %s.<VID> interface"
+msgstr "NPU 硬件加速自动适配任意 %s.<VID> VLAN 接口"
+
+msgid "Tip: In Network → Interfaces, you can bind WAN (PPPoE/DHCP) to %s.<VLAN_ID> with any VLAN ID (1–4094), or swap WAN/LAN freely across Ethernet and PON ports with hardware flow offloading enabled."
+msgstr "提示：在「网络 → 接口」中，可直接将 WAN（PPPoE/DHCP）绑定到任意 VLAN ID（1–4094）的 %s.<VLAN_ID> 接口，或在所有电口与 PON 口间自由切换 WAN/LAN，NPU 硬件加速将自动生效。"
+
+msgid "Type"
+msgstr "类型"
+
+msgid "Alloc-ID"
+msgstr "Alloc-ID"
+
+msgid "GEM-ID"
+msgstr "GEM-ID"
+
+msgid "UNI VID"
+msgstr "UNI VLAN"
+
+msgid "ANI VID"
+msgstr "ANI VLAN"
+
+msgid "Action"
+msgstr "VLAN 动作"
+
+msgid "P-Bit Mask"
+msgstr "P-Bit 掩码"
+
+msgid "Encryption"
+msgstr "加密"
+
+msgid "Any"
+msgstr "任意"
+
+msgid "Multicast"
+msgstr "组播"
+
+msgid "Unicast"
+msgstr "单播"
+
+msgid "AES-128"
+msgstr "AES-128"
+
+msgid "Plain"
+msgstr "明文"
+
+msgid "Waiting for OLT OMCI/OAM provisioning to push GEM/VLAN flows..."
+msgstr "正在等待 OLT 下发 OMCI/OAM 业务流（GEM / VLAN 映射）..."
+
+msgid "Provisioned XGEM / T-CONT / VLAN Flows"
+msgstr "OLT 下发的 XGEM / T-CONT / VLAN 业务流"
+
+msgid "Active OLT-pushed datapath mappings (%d entries)"
+msgstr "当前已生效的 OLT 业务流映射（共 %d 条）"
+
+msgid "OLT VLANs: %s"
+msgstr "OLT 下发 VLAN: %s"
+
+msgid "Enter a 12-character SN (e.g. STAR147BB740) or 16-character hex SN."
+msgstr "请输入 12 位 SN（如 STAR147BB740）或 16 位十六进制 SN。"
+
+msgid "Enter a valid unicast MAC address (e.g. AA:BB:CC:DD:EE:FF)."
+msgstr "请输入合法的单播 MAC 地址（如 AA:BB:CC:DD:EE:FF）。"
+
+msgid "MAC address must be a non-zero unicast address."
+msgstr "MAC 地址必须为非全零的单播地址。"
+
+msgid "Invalid Linux interface name (1–15 chars: letters, digits, _, ., -)."
+msgstr "网络接口名格式无效（1–15 个字符，仅允许字母、数字、_、.、-）。"
+
+msgid "Enter exactly 6 hexadecimal digits (e.g. 111111)."
+msgstr "请输入 6 位十六进制字符（如 111111）。"
+
+msgid "Enter \"sn_sn\", \"zero\", or a 32-character hex key."
+msgstr "请输入 \"sn_sn\"、\"zero\" 或 32 位十六进制密钥。"
+
+msgid "OMCC version must be between 0x80 and 0xff (e.g. 0xa0 or 0xb4)."
+msgstr "OMCC 版本必须在 0x80 到 0xff 之间（如 0xa0 或 0xb4）。"
+
+msgid "Registration ID must be up to 36 ASCII characters or an even-length hex string (max 72 hex chars)."
+msgstr "Registration ID 最多 36 位 ASCII 字符或不超过 72 位的偶数长度十六进制串。"
+
+msgid "Hardware Identity & Quick Sync"
+msgstr "出厂硬件标识与一键同步"
+
+msgid "Leave any field blank to use the factory default or auto-detected value below"
+msgstr "任意参数留空时，将自动沿用下方出厂分区值或系统探测默认值"
+
+msgid "Synced empty identity fields from factory MTD (SN: %s)."
+msgstr "已从出厂分区补全空白标识字段（SN: %s）。"
+
+msgid "Factory sync failed: %s"
+msgstr "同步出厂参数失败：%s"
+
+msgid "Fill Empty Fields from Factory"
+msgstr "从出厂分区补全空白项"
+
+msgid "Current PON configuration applied to kernel and zte-pond."
+msgstr "当前 PON 参数已实时应用至内核驱动与 zte-pond。"
+
+msgid "Apply failed: %s"
+msgstr "应用配置失败：%s"
+
+msgid "Apply Now"
+msgstr "立即应用"
+
+msgid "Factory Model"
+msgstr "出厂型号"
+
+msgid "Factory SN"
+msgstr "出厂 SN"
+
+msgid "Hardware Ver"
+msgstr "硬件版本"
+
+msgid "Vendor ID"
+msgstr "厂商代码"
+
+msgid "Factory MAC"
+msgstr "出厂 MAC"
+
+msgid "Detected PON Netdev"
+msgstr "当前 PON 接口"
+
+msgid "PON Custom Parameters"
+msgstr "PON 自定义参数配置"
+
+msgid "Configure optical mode, OLT credentials, ONU identity spoofing, and OMCI/OAM security options. Saving & Applying updates both the kernel driver and zte-pond live."
+msgstr "配置光口制式、OLT 认证凭据、ONU 设备伪装标识及 OMCI/OAM 底层通道参数。点击「保存并应用」后立即下发至内核与守护进程。"
+
+msgid "Link & Hardware"
+msgstr "链路与硬件"
+
+msgid "OLT Authentication"
+msgstr "OLT 认证凭据"
+
+msgid "ONU Identity"
+msgstr "ONU 身份伪装"
+
+msgid "Security & Channel"
+msgstr "安全与通道调优"
+
+msgid "Enable PON Subsystem"
+msgstr "启用 PON 光口子系统"
+
+msgid "Turn off to stop zte-pond and power down the optical TX laser."
+msgstr "关闭后将停止 zte-pond 守护进程并关断激光器发射。"
+
+msgid "PON Operating Mode"
+msgstr "PON 工作制式"
+
+msgid "Select the optical line protocol matching your ISP OLT."
+msgstr "选择与运营商 OLT 匹配的 PON 协议制式。"
+
+msgid "XG-PON (10G Downstream / 2.5G Upstream)"
+msgstr "XG-PON（下行 10G / 上行 2.5G）"
+
+msgid "GPON (2.5G Downstream / 1.25G Upstream)"
+msgstr "GPON（下行 2.5G / 上行 1.25G）"
+
+msgid "XGS-PON (10G Symmetric)"
+msgstr "XGS-PON（上下行对称 10G）"
+
+msgid "1G-EPON (1.25G Symmetric)"
+msgstr "1G-EPON（对称 1.25G）"
+
+msgid "10G-EPON Asymmetric (10G / 1G)"
+msgstr "10G-EPON 非对称（下行 10G / 上行 1G）"
+
+msgid "10G-EPON Symmetric (10G / 10G)"
+msgstr "10G-EPON 对称（上下行 10G）"
+
+msgid "PON Network Interface"
+msgstr "PON 网络接口名"
+
+msgid "Leave blank to auto-detect from Device Tree / sysfs (%s)."
+msgstr "留空自动从设备树 / sysfs 识别（当前为 %s）。"
+
+msgid "Auto-Apply BOSA Calibration"
+msgstr "开机自动加载光模块校准表"
+
+msgid "Automatically program factory GN28L96/GN28L97 optical lookup tables over I2C on startup."
+msgstr "启动时自动通过 I2C 刷入出厂 GN28L96/GN28L97 偏置与 APD 查表。"
+
+msgid "Optical I2C Bus Override"
+msgstr "光模块 I2C 总线覆盖"
+
+msgid "Optional I2C bus number (e.g. 0 or 1). Leave blank to auto-detect the DT i2c-pon bus."
+msgstr "可选指定 I2C 总线编号（如 0 或 1），留空自动探测设备树 i2c-pon 总线。"
+
+msgid "Auto-detect"
+msgstr "自动探测"
+
+msgid "Reported UNI GE Ports"
+msgstr "OMCI 上报电口数量"
+
+msgid "Number of PPTP Ethernet UNI ports advertised to the OLT over OMCI (1–8)."
+msgstr "通过 OMCI 向 OLT 上报的 PPTP 以太网 UNI 端口数量（1–8）。"
+
+msgid "PON Serial Number (SN)"
+msgstr "PON 序列号 (SN)"
+
+msgid "12-character ASCII+Hex (e.g. STAR147BB740) or 16-digit Hex. Blank uses factory SN."
+msgstr "12 位字符+十六进制（如 STAR147BB740）或 16 位十六进制；留空使用出厂 SN。"
+
+msgid "PON MAC Address"
+msgstr "PON MAC 地址"
+
+msgid "Custom ONU MAC address for ISP OLT / EPON / IPoE MAC authentication (e.g. AA:BB:CC:DD:EE:FF). Blank uses factory MAC."
+msgstr "自定义 ONU MAC 地址，用于部分地区 OLT / EPON / IPoE MAC 认证（如 AA:BB:CC:DD:EE:FF）；留空使用出厂 MAC。"
+
+msgid "LOID (Logical ONU ID)"
+msgstr "LOID（逻辑标识）"
+
+msgid "ISP Logical ONU Identifier for OMCI ME 256 / CTC OAM authentication (max 24 chars)."
+msgstr "用于 OMCI ME 256 / CTC OAM 认证的运营商逻辑标识（最多 24 字符）。"
+
+msgid "LOID Password"
+msgstr "LOID 密码"
+
+msgid "Optional LOID password paired with the LOID above (max 12 chars)."
+msgstr "可选的 LOID 认证密码（最多 12 字符）。"
+
+msgid "Registration ID / PLOAM Password"
+msgstr "Registration ID / PLOAM 认证密码"
+
+msgid "XG-PON/XGS-PON Registration ID (up to 36 ASCII or 72 hex chars) or GPON 10-byte PLOAM password."
+msgstr "XG-PON/XGS-PON 注册 ID（最多 36 ASCII 或 72 位十六进制）或 GPON 10 字节 PLOAM 密码。"
+
+msgid "Operator ID (OMCI ME 256)"
+msgstr "运营商代码 (Operator ID)"
+
+msgid "4-character operator code reported in OMCI ONU-2G / CTC attributes (e.g. CTC, CMCC, CUCC)."
+msgstr "在 OMCI ME 256 / CTC 属性中上报的 4 位运营商代码（如 CTC、CMCC、CUCC）。"
+
+msgid "Vendor ID (4 ASCII chars)"
+msgstr "厂商 ID（4 位 ASCII）"
+
+msgid "Reported in OMCI ME 256 Vendor ID. Blank derives from first 4 chars of SN or factory MTD."
+msgstr "OMCI ME 256 上报的厂商标识；留空自动取 SN 前 4 位或出厂分区值。"
+
+msgid "Equipment ID / Model"
+msgstr "设备型号 (Equipment ID)"
+
+msgid "Reported in OMCI ME 257 Equipment ID (max 20 chars)."
+msgstr "OMCI ME 257 上报的设备型号字符串（最多 20 字符）。"
+
+msgid "Hardware Version"
+msgstr "硬件版本号"
+
+msgid "Reported in OMCI ME 256 Version attribute (max 14 chars)."
+msgstr "OMCI ME 256 上报的硬件版本字符串（最多 14 字符）。"
+
+msgid "Software Version (Bank A)"
+msgstr "软件版本（主分区 A）"
+
+msgid "Active Software Image ME 7 version string (max 14 chars)."
+msgstr "OMCI ME 7 活跃镜像版本号（最多 14 字符）。"
+
+msgid "Software Version (Bank B)"
+msgstr "软件版本（备分区 B）"
+
+msgid "Standby Software Image ME 7 version string (max 14 chars)."
+msgstr "OMCI ME 7 备用镜像版本号（最多 14 字符）。"
+
+msgid "OMCC Protocol Version"
+msgstr "OMCC 协议版本"
+
+msgid "OMCI ME 257 OMCC version (blank = Auto: 0xa0 for GPON, 0xb4 for XG-PON/XGS-PON)."
+msgstr "OMCI ME 257 上报的 OMCC 版本（留空自动：GPON=0xa0，XG-PON/XGS-PON=0xb4）。"
+
+msgid "Auto (Mode Default)"
+msgstr "自动（随 PON 模式）"
+
+msgid "EPON OAM Profile"
+msgstr "EPON OAM 规范模板"
+
+msgid "Extended OAM dialect used when operating in EPON / 10G-EPON mode."
+msgstr "EPON / 10G-EPON 模式下使用的扩展 OAM 协议规范。"
+
+msgid "China Telecom (CTC)"
+msgstr "中国电信 (CTC)"
+
+msgid "China Mobile (CMCC)"
+msgstr "中国移动 (CMCC)"
+
+msgid "China Unicom (CUCC)"
+msgstr "中国联通 (CUCC)"
+
+msgid "IEEE 802.3ah Standard"
+msgstr "IEEE 802.3ah 标准"
+
+msgid "EPON Extended OAM OUI"
+msgstr "EPON 扩展 OAM OUI"
+
+msgid "3-byte Organizationally Unique Identifier in hex (e.g. 111111 for CTC)."
+msgstr "3 字节十六进制 OUI 厂商代码（如电信 CTC 为 111111）。"
+
+msgid "Disable Enhanced Security (ME 332)"
+msgstr "禁用增强安全控制 (ME 332)"
+
+msgid "Only enable for legacy OLTs that fail OMCI Enhanced Security Control handshake."
+msgstr "仅当老旧 OLT 在 ME 332 增强安全握手阶段异常时开启。"
+
+msgid "Enhanced Security Handshake Mode"
+msgstr "增强安全握手模式"
+
+msgid "Auto handles both standard 16-byte ITU-T G.988 and 17-byte ZTE OLT formats."
+msgstr "自动模式兼容标准 16 字节 ITU-T G.988 及中兴 OLT 17 字节格式。"
+
+msgid "Auto (Recommended)"
+msgstr "自动兼容（推荐）"
+
+msgid "Standard ITU-T G.988 (16-byte)"
+msgstr "标准 ITU-T G.988（16 字节）"
+
+msgid "ZTE OLT Compatibility (17-byte)"
+msgstr "中兴 OLT 兼容（17 字节）"
+
+msgid "Enhanced Security PSK"
+msgstr "增强安全预共享密钥 (PSK)"
+
+msgid "Pre-shared key source: \"sn_sn\" (default), \"zero\", or 32-char hex string."
+msgstr "预共享密钥来源：\"sn_sn\"（默认）、\"zero\" 或 32 位十六进制密钥。"
+
+msgid "Kernel OMCI TX Channel"
+msgstr "内核 OMCI 发送通道"
+
+msgid "Low-level ZX279133 OMCI transmission path. Keep Dual Auto unless debugging OLT quirks."
+msgstr "ZX279133 底层 OMCI 发送路径，日常请保持双通道自动。"
+
+msgid "5 — Dual Auto (Recommended)"
+msgstr "5 — 双通道自动（推荐）"
+
+msgid "0 — Native Hardware FIFO"
+msgstr "0 — 原生硬件 FIFO"
+
+msgid "1 — UGEM DMA Ring"
+msgstr "1 — UGEM DMA 环形队列"
+
+msgid "2 — Hybrid Mirror"
+msgstr "2 — 混合镜像模式"
+
+msgid "OMCI Integrity Key (IK) Activation"
+msgstr "OMCI 完整性密钥 (IK) 生效时机"
+
+msgid "Timing for enabling AES-CMAC OMCI integrity key after PLOAM Key_Report."
+msgstr "收到 PLOAM Key_Report 后启用 AES-CMAC OMCI 完整性校验的时机。"
+
+msgid "1 — Activate After Next TX (Recommended)"
+msgstr "1 — 下一帧发送后生效（推荐）"
+
+msgid "0 — Activate Immediately"
+msgstr "0 — 立即生效"
+
+msgid "2 — Delayed Compatibility"
+msgstr "2 — 延迟兼容模式"
+
+msgid "PON parameters saved and applied live."
+msgstr "PON 参数已保存并实时生效。"
+
+msgid "Failed to apply PON parameters: %s"
+msgstr "应用 PON 参数失败：%s"
+
+msgid "No OMCI frames match the current filter."
+msgstr "没有符合当前筛选条件的 OMCI 帧。"
+
+msgid "No OMCI frames captured in the kernel ring buffer yet."
+msgstr "内核抓包环形缓冲区暂无 OMCI 帧记录。"
+
+msgid "Time (s)"
+msgstr "时间 (秒)"
+
+msgid "Dir"
+msgstr "方向"
+
+msgid "MIC"
+msgstr "MIC"
+
+msgid "TCI"
+msgstr "TCI"
+
+msgid "Managed Entity"
+msgstr "管理实体 (ME)"
+
+msgid "Payload (Hex)"
+msgstr "报文负载 (Hex)"
+
+msgid "Captured: %d · Showing: %d"
+msgstr "累计抓取: %d · 当前显示: %d"
+
+msgid "Failed to capture OMCI ring: %s"
+msgstr "读取 OMCI 抓包环失败：%s"
+
+msgid "No zte-pond daemon events recorded yet."
+msgstr "zte-pond 守护进程暂无事件记录。"
+
+msgid "Seq / Time"
+msgstr "序号 / 时间"
+
+msgid "Event"
+msgstr "事件"
+
+msgid "Details"
+msgstr "详情"
+
+msgid "Backend did not return a file path"
+msgstr "后端未返回导出文件路径"
+
+msgid "%s ready for download."
+msgstr "%s 已生成，开始下载。"
+
+msgid "All Directions"
+msgstr "全部方向"
+
+msgid "RX (OLT -> ONU)"
+msgstr "RX（下行 OLT → ONU）"
+
+msgid "TX (ONU -> OLT)"
+msgstr "TX（上行 ONU → OLT）"
+
+msgid "Filter ME / Action / TCI / Hex..."
+msgstr "筛选 ME 名称 / 动作 / TCI / 十六进制..."
+
+msgid "Live OMCI Frame Capture Ring"
+msgstr "实时 OMCI 报文抓包环"
+
+msgid "Last 32 decoded OMCI messages from /dev/zte-pon hardware ring buffer"
+msgstr "来自 /dev/zte-pon 内核环形缓冲区的最近 32 帧解码 OMCI 报文"
+
+msgid "Capture Snapshot"
+msgstr "抓取最新快照"
+
+msgid "Control Plane Events (zte-pond)"
+msgstr "控制面事件流 (zte-pond)"
+
+msgid "Recent OMCI / OAM provisioning and state transition events"
+msgstr "最近发生的 OMCI / OAM 业务下发与状态变迁事件"
+
+msgid "Failed to load events: %s"
+msgstr "加载事件失败：%s"
+
+msgid "Refresh Events"
+msgstr "刷新事件"
+
+msgid "Factory Identity (TAGH0201) & Backup Center"
+msgstr "出厂硬件信息 (TAGH0201) 与备份中心"
+
+msgid "Read-only factory MTD metadata and one-click partition / diagnostic exports"
+msgstr "只读出厂 MTD 参数展示及关键分区 / 诊断日志一键导出"
+
+msgid "Parameter Partition"
+msgstr "出厂参数分区"
+
+msgid "Calibration Partition"
+msgstr "光模块校准分区"
+
+msgid "Model"
+msgstr "机型型号"
+
+msgid "Vendor ID / VSSN"
+msgstr "厂商 ID / VSSN"
+
+msgid "Factory LOID Password"
+msgstr "出厂 LOID 密码"
+
+msgid "Present (Protected)"
+msgstr "已写入（已脱敏保护）"
+
+msgid "Not Set"
+msgstr "未设置"
+
+msgid "Factory Parameter MTD"
+msgstr "出厂参数分区备份"
+
+msgid "Dump raw parameter tags partition containing SN, MAC, and TAGH0201 factory fields."
+msgstr "导出原始 parameter tags 分区镜像（包含出厂 SN、MAC 与 TAGH0201 参数）。"
+
+msgid "Factory parameter backup"
+msgstr "出厂参数分区备份"
+
+msgid "Download Parameter MTD"
+msgstr "下载参数分区"
+
+msgid "BOSA Calibration MTD"
+msgstr "光模块校准分区备份"
+
+msgid "Dump raw optical calibration partition (SG350H GN25L95_datas or F7005MV3 usercfg/parameter tags)."
+msgstr "导出原始光模块校准分区镜像（自动适配 SG350H GN25L95_datas 或 F7005MV3 usercfg）。"
+
+msgid "BOSA calibration backup"
+msgstr "光模块校准分区备份"
+
+msgid "Download Calibration MTD"
+msgstr "下载校准分区"
+
+msgid "Full Diagnostic Bundle"
+msgstr "完整诊断日志包"
+
+msgid "Collect PON telemetry, OMCI captures, NPU status, and redacted system logs (.tar.gz)."
+msgstr "一键打包脱敏后的 PON 状态遥测、OMCI 抓包、NPU 状态与系统日志（.tar.gz）。"
+
+msgid "Diagnostic bundle"
+msgstr "诊断日志包"
+
+msgid "Export Debug Archive"
+msgstr "导出诊断包"
+
+msgid "Click \"Load Registers\" to inspect live PON status summary and hardware registers."
+msgstr "点击「读取寄存器」查看实时 PON 状态摘要与硬件寄存器。"
+
+msgid "Hardware Register Inspector"
+msgstr "硬件寄存器实时检视器"
+
+msgid "Live PON status summary & hardware register dump"
+msgstr "实时采集 PON 状态摘要与硬件寄存器输出"
+
+msgid "Reading hardware registers..."
+msgstr "正在读取硬件寄存器..."
+
+msgid "(empty output)"
+msgstr "（无输出）"
+
+msgid "Error: %s"
+msgstr "错误：%s"
+
+msgid "Load Registers"
+msgstr "读取寄存器"
+
+msgid "Hardware register dump copied to clipboard."
+msgstr "硬件寄存器转储内容已复制到剪贴板。"
+
+msgid "Copy"
+msgstr "复制"
+
+msgid "Optical L2 Bridge Hardware Offload (D-13)"
+msgstr "纯二层光猫透明桥硬件加速 (D-13)"
+
+msgid "Zero-CPU PPU wire-speed bridging for PPPoE, IPv4, IPv6, IPTV & VLAN trunks"
+msgstr "PPU 微码零 CPU 线速转发 PPPoE、IPv4、IPv6、IPTV 与单线复用 VLAN Trunk"
+
+msgid "PPU Armed"
+msgstr "PPU 硬件加速已就绪"
+
+msgid "Standby"
+msgstr "待机"
+
+msgid "HW FDB: %d / %d"
+msgstr "硬件 FDB: %d / %d"
+
+msgid "Bridge"
+msgstr "网桥"
+
+msgid "PON Port"
+msgstr "光口接口"
+
+msgid "LAN Trunk / Ports"
+msgstr "LAN 端口 / Trunk"
+
+msgid "UNI → ANI VLAN"
+msgstr "UNI → ANI VLAN"
+
+msgid "GEM / USCH QID"
+msgstr "GEM / USCH 队列"
+
+msgid "HW FDB"
+msgstr "硬件 FDB"
+
+msgid "HW GEM RX / TX"
+msgstr "硬件 GEM 收 / 发"
+
+msgid "No pure-L2 optical bridge active."
+msgstr "当前无活跃的纯二层光口透明网桥。"

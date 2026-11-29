@@ -66,8 +66,14 @@ $(eval $(call SetupHostCommand,git,Please install Git (git-core) >= 1.7.12.2, \
 	git --exec-path | xargs -I % -- grep -q -- --recursive %/git-submodule, \
 	git submodule --help | grep -- --recursive))
 
+ifeq ($(HOST_OS),Darwin)
+$(eval $(call SetupHostCommand,rsync,Please install 'rsync', \
+	/usr/bin/rsync --version </dev/null, \
+	rsync --version </dev/null))
+else
 $(eval $(call SetupHostCommand,rsync,Please install 'rsync', \
 	rsync --version </dev/null))
+endif
 endif # IB
 
 ifeq ($(HOST_OS),Linux)
@@ -151,6 +157,7 @@ $(eval $(call SetupHostCommand,getopt, \
 	Please install an extended getopt version that supports --long, \
 	gnugetopt -o t --long test -- --test | grep '^ *--test *--', \
 	getopt -o t --long test -- --test | grep '^ *--test *--', \
+	/opt/homebrew/opt/gnu-getopt/bin/getopt -o t --long test -- --test | grep '^ *--test *--', \
 	/usr/local/opt/gnu-getopt/bin/getopt -o t --long test -- --test | grep '^ *--test *--', \
 	/opt/local/bin/getopt -o t --long test -- --test | grep '^ *--test *--'))
 

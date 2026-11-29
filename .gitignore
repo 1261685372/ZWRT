@@ -18,6 +18,7 @@
 /overlay
 /package/feeds
 /package/openwrt-packages
+/package/thirdparty
 /*.patch
 /llvm-bpf*
 key-build*

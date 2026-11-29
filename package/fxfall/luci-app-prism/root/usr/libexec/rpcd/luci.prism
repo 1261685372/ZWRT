@@ -1,0 +1,238 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# rpcd ubus backend for luci-app-prism
+
+if [ "$1" = "list" ]; then
+	cat <<'EOF'
+{
+	"status": {},
+	"action": { "name": "str" },
+	"get_profile": { "path": "str" },
+	"save_profile": { "path": "str", "content": "str" },
+	"apply_staged_profile": { "path": "str", "reload": true },
+	"validate_profile": { "path": "str" },
+	"check_update": {},
+	"download_core": {},
+	"install_core": { "orig_name": "str", "restart": true },
+	"logs": { "lines": 120 },
+	"diag": {}
+}
+EOF
+	exit 0
+fi
+
+. /usr/share/libubox/jshn.sh
+
+CTL="/usr/libexec/prism/prism-ctl"
+MEM="/usr/libexec/prism/prism-mem"
+
+safe_profile_path() {
+	local p="$1"
+	[ -n "$p" ] || p="$(uci -q get prism.config.active_profile || echo '/etc/prism/profiles/default.yaml')"
+	case "$p" in
+		''|*..*|*/|*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+		/etc/prism/*) printf '%s\n' "$p"; return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+read_input_json() {
+	local tmp="/tmp/prism_rpc_in.$$"
+	RPC_INPUT_BYTES=0
+	cat > "$tmp" 2>/dev/null || true
+	if [ -s "$tmp" ]; then
+		RPC_INPUT_BYTES="$(wc -c < "$tmp" 2>/dev/null | tr -d ' ' || echo 0)"
+		json_load_file "$tmp" 2>/dev/null || true
+	fi
+	rm -f "$tmp"
+}
+
+case "$1" in
+	call)
+		case "$2" in
+			status)
+				"$CTL" status
+				;;
+			action)
+				read_input_json
+				json_get_var act name
+				json_cleanup
+				case "$act" in
+					start|restart|reload)
+						enabled="$(uci -q get prism.config.enabled || echo '0')"
+						if [ "$enabled" != "1" ]; then
+							uci set prism.config.enabled='1'
+							uci commit prism
+						fi
+						/etc/init.d/prism "$act" </dev/null >/dev/null 2>&1
+						rc=$?
+						printf '{"ok":%s,"action":"%s"}\n' "$( [ "$rc" -eq 0 ] && echo true || echo false )" "$act"
+						;;
+					stop)
+						enabled="$(uci -q get prism.config.enabled || echo '0')"
+						if [ "$enabled" != "0" ]; then
+							uci set prism.config.enabled='0'
+							uci commit prism
+						fi
+						/etc/init.d/prism stop </dev/null >/dev/null 2>&1
+						rc=$?
+						printf '{"ok":%s,"action":"stop"}\n' "$( [ "$rc" -eq 0 ] && echo true || echo false )"
+						;;
+					flush_mem)
+						"$CTL" flush-mem >/dev/null 2>&1
+						printf '{"ok":true,"action":"flush_mem"}\n'
+						;;
+					wipe_fakeip)
+						[ -x "$MEM" ] && "$MEM" wipe fake >/dev/null 2>&1 || true
+						rm -f /var/run/prism/cache.db /etc/prism/store/cache.db
+						printf '{"ok":true,"action":"wipe_fakeip"}\n'
+						;;
+					update_sub)
+						"$CTL" update-sub
+						;;
+					update_chnroute)
+						"$CTL" update-chnroute
+						;;
+					update_geodata)
+						"$CTL" update-geodata
+						;;
+					download_ui)
+						"$CTL" download-ui
+						;;
+					clear_logs)
+						"$CTL" clear-logs
+						;;
+					fw_reload)
+						"$CTL" fw-reload >/dev/null 2>&1
+						rc=$?
+						printf '{"ok":%s,"action":"fw_reload"}\n' "$( [ "$rc" -eq 0 ] && echo true || echo false )"
+						;;
+					*)
+						printf '{"ok":false,"error":"unknown action"}\n'
+						;;
+				esac
+				;;
+			get_profile)
+				read_input_json
+				json_get_var req_path path
+				json_cleanup
+				if ! target="$(safe_profile_path "$req_path")"; then
+					printf '{"ok":false,"error":"invalid profile path"}\n'
+					exit 0
+				fi
+				"$CTL" prepare >/dev/null 2>&1 || true
+				sz=0
+				if [ -f "$target" ]; then
+					sz="$(wc -c < "$target" 2>/dev/null | tr -d ' ' || echo 0)"
+				fi
+				if [ "${sz:-0}" -gt 98304 ]; then
+					json_init
+					json_add_boolean ok 1
+					json_add_boolean use_direct 1
+					json_add_string path "$target"
+					json_add_int bytes "$sz"
+					json_dump
+					echo ""
+					exit 0
+				fi
+				content=""
+				[ -f "$target" ] && content="$(cat "$target" 2>/dev/null || true)"
+				json_init
+				json_add_boolean ok 1
+				json_add_string path "$target"
+				json_add_int bytes "${sz:-0}"
+				json_add_string content "$content"
+				json_dump
+				echo ""
+				;;
+			save_profile)
+				read_input_json
+				json_get_type ctype content
+				json_get_var req_path path
+				json_get_var body content
+				if [ "$ctype" != "string" ] && [ "${RPC_INPUT_BYTES:-0}" -gt 16 ]; then
+					json_cleanup
+					printf '{"ok":false,"error":"profile payload too large for ubus; please use staged upload"}\n'
+					exit 0
+				fi
+				if [ -z "$body" ]; then
+					json_cleanup
+					printf '{"ok":false,"error":"profile content cannot be empty"}\n'
+					exit 0
+				fi
+				if ! target="$(safe_profile_path "$req_path")"; then
+					json_cleanup
+					printf '{"ok":false,"error":"invalid profile path"}\n'
+					exit 0
+				fi
+				tmp="/tmp/prism_profile_stage.yaml"
+				printf '%s\n' "$body" > "$tmp"
+				json_cleanup
+				"$CTL" apply-profile "$tmp" "$target" "0"
+				;;
+			apply_staged_profile)
+				read_input_json
+				json_get_var req_path path
+				json_get_var do_reload reload
+				json_cleanup
+				if ! target="$(safe_profile_path "$req_path")"; then
+					rm -f /tmp/prism_profile_stage.yaml
+					printf '{"ok":false,"error":"invalid profile path"}\n'
+					exit 0
+				fi
+				rflag="0"
+				case "$do_reload" in 1|true) rflag="1" ;; esac
+				"$CTL" apply-profile "/tmp/prism_profile_stage.yaml" "$target" "$rflag"
+				;;
+			validate_profile)
+				read_input_json
+				json_get_var req_path path
+				json_cleanup
+				if ! target="$(safe_profile_path "$req_path")"; then
+					printf '{"ok":false,"error":"invalid profile path"}\n'
+					exit 0
+				fi
+				"$CTL" validate-profile "$target"
+				;;
+			check_update)
+				"$CTL" check-update
+				;;
+			download_core)
+				"$CTL" download-core
+				;;
+			install_core)
+				read_input_json
+				json_get_var orig_name orig_name
+				json_get_var do_restart restart
+				json_cleanup
+				rflag="0"
+				case "$do_restart" in 1|true) rflag="1" ;; esac
+				"$CTL" install-core "/tmp/prism_core_upload.bin" "$orig_name" "$rflag"
+				;;
+			logs)
+				read_input_json
+				json_get_var n lines
+				json_cleanup
+				case "$n" in ''|*[!0-9]*) n=120 ;; esac
+				[ "$n" -gt 400 ] && n=400
+				out="$(logread 2>/dev/null | grep -Ei 'prism|mihomo|npu_tun|sec|tun:' | tail -n "$n" || true)"
+				if [ -z "$out" ] && [ -s /var/run/prism/prism.log ]; then
+					out="$(tail -n "$n" /var/run/prism/prism.log 2>/dev/null || true)"
+				fi
+				json_init
+				json_add_boolean ok 1
+				json_add_string logs "$out"
+				json_dump
+				echo ""
+				;;
+			diag)
+				out="$("$CTL" diag 2>&1 || true)"
+				json_init
+				json_add_boolean ok 1
+				json_add_string diag "$out"
+				json_dump
+				echo ""
+				;;
+		esac
+		;;
+esac

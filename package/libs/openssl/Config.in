@@ -81,6 +81,15 @@ config OPENSSL_WITH_TLS13
 		 * to increase performance by reducing the number of round-trips
 		   when performing a full handshake.
 
+config OPENSSL_WITH_KTLS
+	bool
+	default y if TARGET_zte_zx279133
+	prompt "Enable Kernel TLS (kTLS) hardware offload support"
+	select PACKAGE_kmod-tls if TARGET_zte_zx279133
+	help
+		Enable OpenSSL native Kernel TLS (enable-ktls) record-layer
+		offload via Linux net/tls and hardware AEAD drivers.
+
 config OPENSSL_WITH_DTLS
 	bool
 	prompt "Enable DTLS support"
@@ -133,7 +142,7 @@ config OPENSSL_WITH_CHACHA_POLY1305
 
 config OPENSSL_PREFER_CHACHA_OVER_GCM
 	bool
-	default y if !x86_64
+	default y if !x86_64 && !TARGET_zte_zx279133
 	prompt "Prefer ChaCha20-Poly1305 over AES-GCM by default"
 	depends on OPENSSL_WITH_CHACHA_POLY1305
 	help
@@ -188,6 +197,7 @@ config OPENSSL_WITH_SEED
 
 config OPENSSL_WITH_SM234
 	bool
+	default y if TARGET_zte_zx279133
 	prompt "Enable SM2/3/4 algorithms support"
 	help
 		These algorithms are a set of "Commercial Cryptography"
@@ -288,6 +298,14 @@ config OPENSSL_ENGINE_BUILTIN_DEVCRYPTO
 		Even though configuration is not strictly needed, it is worth seeing
 		https://openwrt.org/docs/techref/hardware/cryptographic.hardware.accelerators
 		for information on how to configure the engine.
+
+config OPENSSL_ENGINE_BUILTIN_DEVCRYPTO_KMOD
+	bool
+	default y if OPENSSL_ENGINE_BUILTIN_DEVCRYPTO && !TARGET_zte_zx279133
+
+config OPENSSL_ENGINE_DEVCRYPTO_KMOD
+	bool
+	default y if PACKAGE_libopenssl-devcrypto && !TARGET_zte_zx279133
 
 config OPENSSL_ENGINE_BUILTIN_PADLOCK
 	bool

@@ -1,0 +1,120 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+STOP=15
+USE_PROCD=1
+
+PROG_CTL="/usr/libexec/prism/prism-ctl"
+RUNTIME_DIR="/var/run/prism"
+POSTUP_PID_FILE="/var/run/prism/postup.pid"
+
+kill_stale_postup() {
+	if [ -f "$POSTUP_PID_FILE" ]; then
+		local old_pid
+		old_pid="$(cat "$POSTUP_PID_FILE" 2>/dev/null || true)"
+		rm -f "$POSTUP_PID_FILE"
+		case "$old_pid" in
+			''|*[!0-9]*) ;;
+			*)
+				if kill -0 "$old_pid" 2>/dev/null; then
+					kill "$old_pid" 2>/dev/null || true
+					wait "$old_pid" 2>/dev/null || true
+				fi
+				;;
+		esac
+	fi
+}
+
+wait_core_stopped() {
+	local tun_dev pids i=0
+	tun_dev="$(uci -q get prism.config.tun_device || echo 'prism0')"
+	while [ "$i" -lt 6 ]; do
+		pids="$(pgrep -f "$RUNTIME_DIR/config.yaml" 2>/dev/null || true)"
+		if [ -z "$pids" ] && [ ! -d "/sys/class/net/$tun_dev" ]; then
+			return 0
+		fi
+		if [ "$i" -eq 4 ] && [ -n "$pids" ]; then
+			kill $pids 2>/dev/null || true
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	return 0
+}
+
+boot() {
+	start "$@"
+}
+
+start_service() {
+	local enabled core_bin npu_offload
+	kill_stale_postup
+
+	config_load prism
+	config_get_bool enabled config enabled 0
+	if [ "$enabled" -ne 1 ]; then
+		"$PROG_CTL" down >/dev/null 2>&1 || true
+		return 0
+	fi
+
+	config_get_bool npu_offload config npu_offload 1
+
+	if [ ! -c /dev/net/tun ]; then
+		modprobe tun >/dev/null 2>&1 || insmod tun >/dev/null 2>&1 || true
+		if [ ! -c /dev/net/tun ]; then
+			logger -t prism "error: /dev/net/tun device not available (is kmod-npu-tun/kmod-tun loaded?)"
+		fi
+	fi
+
+	if ! "$PROG_CTL" prepare; then
+		logger -t prism "prepare failed (missing core binary, invalid profile, or flowproxy DNS conflict)"
+		return 1
+	fi
+
+	core_bin="$("$PROG_CTL" resolve-core)"
+	[ -n "$core_bin" ] && [ -x "$core_bin" ] || {
+		"$PROG_CTL" set-error "core binary not found or not executable (upload or download core in Core tab)" >/dev/null 2>&1 || true
+		logger -t prism "core binary not found or not executable"
+		return 1
+	}
+
+	logger -t prism "starting core: $core_bin -d $RUNTIME_DIR -f $RUNTIME_DIR/config.yaml (npu_offload=$npu_offload)"
+
+	procd_open_instance "core"
+	procd_set_param command "$core_bin" -d "$RUNTIME_DIR" -f "$RUNTIME_DIR/config.yaml"
+	if [ "$npu_offload" -eq 0 ]; then
+		procd_set_param env MIHOMO_NO_HW_SEC=1
+	fi
+	procd_set_param limits nofile="65535 65535"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	mkdir -p "$RUNTIME_DIR"
+	"$PROG_CTL" post-up </dev/null >/dev/null 2>&1 &
+	echo "$!" > "$POSTUP_PID_FILE"
+}
+
+stop_service() {
+	kill_stale_postup
+	"$PROG_CTL" down >/dev/null 2>&1 || true
+}
+
+reload_service() {
+	stop
+	wait_core_stopped
+	start
+}
+
+service_stopped() {
+	wait_core_stopped
+	"$PROG_CTL" flush-mem >/dev/null 2>&1 || true
+	procd_open_service "$(basename "${basescript:-$initscript}")" "$initscript"
+	service_triggers
+	procd_close_service
+}
+
+service_triggers() {
+	procd_add_reload_trigger "prism"
+}

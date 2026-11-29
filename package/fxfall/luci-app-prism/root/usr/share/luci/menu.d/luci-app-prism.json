@@ -1,0 +1,14 @@
+{
+	"admin/services/prism": {
+		"title": "Prism 棱镜分流",
+		"order": 58,
+		"action": {
+			"type": "view",
+			"path": "prism/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-prism" ],
+			"uci": { "prism": true }
+		}
+	}
+}

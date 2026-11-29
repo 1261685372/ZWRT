@@ -1,0 +1,413 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# ZTE ZX279133 Native PON v3.0 Orchestrator (LuCI <-> /etc/config/pon <-> /dev/zte-pon)
+
+set -eu
+
+MGR_LOCK_DIR="/var/lock/zte-pon-mgr.lock"
+FACTORY_CACHE="/tmp/zte-pon-factory"
+CALIB_STATE="/var/run/zte-pon-calib.state"
+LOCK_HELD=0
+
+fail() {
+	echo "zte-pon-mgr: $*" >&2
+	exit 1
+}
+
+json_escape() {
+	printf '%s' "${1:-}" | awk '
+		BEGIN { ORS = "" }
+		{
+			gsub(/\\/, "\\\\")
+			gsub(/"/, "\\\"")
+			gsub(/\r/, "")
+			gsub(/\t/, "\\t")
+			if (NR > 1)
+				printf "\\n"
+			printf "%s", $0
+		}
+	'
+}
+
+acquire_mgr_lock() {
+	local tries=15 old_pid
+	mkdir -p /var/lock
+	while [ "$tries" -gt 0 ]; do
+		if mkdir "$MGR_LOCK_DIR" 2>/dev/null; then
+			printf '%s\n' "$$" > "$MGR_LOCK_DIR/pid"
+			LOCK_HELD=1
+			return 0
+		fi
+		if [ -r "$MGR_LOCK_DIR/pid" ]; then
+			old_pid="$(cat "$MGR_LOCK_DIR/pid" 2>/dev/null || true)"
+			case "$old_pid" in
+				''|*[!0-9]*)
+					rm -rf "$MGR_LOCK_DIR" 2>/dev/null || true
+					continue
+					;;
+				*)
+					if ! kill -0 "$old_pid" 2>/dev/null; then
+						rm -rf "$MGR_LOCK_DIR" 2>/dev/null || true
+						continue
+					fi
+					;;
+			esac
+		fi
+		tries=$((tries - 1))
+		sleep 1
+	done
+	fail "another zte-pon-mgr operation is currently running"
+}
+
+release_mgr_lock() {
+	if [ "$LOCK_HELD" -eq 1 ]; then
+		rm -rf "$MGR_LOCK_DIR" 2>/dev/null || true
+		LOCK_HELD=0
+	fi
+}
+trap release_mgr_lock EXIT INT TERM
+
+find_pon_netdev() {
+	local p dev=""
+	for p in /sys/bus/platform/drivers/zx279133-pon/*/net/*; do
+		[ -d "$p" ] || continue
+		dev="${p##*/}"
+		[ -n "$dev" ] && { printf '%s\n' "$dev"; return 0; }
+	done
+	dev="$(uci -q get pon.main.device || true)"
+	if [ -n "$dev" ] && [ -d "/sys/class/net/$dev" ]; then
+		printf '%s\n' "$dev"
+		return 0
+	fi
+	[ -d /sys/class/net/pon ] && { printf 'pon\n'; return 0; }
+	return 1
+}
+
+has_pon_hardware() {
+	[ -d /sys/firmware/devicetree/base/soc/ethernet@19000000/pon ] || \
+	[ -d /sys/firmware/devicetree/base/soc/nppt@19000000/pon ] || \
+	[ -c /dev/zte-pon ] || \
+	find_pon_netdev >/dev/null 2>&1
+}
+
+wait_for_driver() {
+	local tries=25
+	if [ ! -c /dev/zte-pon ]; then
+		modprobe npu-pon >/dev/null 2>&1 || true
+	fi
+	while [ "$tries" -gt 0 ]; do
+		[ -c /dev/zte-pon ] && return 0
+		sleep 1
+		tries=$((tries - 1))
+	done
+	return 1
+}
+
+find_mtd_dev() {
+	local target="$1"
+	awk -v target="$target" '
+		NR > 1 {
+			line = $0
+			idx = index(line, "\"")
+			if (idx > 0) {
+				part = substr(line, idx + 1)
+				sub(/".*$/, "", part)
+				if (part == target) {
+					dev = $1
+					sub(/:.*/, "", dev)
+					print "/dev/" dev
+					exit
+				}
+			}
+		}
+	' /proc/mtd 2>/dev/null || true
+}
+
+derive_short_equip_id() {
+	local raw="${1:-}" short=""
+	short="${raw##* }"
+	[ -n "$short" ] || short="$raw"
+	printf '%.20s' "$short"
+}
+
+derive_vendor_id() {
+	local sn="${1:-}" fallback="${2:-}" pfx=""
+	if [ "${#sn}" -eq 12 ]; then
+		pfx="$(printf '%.4s' "$sn")"
+		case "$pfx" in
+			*[!A-Za-z0-9]*) pfx="" ;;
+		esac
+	elif [ "${#sn}" -eq 16 ]; then
+		case "$sn" in
+			*[!0-9A-Fa-f]*) pfx="" ;;
+			*)
+				pfx="$(awk -v s="$sn" 'BEGIN {
+					hd = "0123456789ABCDEF"
+					u = toupper(s)
+					out = ""
+					for (i = 0; i < 4; i++) {
+						hi = index(hd, substr(u, i * 2 + 1, 1)) - 1
+						lo = index(hd, substr(u, i * 2 + 2, 1)) - 1
+						v = hi * 16 + lo
+						if ((v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122))
+							out = out sprintf("%c", v)
+						else {
+							out = ""
+							break
+						}
+					}
+					printf "%s", out
+				}' 2>/dev/null || true)"
+				;;
+		esac
+	fi
+	if [ -n "$pfx" ]; then
+		printf '%s' "$pfx"
+	elif [ "${#fallback}" -eq 4 ]; then
+		printf '%s' "$fallback"
+	fi
+}
+
+load_factory_vars() {
+	local refresh="${1:-0}"
+	FACTORY_MODEL=""
+	FACTORY_HW_VER=""
+	FACTORY_SN=""
+	FACTORY_VENDOR_ID=""
+	FACTORY_REGID=""
+	FACTORY_LOID=""
+	FACTORY_LOID_PASSWORD=""
+
+	if [ "$refresh" = "1" ] || [ ! -s "$FACTORY_CACHE" ]; then
+		/usr/sbin/zte-ponctl factory --refresh >/dev/null 2>&1 || true
+	fi
+	if [ -r "$FACTORY_CACHE" ]; then
+		FACTORY_MODEL="$(awk -F= '$1=="factory_model"{print substr($0,index($0,"=")+1)}' "$FACTORY_CACHE")"
+		FACTORY_HW_VER="$(awk -F= '$1=="factory_hw_ver"{print substr($0,index($0,"=")+1)}' "$FACTORY_CACHE")"
+		FACTORY_SN="$(awk -F= '$1=="factory_sn"{print substr($0,index($0,"=")+1)}' "$FACTORY_CACHE")"
+		FACTORY_VENDOR_ID="$(awk -F= '$1=="factory_vendor_id"{print substr($0,index($0,"=")+1)}' "$FACTORY_CACHE")"
+		FACTORY_REGID="$(awk -F= '$1=="factory_regid"{print substr($0,index($0,"=")+1)}' "$FACTORY_CACHE")"
+		FACTORY_LOID="$(awk -F= '$1=="factory_loid"{print substr($0,index($0,"=")+1)}' "$FACTORY_CACHE")"
+		FACTORY_LOID_PASSWORD="$(awk -F= '$1=="factory_loid_password"{print substr($0,index($0,"=")+1)}' "$FACTORY_CACHE")"
+	fi
+}
+
+sync_factory_defaults() {
+	local refresh="${1:-0}" changed=0 cur_sn eff_sn vid eqid
+	load_factory_vars "$refresh"
+	[ -n "$FACTORY_SN" ] || fail "factory parameter partition unavailable"
+
+	[ -f /etc/config/pon ] || touch /etc/config/pon
+	uci -q get pon.main >/dev/null 2>&1 || { uci set pon.main='pon'; changed=1; }
+	cur_sn="$(uci -q get pon.main.serial_number || true)"
+
+	# Only fill empty hardware identity fields when explicitly requested via sync-factory;
+	# NEVER backfill factory RegID/LOID and NEVER overwrite LuCI-configured values.
+	if [ -z "$cur_sn" ]; then
+		uci set "pon.main.serial_number=$FACTORY_SN"
+		eff_sn="$FACTORY_SN"
+		changed=1
+	else
+		eff_sn="$cur_sn"
+	fi
+
+	vid="$(derive_vendor_id "$eff_sn" "$FACTORY_VENDOR_ID")"
+	if [ -z "$(uci -q get pon.main.vendor_id || true)" ] && [ -n "$vid" ]; then
+		uci set "pon.main.vendor_id=$vid"
+		changed=1
+	fi
+
+	eqid="$(derive_short_equip_id "$FACTORY_MODEL")"
+	if [ -z "$(uci -q get pon.main.equipment_id || true)" ] && [ -n "$eqid" ]; then
+		uci set "pon.main.equipment_id=$eqid"
+		changed=1
+	fi
+
+	if [ -z "$(uci -q get pon.main.hardware_version || true)" ] && [ -n "$FACTORY_HW_VER" ]; then
+		uci set "pon.main.hardware_version=$(printf '%.14s' "$FACTORY_HW_VER")"
+		changed=1
+	fi
+	[ "$changed" -eq 1 ] && uci commit pon
+}
+
+apply_pon() {
+	local action="$1" force_reinit="$2" enabled auto_cal pon_dev=""
+
+	has_pon_hardware || return 0
+	acquire_mgr_lock
+
+	# Warm up factory cache without mutating blank UCI fields in /etc/config/pon
+	if [ ! -s "$FACTORY_CACHE" ] && [ -x /usr/sbin/zte-ponctl ]; then
+		/usr/sbin/zte-ponctl factory >/dev/null 2>&1 || true
+	fi
+
+	enabled="$(uci -q get pon.main.enabled || echo 1)"
+	auto_cal="$(uci -q get pon.main.auto_calibrate || echo 1)"
+	pon_dev="$(find_pon_netdev 2>/dev/null || true)"
+
+	if [ "$enabled" = "0" ]; then
+		[ -x /etc/init.d/zte-pond ] && /etc/init.d/zte-pond stop 2>/dev/null || true
+		[ -n "$pon_dev" ] && ip link set dev "$pon_dev" down 2>/dev/null || true
+		[ -c /dev/zte-pon ] && /usr/sbin/zte-ponctl stop 2>/dev/null || true
+		return 0
+	fi
+
+	wait_for_driver || fail "/dev/zte-pon is not available"
+	pon_dev="$(find_pon_netdev 2>/dev/null || true)"
+	[ -n "$pon_dev" ] && ip link set dev "$pon_dev" up 2>/dev/null || true
+
+	if [ "$auto_cal" = "1" ] && [ ! -s "$CALIB_STATE" ] && [ -x /usr/sbin/zte-pon-calibrate ]; then
+		/usr/sbin/zte-pon-calibrate >/dev/null 2>&1 || true
+	fi
+
+	if [ "$force_reinit" = "1" ]; then
+		/usr/sbin/zte-ponctl apply --reinit
+	else
+		/usr/sbin/zte-ponctl apply
+	fi
+
+	if [ -x /etc/init.d/zte-pond ]; then
+		if pgrep -f '/usr/sbin/zte-pond' >/dev/null 2>&1; then
+			/etc/init.d/zte-pond reload >/dev/null 2>&1 || true
+		else
+			/etc/init.d/zte-pond start >/dev/null 2>&1 || true
+		fi
+	fi
+	logger -t zte-pon "Applied native PON settings ($action)"
+}
+
+dump_mtd_partition() {
+	local kind="$1" out="$2" dev="" part_name=""
+	if [ "$kind" = "param" ]; then
+		for part_name in "parameter tags" "parameter_tags"; do
+			dev="$(find_mtd_dev "$part_name")"
+			[ -n "$dev" ] && break
+		done
+	else
+		for part_name in "GN25L95_datas" "GN25L95-datas" "usercfg" "parameter tags"; do
+			dev="$(find_mtd_dev "$part_name")"
+			[ -n "$dev" ] && break
+		done
+	fi
+	[ -n "$dev" ] && [ -r "$dev" ] || fail "MTD partition ($kind) not found"
+	rm -f "$out"
+	dd if="$dev" of="$out" bs=65536 2>/dev/null || fail "Failed reading $dev"
+	chmod 0600 "$out"
+	printf '{"ok":true,"path":"%s","device":"%s","partition":"%s"}\n' \
+		"$(json_escape "$out")" "$(json_escape "$dev")" "$(json_escape "$part_name")"
+}
+
+cmd="${1:-status}"
+shift || true
+
+case "$cmd" in
+	boot)
+		apply_pon boot 0
+		;;
+	apply)
+		apply_pon apply 0
+		printf '{"ok":true}\n'
+		;;
+	reinit)
+		apply_pon reinit 1
+		printf '{"ok":true}\n'
+		;;
+	stop)
+		acquire_mgr_lock
+		pon_dev="$(find_pon_netdev 2>/dev/null || true)"
+		[ -x /etc/init.d/zte-pond ] && /etc/init.d/zte-pond stop 2>/dev/null || true
+		[ -n "$pon_dev" ] && ip link set dev "$pon_dev" down 2>/dev/null || true
+		[ -c /dev/zte-pon ] && /usr/sbin/zte-ponctl stop 2>/dev/null || true
+		printf '{"ok":true}\n'
+		;;
+	register)
+		acquire_mgr_lock
+		wait_for_driver || fail "/dev/zte-pon is not ready"
+		/usr/sbin/zte-ponctl apply
+		/usr/sbin/zte-ponctl reregister
+		pon_dev="$(find_pon_netdev 2>/dev/null || true)"
+		[ -n "$pon_dev" ] && ip link set dev "$pon_dev" up 2>/dev/null || true
+		printf '{"ok":true}\n'
+		;;
+	calibrate)
+		acquire_mgr_lock
+		wait_for_driver || fail "/dev/zte-pon is not ready"
+		/usr/sbin/zte-ponctl recalibrate >/dev/null
+		printf '{"ok":true}\n'
+		;;
+	sync-factory)
+		acquire_mgr_lock
+		sync_factory_defaults 1
+		release_mgr_lock
+		if [ -c /dev/zte-pon ]; then
+			apply_pon sync-factory 0 >/dev/null 2>&1 || true
+		fi
+		printf '{"ok":true,"sn":"%s","model":"%s","equipment_id":"%s","hw_ver":"%s","vendor_id":"%s","regid_set":%s,"loid_set":%s}\n' \
+			"$(json_escape "$FACTORY_SN")" \
+			"$(json_escape "$FACTORY_MODEL")" \
+			"$(json_escape "$(derive_short_equip_id "$FACTORY_MODEL")")" \
+			"$(json_escape "$FACTORY_HW_VER")" \
+			"$(json_escape "$(derive_vendor_id "$FACTORY_SN" "$FACTORY_VENDOR_ID")")" \
+			"$([ -n "$FACTORY_REGID" ] && echo true || echo false)" \
+			"$([ -n "$FACTORY_LOID" ] && echo true || echo false)"
+		;;
+	backup-param)
+		dump_mtd_partition "param" "/tmp/zte-pon-mtd-param.bin"
+		;;
+	backup-calib)
+		dump_mtd_partition "calib" "/tmp/zte-pon-mtd-calib.bin"
+		;;
+	collect-debug)
+		acquire_mgr_lock
+		out="$(/usr/sbin/zte-pon-debug collect | tail -n 1)"
+		[ -n "$out" ] && [ -f "$out" ] || fail "Diagnostic archive generation failed"
+		chmod 0600 "$out"
+		printf '{"ok":true,"path":"%s","filename":"zte-pon-debug.tar.gz"}\n' "$(json_escape "$out")"
+		;;
+	capture-omci)
+		exec /usr/sbin/zte-ponctl omci-dump
+		;;
+	capture-omci-json)
+		exec /usr/sbin/zte-ponctl omci-dump --json
+		;;
+	hw-regs)
+		if [ -x /usr/sbin/zte-pon-debug ]; then
+			/usr/sbin/zte-pon-debug summary 2>&1 || true
+			printf '\n=== [4] ZX279133 PON / NPU Hardware Registers ===\n'
+			/usr/sbin/zte-pon-debug regs 2>&1 || true
+		else
+			/usr/sbin/zte-ponctl status 2>&1 || true
+		fi
+		;;
+	events)
+		if [ -S /var/run/zte-pond.sock ] && [ -x /usr/bin/zte-pondctl ]; then
+			exec /usr/bin/zte-pondctl events --after 0
+		fi
+		printf '[]\n'
+		;;
+	status-json)
+		exec /usr/sbin/zte-ponctl status-json
+		;;
+	factory)
+		exec /usr/sbin/zte-ponctl factory
+		;;
+	i2c|ddm)
+		exec /usr/sbin/zte-ponctl ddm
+		;;
+	status|dump)
+		exec /usr/sbin/zte-ponctl dump
+		;;
+	gemport|datapath)
+		exec /usr/sbin/zte-ponctl datapath
+		;;
+	l2br)
+		exec /usr/sbin/zte-ponctl l2br
+		;;
+	l2br-json)
+		exec /usr/sbin/zte-ponctl l2br-json
+		;;
+	*)
+		echo "Usage: zte-pon-mgr {boot|apply|reinit|stop|register|calibrate|sync-factory|backup-param|backup-calib|collect-debug|capture-omci|capture-omci-json|hw-regs|events|status-json|l2br|l2br-json|factory|ddm|datapath|status}" >&2
+		exit 1
+		;;
+esac

@@ -1,0 +1,292 @@
+#!/bin/sh /etc/rc.common
+# FlowProxy - Traffic Diversion Service
+
+START=99
+STOP=10
+USE_PROCD=1
+
+# Skip loading runtime helpers during offline image rootfs assembly (IPKG_INSTROOT non-empty)
+if [ -z "$IPKG_INSTROOT" ]; then
+	. /usr/share/flowproxy/common.sh
+fi
+
+_stop_unlocked() {
+	local mode="$1"
+	log_msg info "Stopping FlowProxy..."
+	local wd_pid
+	wd_pid=$(cat "$WD_PID_FILE" 2>/dev/null)
+	rm -f "$STATE_FILE" "$DEGRADED_FILE" "$PAUSE_REASON_FILE" "$GEN_FILE" "$TARGET_FILE" "$WD_CFG_FILE" "$WD_PID_FILE"
+	if [ -n "$wd_pid" ] && kill -0 "$wd_pid" 2>/dev/null; then
+		kill -TERM "$wd_pid" 2>/dev/null || true
+	fi
+	_exec_clean_fd /etc/init.d/flowproxy-dns stop >/dev/null 2>&1 || true
+	delete_route
+	delete_nft
+	if [ "$mode" != "preserve_dns" ]; then
+		cleanup_dns || log_msg warn "cleanup_dns reported an error while stopping"
+	fi
+	rm -f "$NFT_CONF"
+	write_health_status "inactive" 0 0 0
+	log_msg info "FlowProxy stopped; original DNS restored"
+}
+
+_get_watchdog_gen() {
+	local force_new="$1"
+	local proxy_ip probe_iface dev_fb node_fb probe_mode socks_port interval timeout fail_th rec_th
+	proxy_ip=$(uci -q get "$UCI_CONFIG.global.proxy_server_ip_addr")
+	probe_iface=$(resolve_proxy_iface "" "$proxy_ip")
+	dev_fb=$(uci -q get "$UCI_CONFIG.global.device_fallback_enabled"); dev_fb="${dev_fb:-1}"
+	node_fb=$(uci -q get "$UCI_CONFIG.global.node_fallback_enabled"); node_fb="${node_fb:-0}"
+	probe_mode=$(uci -q get "$UCI_CONFIG.global.device_probe_mode"); probe_mode="${probe_mode:-arp}"
+	socks_port=$(uci -q get "$UCI_CONFIG.global.health_socks_port"); socks_port="${socks_port:-7890}"
+	interval=$(uci -q get "$UCI_CONFIG.global.health_interval"); interval="${interval:-5}"
+	timeout=$(uci -q get "$UCI_CONFIG.global.health_timeout"); timeout="${timeout:-5}"
+	fail_th=$(uci -q get "$UCI_CONFIG.global.health_failures"); fail_th="${fail_th:-3}"
+	rec_th=$(uci -q get "$UCI_CONFIG.global.health_successes"); rec_th="${rec_th:-2}"
+
+	local cur_cfg="${proxy_ip}|${probe_iface}|${dev_fb}|${node_fb}|${probe_mode}|${socks_port}|${interval}|${timeout}|${fail_th}|${rec_th}"
+	local old_cfg old_gen
+	old_cfg=$(cat "$WD_CFG_FILE" 2>/dev/null)
+	old_gen=$(cat "$GEN_FILE" 2>/dev/null)
+
+	if [ "$force_new" != "1" ] && [ -n "$old_gen" ] && [ "$cur_cfg" = "$old_cfg" ]; then
+		echo "$old_gen"
+		return
+	fi
+
+	local new_gen
+	new_gen="$(date +%s)-$$"
+	echo "$cur_cfg" > "$WD_CFG_FILE"
+	echo "$new_gen" > "$GEN_FILE"
+	echo "$new_gen"
+}
+
+_has_auto_ip_updates() {
+	[ "${FP_APPLE:-0}" = "1" ] || [ "${FP_MICROSOFT:-0}" = "1" ] && return 0
+	local sections s enabled auto_upd url path
+	sections=$(uci -q show "$UCI_CONFIG" | sed -n 's/^flowproxy\.\([^.=]*\)=nftset$/\1/p')
+	for s in $sections; do
+		enabled=$(uci -q get "$UCI_CONFIG.$s.enabled"); enabled="${enabled:-1}"
+		[ "$enabled" = "0" ] && continue
+		auto_upd=$(uci -q get "$UCI_CONFIG.$s.auto_update")
+		[ "$s" = "chnroute_dst_ip_v4" ] && auto_upd="${auto_upd:-1}"
+		url=$(uci -q get "$UCI_CONFIG.$s.download_url")
+		path=$(uci -q get "$UCI_CONFIG.$s.file_path")
+		if [ "$auto_upd" = "1" ] && [ -n "$url" ] && [ -n "$path" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+_register_background_instances() {
+	local gen="$1"
+	local is_degraded="${2:-0}"
+
+	if [ "$is_degraded" != "1" ] && [ "${FP_DOMAIN_ACTIVE:-0}" = "1" ]; then
+		procd_open_instance "warm-domains"
+		procd_set_param command /usr/share/flowproxy/warm_domains.sh
+		procd_set_param term_timeout 10
+		procd_close_instance
+	fi
+
+	if _has_auto_ip_updates; then
+		procd_open_instance "service-ip-updater"
+		procd_set_param command /usr/share/flowproxy/update_service_ips.sh --watch
+		procd_set_param respawn 3600 5 5
+		procd_set_param term_timeout 10
+		procd_close_instance
+	fi
+
+	local dev_fb node_fb
+	dev_fb=$(uci -q get "$UCI_CONFIG.global.device_fallback_enabled"); dev_fb="${dev_fb:-1}"
+	node_fb=$(uci -q get "$UCI_CONFIG.global.node_fallback_enabled"); node_fb="${node_fb:-0}"
+	if [ "${dev_fb}${node_fb}" != "00" ]; then
+		procd_open_instance "watchdog"
+		procd_set_param command /usr/share/flowproxy/guard.sh "$gen"
+		procd_set_param respawn 3600 5 0
+		procd_set_param term_timeout 12
+		procd_close_instance
+	else
+		write_health_status "disabled" 0 0 0
+	fi
+}
+
+_initial_device_probe() {
+	local proxy_ip="$1"
+	local probe_iface="$2"
+	local probe_mode socks_port timeout
+	probe_mode=$(uci -q get "$UCI_CONFIG.global.device_probe_mode"); probe_mode="${probe_mode:-arp}"
+	socks_port=$(uci -q get "$UCI_CONFIG.global.health_socks_port"); socks_port="${socks_port:-7890}"
+	timeout=$(uci -q get "$UCI_CONFIG.global.health_timeout"); timeout="${timeout:-5}"
+
+	check_proxy_alive "$proxy_ip" "$probe_iface" || return 1
+	if [ "$probe_mode" = "socks5" ]; then
+		/usr/sbin/flowproxy-health "$proxy_ip" "$socks_port" "$timeout" || return 1
+	fi
+	return 0
+}
+
+_start_unlocked() {
+	local enabled
+	enabled=$(uci -q get "$UCI_CONFIG.global.enabled")
+	if [ "${enabled:-0}" != "1" ]; then
+		log_msg info "FlowProxy is disabled; ensuring service is stopped"
+		_stop_unlocked
+		return 0
+	fi
+
+	check_env || { _stop_unlocked; return 1; }
+	check_config || { _stop_unlocked; return 1; }
+
+	local proxy_ip probe_iface dev_fb node_fb dns_proxy_enabled
+	proxy_ip=$(uci -q get "$UCI_CONFIG.global.proxy_server_ip_addr")
+	probe_iface=$(resolve_proxy_iface "" "$proxy_ip")
+	dev_fb=$(uci -q get "$UCI_CONFIG.global.device_fallback_enabled"); dev_fb="${dev_fb:-1}"
+	node_fb=$(uci -q get "$UCI_CONFIG.global.node_fallback_enabled"); node_fb="${node_fb:-0}"
+	dns_proxy_enabled=$(uci -q get "$UCI_CONFIG.global.dns_proxy_enabled"); dns_proxy_enabled="${dns_proxy_enabled:-0}"
+
+	local cur_target="${proxy_ip}|${probe_iface}"
+	local old_target
+	old_target=$(cat "$TARGET_FILE" 2>/dev/null)
+	local is_reload="${FLOWPROXY_RELOAD:-0}"
+	local force_gen="1"
+	[ "$is_reload" = "1" ] && force_gen="0"
+
+	# 1. Reload while in hot-degraded fallback (same target): preserve direct mode and refresh rule cache
+	if [ "$is_reload" = "1" ] && [ "${dev_fb}${node_fb}" != "00" ] &&
+	   [ -f "$DEGRADED_FILE" ] && [ -f "$STATE_FILE" ] && [ "$cur_target" = "$old_target" ]; then
+		log_msg info "Reload triggered while in hot-degraded mode; preserving direct fallback and refreshing cache"
+		generate_nft_cache "$NFT_CONF" || rm -f "$NFT_CONF"
+		_exec_clean_fd /etc/init.d/flowproxy-dns stop >/dev/null 2>&1 || true
+		delete_route "quiet"
+		delete_nft
+		if [ "$dns_proxy_enabled" = "1" ] || [ "$FP_DOMAIN_ACTIVE" = "1" ]; then
+			_backup_dns_if_needed || true
+			restore_dnsmasq_from_backup || true
+		else
+			cleanup_dns
+		fi
+
+		local gen
+		gen=$(_get_watchdog_gen "0")
+		_register_background_instances "$gen" 1
+		return 0
+	fi
+
+	# 2. Startup pre-probe when device fallback is enabled: enter hot-degraded direct mode if sidecar is offline
+	local need_initial_probe=1
+	if [ "$is_reload" = "1" ] && [ -f "$STATE_FILE" ] && [ ! -f "$DEGRADED_FILE" ] && [ "$cur_target" = "$old_target" ]; then
+		need_initial_probe=0
+	fi
+
+	if [ "$dev_fb" = "1" ] && [ "$need_initial_probe" = "1" ]; then
+		if ! _initial_device_probe "$proxy_ip" "$probe_iface"; then
+			log_msg warn "Proxy server $proxy_ip unreachable via $probe_iface at startup; entering hot-degraded direct fallback"
+			generate_nft_cache "$NFT_CONF" || { _stop_unlocked; return 1; }
+			echo "$cur_target" > "$TARGET_FILE"
+			mkdir -p /tmp/flowproxy
+			printf 'device\n' > "$PAUSE_REASON_FILE"
+			touch "$DEGRADED_FILE" "$STATE_FILE"
+			_exec_clean_fd /etc/init.d/flowproxy-dns stop >/dev/null 2>&1 || true
+			delete_route "quiet"
+			delete_nft
+			if [ "$dns_proxy_enabled" = "1" ] || [ "$FP_DOMAIN_ACTIVE" = "1" ]; then
+				_backup_dns_if_needed || { _stop_unlocked; return 1; }
+				restore_dnsmasq_from_backup || { _stop_unlocked; return 1; }
+			else
+				cleanup_dns
+			fi
+			write_health_status "paused_device" 1 0 0
+
+			local gen
+			gen=$(_get_watchdog_gen "$force_gen")
+			_register_background_instances "$gen" 1
+			return 0
+		fi
+	fi
+
+	# 3. Normal active start or online reload
+	log_msg info "Starting FlowProxy..."
+	apply_nft_rules || { _stop_unlocked; return 1; }
+	add_route || { _stop_unlocked; return 1; }
+	setup_dns || { _stop_unlocked; return 1; }
+
+	rm -f "$DEGRADED_FILE" "$PAUSE_REASON_FILE"
+	echo "$cur_target" > "$TARGET_FILE"
+	touch "$STATE_FILE"
+	[ "${dev_fb}${node_fb}" = "00" ] || write_health_status "healthy" 0 0 0
+
+	local gen
+	gen=$(_get_watchdog_gen "$force_gen")
+	_register_background_instances "$gen" 0
+
+	log_msg info "FlowProxy started successfully (iface=$probe_iface, direct-domains=$FP_DOMAIN_ACTIVE)"
+	return 0
+}
+
+start_service() {
+	acquire_lock || { FLOWPROXY_START_RET=1; return 1; }
+	_start_unlocked
+	local ret=$?
+	FLOWPROXY_START_RET=$ret
+	release_lock
+	return $ret
+}
+
+stop_service() {
+	acquire_lock || return 1
+	if [ "${FLOWPROXY_PRESERVE_DNS:-0}" = "1" ]; then
+		_stop_unlocked "preserve_dns"
+	else
+		_stop_unlocked
+	fi
+	local ret=$?
+	release_lock
+	return $ret
+}
+
+restart() {
+	trap '' TERM
+	FLOWPROXY_PRESERVE_DNS=1
+	export FLOWPROXY_PRESERVE_DNS
+	stop "$@"
+	FLOWPROXY_PRESERVE_DNS=0
+	FLOWPROXY_START_RET=0
+	start "$@"
+	return ${FLOWPROXY_START_RET:-0}
+}
+
+reload_service() {
+	FLOWPROXY_RELOAD=1
+	export FLOWPROXY_RELOAD
+	FLOWPROXY_START_RET=0
+	start "$@"
+	local ret=${FLOWPROXY_START_RET:-$?}
+	FLOWPROXY_RELOAD=0
+	return $ret
+}
+
+service_stopped() {
+	# Wait until procd completely drains old instances, then re-register an empty service object so triggers persist
+	if [ "${FLOWPROXY_PRESERVE_DNS:-0}" != "1" ]; then
+		local i=0
+		while [ "$i" -lt 60 ]; do
+			ubus call service list '{"name":"flowproxy"}' 2>/dev/null | grep -q '"instances"' || break
+			usleep 50000 2>/dev/null || {
+				sleep 1
+				i=$((i + 19))
+			}
+			i=$((i + 1))
+		done
+		procd_open_service "$(basename "${basescript:-$initscript}")" "$initscript"
+		procd_close_service
+	fi
+}
+
+service_triggers() {
+	PROCD_RELOAD_DELAY=200
+	procd_add_reload_trigger "${UCI_CONFIG:-flowproxy}"
+	procd_add_reload_trigger "firewall"
+	procd_add_reload_interface_trigger "lan"
+}

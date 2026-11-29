@@ -5,6 +5,10 @@
 # See /LICENSE for more information.
 #
 
+# Kernel 6.18 moved generic crypto and CRC code to lib/ and folded the arm64
+# NEON code into the libraries: some module files have new names or are gone.
+K618:=$(call kernel_patchver_ge,6.18)
+
 CRYPTO_MENU:=Cryptographic API modules
 
 CRYPTO_MODULES = \
@@ -82,8 +86,8 @@ define KernelPackage/crypto-blake2b
   TITLE:=Support for BLAKE2b cryptographic hash function (RFC 7693)
   DEPENDS:=+kmod-crypto-hash
   KCONFIG:=CONFIG_CRYPTO_BLAKE2B
-  FILES:=$(LINUX_DIR)/crypto/blake2b_generic.ko
-  AUTOLOAD:=$(call AutoLoad,09,blake2b_generic)
+  FILES:=$(if $(call kernel_patchver_ge,7.3),$(LINUX_DIR)/lib/crypto/libblake2b.ko $(LINUX_DIR)/crypto/blake2b.ko,$(LINUX_DIR)/crypto/blake2b_generic.ko)
+  AUTOLOAD:=$(call AutoLoad,09,$(if $(call kernel_patchver_ge,7.3),libblake2b blake2b,blake2b_generic))
   $(call AddDepends/crypto)
 endef
 
@@ -155,8 +159,8 @@ define KernelPackage/crypto-crc32c
   TITLE:=CRC32c CRC module
   DEPENDS:=+kmod-crypto-hash
   KCONFIG:=CONFIG_CRYPTO_CRC32C
-  FILES:=$(LINUX_DIR)/crypto/crc32c_generic.ko
-  AUTOLOAD:=$(call AutoLoad,04,crc32c_generic,1)
+  FILES:=$(LINUX_DIR)/crypto/$(if $(K618),crc32c-cryptoapi,crc32c_generic).ko
+  AUTOLOAD:=$(call AutoLoad,04,$(if $(K618),crc32c-cryptoapi,crc32c_generic),1)
   $(call AddDepends/crypto)
 endef
 
@@ -323,11 +327,9 @@ $(eval $(call KernelPackage,crypto-gf128))
 define KernelPackage/crypto-ghash
   TITLE:=GHASH digest CryptoAPI module
   DEPENDS:=+kmod-crypto-gf128 +kmod-crypto-hash
-  KCONFIG:= \
-	CONFIG_CRYPTO_GHASH \
-	CONFIG_CRYPTO_GHASH_ARM_CE
-  FILES:=$(LINUX_DIR)/crypto/ghash-generic.ko
-  AUTOLOAD:=$(call AutoLoad,09,ghash-generic)
+  KCONFIG:=CONFIG_CRYPTO_LIB_GF128HASH@ge7.3 CONFIG_CRYPTO_GHASH@lt7.3 CONFIG_CRYPTO_GHASH_ARM_CE@lt7.3
+  FILES:=$(if $(call kernel_patchver_ge,7.3),$(LINUX_DIR)/lib/crypto/libgf128hash.ko,$(LINUX_DIR)/crypto/ghash-generic.ko)
+  AUTOLOAD:=$(call AutoLoad,09,$(if $(call kernel_patchver_ge,7.3),libgf128hash,ghash-generic))
   $(call AddDepends/crypto)
 endef
 
@@ -585,7 +587,7 @@ KernelPackage/crypto-lib-chacha20/armeb=$(KernelPackage/crypto-lib-chacha20/arm)
 
 define KernelPackage/crypto-lib-chacha20/aarch64
   KCONFIG+=CONFIG_CRYPTO_CHACHA20_NEON
-  FILES+=$(LINUX_DIR)/arch/arm64/crypto/chacha-neon.ko
+  FILES+=$(if $(K618),,$(LINUX_DIR)/arch/arm64/crypto/chacha-neon.ko)
 endef
 
 define KernelPackage/crypto-lib-chacha20/mips32r2
@@ -623,7 +625,7 @@ define KernelPackage/crypto-lib-curve25519
   HIDDEN:=1
   FILES:= \
 	$(LINUX_DIR)/lib/crypto/libcurve25519.ko \
-	$(LINUX_DIR)/lib/crypto/libcurve25519-generic.ko
+	$(if $(K618),,$(LINUX_DIR)/lib/crypto/libcurve25519-generic.ko)
   $(call AddDepends/crypto,+kmod-crypto-kpp)
 endef
 
@@ -676,7 +678,7 @@ KernelPackage/crypto-lib-poly1305/armeb=$(KernelPackage/crypto-lib-poly1305/arm)
 
 define KernelPackage/crypto-lib-poly1305/aarch64
   KCONFIG+=CONFIG_CRYPTO_POLY1305_NEON
-  FILES:=$(LINUX_DIR)/arch/arm64/crypto/poly1305-neon.ko
+  FILES:=$(if $(K618),$(LINUX_DIR)/lib/crypto/libpoly1305.ko,$(LINUX_DIR)/arch/arm64/crypto/poly1305-neon.ko)
 endef
 
 define KernelPackage/crypto-lib-poly1305/mips
@@ -729,7 +731,8 @@ define KernelPackage/crypto-md5
 	CONFIG_CRYPTO_MD5 \
 	CONFIG_CRYPTO_MD5_OCTEON \
 	CONFIG_CRYPTO_MD5_PPC
-  FILES:=$(LINUX_DIR)/crypto/md5.ko
+  FILES:=$(LINUX_DIR)/crypto/md5.ko \
+	$(if $(K618),$(LINUX_DIR)/lib/crypto/libmd5.ko)
   AUTOLOAD:=$(call AutoLoad,09,md5)
   $(call AddDepends/crypto)
 endef
@@ -967,8 +970,8 @@ define KernelPackage/crypto-sha1
 	CONFIG_CRYPTO_SHA1_OCTEON \
 	CONFIG_CRYPTO_SHA1_PPC_SPE \
 	CONFIG_CRYPTO_SHA1_SSSE3
-  FILES:=$(LINUX_DIR)/crypto/sha1_generic.ko
-  AUTOLOAD:=$(call AutoLoad,09,sha1_generic)
+  FILES:=$(LINUX_DIR)/crypto/$(if $(K618),sha1,sha1_generic).ko
+  AUTOLOAD:=$(call AutoLoad,09,$(if $(K618),sha1,sha1_generic))
   $(call AddDepends/crypto)
 endef
 
@@ -984,8 +987,8 @@ define KernelPackage/crypto-sha1/arm-neon
 endef
 
 define KernelPackage/crypto-sha1/aarch64-ce
-  FILES+=$(LINUX_DIR)/arch/arm64/crypto/sha1-ce.ko
-  AUTOLOAD+=$(call AutoLoad,09,sha1-ce)
+  FILES+=$(if $(K618),,$(LINUX_DIR)/arch/arm64/crypto/sha1-ce.ko)
+  AUTOLOAD+=$(if $(K618),,$(call AutoLoad,09,sha1-ce))
 endef
 
 KernelPackage/crypto-sha1/imx/cortexa7=$(KernelPackage/crypto-sha1/arm-neon)
@@ -1030,8 +1033,8 @@ define KernelPackage/crypto-sha3
   TITLE:=SHA3 digest CryptoAPI module
   DEPENDS:=+kmod-crypto-hash
   KCONFIG:= CONFIG_CRYPTO_SHA3
-  FILES:=$(LINUX_DIR)/crypto/sha3_generic.ko
-  AUTOLOAD:=$(call AutoLoad,09,sha3_generic)
+  FILES:=$(if $(call kernel_patchver_ge,7.3),$(LINUX_DIR)/crypto/sha3.ko $(LINUX_DIR)/lib/crypto/libsha3.ko,$(LINUX_DIR)/crypto/sha3_generic.ko)
+  AUTOLOAD:=$(call AutoLoad,09,$(if $(call kernel_patchver_ge,7.3),sha3,sha3_generic))
   $(call AddDepends/crypto)
 endef
 
@@ -1049,21 +1052,21 @@ define KernelPackage/crypto-sha256
 	CONFIG_CRYPTO_SHA2_ARM64_CE \
 	CONFIG_CRYPTO_SHA256_SSSE3
   FILES:= \
-	$(LINUX_DIR)/crypto/sha256_generic.ko \
-	$(LINUX_DIR)/lib/crypto/libsha256.ko
-  AUTOLOAD:=$(call AutoLoad,09,sha256_generic)
+	$(LINUX_DIR)/crypto/$(if $(K618),sha256,sha256_generic).ko \
+	$(if $(K618),,$(LINUX_DIR)/lib/crypto/libsha256.ko)
+  AUTOLOAD:=$(call AutoLoad,09,$(if $(K618),sha256,sha256_generic))
   $(call AddDepends/crypto)
 endef
 
 define KernelPackage/crypto-sha256/aarch64
-  FILES+=$(LINUX_DIR)/arch/arm64/crypto/sha256-arm64.ko
-  AUTOLOAD+=$(call AutoLoad,09,sha256-arm64)
+  FILES+=$(if $(K618),,$(LINUX_DIR)/arch/arm64/crypto/sha256-arm64.ko)
+  AUTOLOAD+=$(if $(K618),,$(call AutoLoad,09,sha256-arm64))
 endef
 
 define KernelPackage/crypto-sha256/aarch64-ce
   $(call KernelPackage/crypto-sha256/aarch64)
-  FILES+=$(LINUX_DIR)/arch/arm64/crypto/sha2-ce.ko
-  AUTOLOAD+=$(call AutoLoad,09,sha2-ce)
+  FILES+=$(if $(K618),,$(LINUX_DIR)/arch/arm64/crypto/sha2-ce.ko)
+  AUTOLOAD+=$(if $(K618),,$(call AutoLoad,09,sha2-ce))
 endef
 
 define KernelPackage/crypto-sha256/octeon
@@ -1107,8 +1110,9 @@ define KernelPackage/crypto-sha512
 	CONFIG_CRYPTO_SHA512_ARM64 \
 	CONFIG_CRYPTO_SHA512_OCTEON \
 	CONFIG_CRYPTO_SHA512_SSSE3
-  FILES:=$(LINUX_DIR)/crypto/sha512_generic.ko
-  AUTOLOAD:=$(call AutoLoad,09,sha512_generic)
+  FILES:=$(LINUX_DIR)/crypto/$(if $(K618),sha512,sha512_generic).ko \
+	$(if $(K618),$(LINUX_DIR)/lib/crypto/libsha512.ko)
+  AUTOLOAD:=$(call AutoLoad,09,$(if $(K618),sha512,sha512_generic))
   $(call AddDepends/crypto)
 endef
 
@@ -1118,8 +1122,8 @@ define KernelPackage/crypto-sha512/arm
 endef
 
 define KernelPackage/crypto-sha512/aarch64
-  FILES+=$(LINUX_DIR)/arch/arm64/crypto/sha512-arm64.ko
-  AUTOLOAD+=$(call AutoLoad,09,sha512-arm64)
+  FILES+=$(if $(K618),,$(LINUX_DIR)/arch/arm64/crypto/sha512-arm64.ko)
+  AUTOLOAD+=$(if $(K618),,$(call AutoLoad,09,sha512-arm64))
 endef
 
 KernelPackage/crypto-sha512/imx/cortexa7=$(KernelPackage/crypto-sha512/arm)

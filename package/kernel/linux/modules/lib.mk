@@ -5,13 +5,17 @@
 # See /LICENSE for more information.
 #
 
+# Kernel 6.18 moved generic crypto and CRC code to lib/ and folded the arm64
+# NEON code into the libraries: some module files have new names or are gone.
+K618:=$(call kernel_patchver_ge,6.18)
+
 LIB_MENU:=Libraries
 
 define KernelPackage/lib-crc-ccitt
   SUBMENU:=$(LIB_MENU)
   TITLE:=CRC-CCITT support
   KCONFIG:=CONFIG_CRC_CCITT
-  FILES:=$(LINUX_DIR)/lib/crc-ccitt.ko
+  FILES:=$(LINUX_DIR)/lib/$(if $(K618),crc/)crc-ccitt.ko
   AUTOLOAD:=$(call AutoProbe,crc-ccitt)
 endef
 
@@ -71,7 +75,7 @@ define KernelPackage/lib-crc16
   SUBMENU:=$(LIB_MENU)
   TITLE:=CRC16 support
   KCONFIG:=CONFIG_CRC16
-  FILES:=$(LINUX_DIR)/lib/crc16.ko
+  FILES:=$(LINUX_DIR)/lib/$(if $(K618),crc/)crc16.ko
   AUTOLOAD:=$(call AutoLoad,20,crc16,1)
 endef
 
@@ -234,7 +238,7 @@ define KernelPackage/lib-raid6
   TITLE:=RAID6 algorithm support
   HIDDEN:=1
   KCONFIG:=CONFIG_RAID6_PQ
-  FILES:=$(LINUX_DIR)/lib/raid6/raid6_pq.ko
+  FILES:=$(LINUX_DIR)/lib/$(if $(call kernel_patchver_ge,7.3),raid/)raid6/raid6_pq.ko
   AUTOLOAD:=$(call AutoProbe,raid6_pq)
 endef
 
@@ -252,11 +256,11 @@ define KernelPackage/lib-xor
   KCONFIG:=CONFIG_XOR_BLOCKS
 ifneq ($(wildcard $(LINUX_DIR)/arch/$(LINUX_KARCH)/lib/xor-neon.ko),)
   FILES:= \
-    $(LINUX_DIR)/crypto/xor.ko \
+    $(LINUX_DIR)/$(if $(call kernel_patchver_ge,7.3),lib/raid/xor/xor,crypto/xor).ko \
     $(LINUX_DIR)/arch/$(LINUX_KARCH)/lib/xor-neon.ko
   AUTOLOAD:=$(call AutoProbe,xor-neon xor)
 else
-  FILES:=$(LINUX_DIR)/crypto/xor.ko
+  FILES:=$(LINUX_DIR)/$(if $(call kernel_patchver_ge,7.3),lib/raid/xor/xor,crypto/xor).ko
   AUTOLOAD:=$(call AutoProbe,xor)
 endif
 endef

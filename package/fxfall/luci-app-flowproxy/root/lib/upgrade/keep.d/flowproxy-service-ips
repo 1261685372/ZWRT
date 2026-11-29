@@ -1,0 +1,6 @@
+/etc/flowproxy/dns_backup.state
+/etc/flowproxy/service-ips/
+/etc/flowproxy/list-status/
+/etc/flowproxy/imported/
+/etc/flowproxy/last-import-backup.json
+/usr/share/flowproxy/chnroute.txt

@@ -1,0 +1,2 @@
+#!/bin/sh
+[ -x /usr/libexec/prism/prism-ctl ] && /usr/libexec/prism/prism-ctl fw-reload >/dev/null 2>&1 &
