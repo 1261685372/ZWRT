@@ -1,0 +1,433 @@
+name: ZWRT Patch & Board Gate
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'target/linux/zte/**'
+      - 'target/linux/generic/**'
+      - 'package/zte/**'
+      - 'package/fxfall/**'
+      - 'package/kernel/linux/modules/zte.mk'
+      - 'include/**'
+      - 'rules.mk'
+      - 'Makefile'
+      - '.github/workflows/zwrt-ci-gate.yml'
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zwrt-ci-gate-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  static-hygiene:
+    name: Patch Math & Board Redline Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify PR lane & run ZWRT static gates
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          ROOT = Path.cwd()
+          PATCH_DIR = ROOT / "target/linux/zte/patches-7.3"
+          DTS_DIR = ROOT / "target/linux/zte/files/arch/arm64/boot/dts/zte"
+          IMG_DIR = ROOT / "target/linux/zte/image"
+
+          CORE_PROFILES = (
+              "zte_zxslc-sr1010",
+              "zte_zxslc-sr1010-max",
+              "star_sg350h",
+              "zte_f7005mv3",
+              "zte_g7615",
+          )
+          HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+          RETIRED_RE = re.compile(
+              r"\b(?:ZTE_RELEASE_HARDEN|ZTE_OBF_ENABLE|ZTE_STRIP_KMOD|ZTE_COLD_OBF|"
+              r"harden-manifest\.json|nf_flow_sqm_set_proc_hidden|\.zdiag)\b"
+          )
+          FORBIDDEN_DEFCONFIG_RE = re.compile(
+              r"^#\s*CONFIG_PACKAGE_(?:kmod-zte-|zte-|luci-app-zte-)\S+\s+is not set"
+          )
+
+          fails: list[str] = []
+          warns: list[str] = []
+          oks: list[str] = []
+
+          # 1. PR lane classification (when triggered by pull_request)
+          lane = "PUSH_OR_MANUAL"
+          changed_files: list[str] = []
+          if os.environ.get("EVENT_NAME") == "pull_request" and os.environ.get("BASE_SHA"):
+              diff_out = subprocess.run(
+                  ["git", "diff", "--name-only", f"{os.environ['BASE_SHA']}...{os.environ['HEAD_SHA']}"],
+                  text=True, capture_output=True, check=False,
+              ).stdout
+              changed_files = [ln.strip() for ln in diff_out.splitlines() if ln.strip()]
+              red_prefixes = (
+                  "target/linux/zte/patches-7.3/",
+                  "target/linux/zte/base-files/",
+                  "target/linux/zte/zx279133/",
+                  "target/linux/zte/mkfw/",
+                  "target/linux/generic/",
+                  "include/",
+                  "rules.mk",
+                  "Makefile",
+              )
+              if any(
+                  p.endswith(".dtsi")
+                  or p in ("target/linux/zte/image/Config.in", "target/linux/zte/image/Makefile")
+                  or p.startswith(red_prefixes)
+                  for p in changed_files
+              ):
+                  lane = "RED_CORE_KERNEL"
+              elif changed_files and all(
+                  (p.startswith("target/linux/zte/files/arch/arm64/boot/dts/zte/") and p.endswith(".dts"))
+                  or (p.startswith("target/linux/zte/image/") and p.endswith(".mk") and not p.endswith("Makefile"))
+                  or p == "README.md"
+                  for p in changed_files
+              ):
+                  lane = "GREEN_BOARD_DROPIN"
+              else:
+                  lane = "YELLOW_PACKAGE_LUCI"
+
+          # 2. Verify all patches in patches-7.3/ (LF endings, hunk math, zero embedded DTS, zero retired symbols)
+          patches = sorted(PATCH_DIR.glob("*.patch"))
+          if not patches:
+              fails.append("No patches found in target/linux/zte/patches-7.3/")
+          for p in patches:
+              raw_bytes = p.read_bytes()
+              if b"\r\n" in raw_bytes:
+                  fails.append(f"CRLF line endings detected in {p.name}")
+              if raw_bytes and not raw_bytes.endswith(b"\n"):
+                  fails.append(f"Missing trailing newline in {p.name}")
+              lines = raw_bytes.decode("utf-8", errors="surrogateescape").splitlines()
+              i, n = 0, len(lines)
+              in_file = False
+              cur_rel = ""
+              while i < n:
+                  ln = lines[i]
+                  if ln.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
+                      in_file = True
+                      cur_rel = lines[i + 1][4:].split("\t")[0].strip()
+                      if cur_rel.startswith("b/"):
+                          cur_rel = cur_rel[2:]
+                      if cur_rel.endswith((".dts", ".dtsi")):
+                          fails.append(f"{p.name} embeds DTS/DTSI file `{cur_rel}` (must reside in files/arch/arm64/boot/dts/zte/)")
+                      i += 2
+                      continue
+                  m = HUNK_RE.match(ln)
+                  if in_file and m:
+                      old_s = int(m.group(1))
+                      old_c = int(m.group(2)) if m.group(2) is not None else 1
+                      new_s = int(m.group(3))
+                      new_c = int(m.group(4)) if m.group(4) is not None else 1
+                      i += 1
+                      calc_old, calc_new = 0, 0
+                      while i < n:
+                          hl = lines[i]
+                          if HUNK_RE.match(hl) or (hl.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ ")) or hl.startswith(("diff ", "Index:", "=== ")):
+                              break
+                          if hl.startswith(" "):
+                              calc_old += 1
+                              calc_new += 1
+                          elif hl.startswith("-"):
+                              calc_old += 1
+                          elif hl.startswith("+"):
+                              calc_new += 1
+                              m_ret = RETIRED_RE.search(hl[1:])
+                              if m_ret:
+                                  fails.append(f"Retired symbol `{m_ret.group(0)}` in {p.name} ({cur_rel})")
+                          elif hl.startswith("\\"):
+                              pass
+                          else:
+                              fails.append(f"Malformed hunk line in {p.name}:{i + 1}: {hl[:60]!r}")
+                              break
+                          i += 1
+                      if (old_c, new_c) != (calc_old, calc_new):
+                          fails.append(
+                              f"Hunk count mismatch in {p.name} ({cur_rel}): header (-{old_s},{old_c} +{new_s},{new_c}) vs body ({calc_old},{calc_new})"
+                          )
+                      continue
+                  i += 1
+          oks.append(f"Verified hunk math & LF hygiene across all {len(patches)} kernel patches")
+
+          # 3. Repository cleanliness & target FEATURES check
+          if (ROOT / "configs").is_dir() or list(ROOT.glob("*.defconfig")):
+              fails.append("Non-standard configs/*.defconfig detected in repository")
+          if (ROOT / "target/linux/zte/harden-manifest.json").exists():
+              fails.append("Retired target/linux/zte/harden-manifest.json present")
+
+          zte_mk = (ROOT / "target/linux/zte/Makefile").read_text(encoding="utf-8", errors="ignore")
+          for ln in zte_mk.splitlines():
+              if ln.startswith("FEATURES:=") and "ubifs" in ln.split():
+                  fails.append("target/linux/zte/Makefile FEATURES must not include `ubifs` (keep `nand` only)")
+
+          for pkg_dir in (ROOT / "package/zte", ROOT / "package/fxfall", ROOT / "target/linux/zte"):
+              if not pkg_dir.is_dir():
+                  continue
+              for f in pkg_dir.rglob("*"):
+                  if not f.is_file() or f.suffix in (".bin", ".png", ".ico"):
+                      continue
+                  txt = f.read_text(encoding="utf-8", errors="ignore")
+                  for idx, raw_ln in enumerate(txt.splitlines(), 1):
+                      if FORBIDDEN_DEFCONFIG_RE.match(raw_ln):
+                          fails.append(f"Forbidden `# CONFIG_PACKAGE_... is not set` in {f.relative_to(ROOT)}:{idx}")
+                      if f.parent != PATCH_DIR:
+                          m_ret = RETIRED_RE.search(raw_ln)
+                          if m_ret:
+                              fails.append(f"Retired symbol `{m_ret.group(0)}` in {f.relative_to(ROOT)}:{idx}")
+          oks.append("Open-source cleanliness & target FEATURES checks passed")
+
+          # 4. Device profile & DTS cross-validation
+          mk_files = [p for p in sorted(IMG_DIR.rglob("*.mk")) if p.name != "Makefile"]
+          defined_devices: dict[str, tuple[Path, str]] = {}
+          target_devices: set[str] = set()
+          dev_block_re = re.compile(r"^define\s+Device/([A-Za-z0-9_-]+)\s*$(.*?)^endef\s*$", re.M | re.S)
+          for mk in mk_files:
+              txt = mk.read_text(encoding="utf-8", errors="ignore")
+              for m in re.finditer(r"^\s*TARGET_DEVICES\s*\+=\s*(.+)$", txt, re.M):
+                  target_devices.update(m.group(1).split())
+              for m in dev_block_re.finditer(txt):
+                  slug, body = m.group(1), m.group(2)
+                  defined_devices[slug] = (mk, body)
+
+          for core in CORE_PROFILES:
+              if core not in target_devices or core not in defined_devices:
+                  fails.append(f"Missing core official board profile `{core}` in target/linux/zte/image/")
+
+          for slug in sorted(target_devices):
+              if slug not in defined_devices:
+                  fails.append(f"TARGET_DEVICES lists `{slug}` without a matching `define Device/{slug}` block")
+                  continue
+              mk_path, body = defined_devices[slug]
+              dts_m = re.search(r"^\s*DEVICE_DTS\s*:=\s*(\S+)", body, re.M)
+              if not dts_m:
+                  fails.append(f"Device/{slug} ({mk_path.name}) does not declare DEVICE_DTS")
+                  continue
+              dts_name = dts_m.group(1).strip()
+              dts_path = DTS_DIR / f"{dts_name}.dts"
+              if not dts_path.is_file():
+                  fails.append(f"Device/{slug} references missing DTS `{dts_path.relative_to(ROOT)}`")
+                  continue
+              dts_txt = dts_path.read_text(encoding="utf-8", errors="ignore")
+              if not re.search(r'#include\s+"zx27913[23][^"]*\.dtsi?"', dts_txt):
+                  fails.append(f"{dts_path.name} must #include zx279133/zx279132 .dtsi (or base .dts)")
+              if dts_name.startswith("zx279132-") and "fit-64bit" not in body:
+                  warns.append(f"ZX279132 profile `Device/{slug}` does not specify `fit-64bit`; verify stock U-Boot 64-bit FIT requirement")
+              if "sr1010" in slug and any(k in body for k in ("kmod-zte-npu-pon", "zte-pon-tools", "luci-app-zte-pon")):
+                  fails.append(f"Router profile `Device/{slug}` must not include PON packages")
+
+          oks.append(f"Validated {len(target_devices)} active board profile(s) ({', '.join(sorted(target_devices))}) & matching DTS sources")
+
+          summary_lines = [
+              "### ZWRT Static Gate Summary",
+              f"- **Lane**: `{lane}`",
+              f"- **Active Board Profiles**: `{len(target_devices)}` (`{', '.join(sorted(target_devices))}`)",
+              f"- **Kernel Patches Checked**: `{len(patches)}`",
+              f"- **Result**: `{len(oks)} OK`, `{len(warns)} WARN`, `{len(fails)} FAIL`",
+          ]
+          if changed_files:
+              summary_lines.append(f"- **PR Changed Files**: `{len(changed_files)}`")
+          for m in oks:
+              print(f"[OK]   {m}")
+          for m in warns:
+              print(f"[WARN] {m}")
+              summary_lines.append(f"- WARN: {m}")
+          for m in fails:
+              print(f"[FAIL] {m}")
+              summary_lines.append(f"- FAIL: {m}")
+
+          step_sum = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_sum:
+              Path(step_sum).write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
+
+          sys.exit(1 if fails else 0)
+          PY
+
+  kernel-0offset-and-board-matrix:
+    name: Linux 7.3 0-Offset Patch, DTB & Board Defconfig
+    needs: static-hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host prerequisites
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates device-tree-compiler file gawk \
+            gcc gettext libncurses-dev patch perl python3 rsync unzip wget xz-utils zstd
+
+      - name: Resolve Linux 7.3 kernel version & hash
+        id: kinfo
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          txt = Path("target/linux/generic/kernel-7.3").read_text(encoding="utf-8")
+          ver_m = re.search(r"LINUX_VERSION-7\.3\s*=\s*(\.\d+)", txt)
+          assert ver_m, "Cannot parse LINUX_VERSION-7.3"
+          kver = f"7.3{ver_m.group(1)}"
+          hash_m = re.search(rf"LINUX_KERNEL_HASH-{re.escape(kver)}\s*=\s*([0-9a-fA-F]{{64}})", txt)
+          assert hash_m, f"Cannot parse LINUX_KERNEL_HASH-{kver}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"kver={kver}\n")
+              fh.write(f"khash={hash_m.group(1).lower()}\n")
+          print(f"Resolved Linux {kver} (sha256={hash_m.group(1).lower()})")
+          PY
+
+      - name: Cache Linux kernel tarball
+        uses: actions/cache@v4
+        with:
+          path: dl/linux-${{ steps.kinfo.outputs.kver }}.tar.xz
+          key: linux-tarball-${{ steps.kinfo.outputs.kver }}-${{ steps.kinfo.outputs.khash }}
+
+      - name: Download & verify Linux kernel tarball
+        env:
+          KVER: ${{ steps.kinfo.outputs.kver }}
+          KHASH: ${{ steps.kinfo.outputs.khash }}
+        run: |
+          mkdir -p dl
+          TARBALL="dl/linux-${KVER}.tar.xz"
+          if [ ! -f "$TARBALL" ]; then
+            wget -q --tries=3 -O "$TARBALL" "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${KVER}.tar.xz"
+          fi
+          echo "${KHASH}  ${TARBALL}" | sha256sum -c -
+
+      - name: Apply patches with strict 100% 0-offset / 0-fuzz & compile all DTBs
+        env:
+          KVER: ${{ steps.kinfo.outputs.kver }}
+        run: |
+          WORK=$(mktemp -d)
+          echo "Extracting linux-${KVER}.tar.xz..."
+          tar -xf "dl/linux-${KVER}.tar.xz" -C "$WORK"
+          KDIR="$WORK/linux-${KVER}"
+
+          [ -d target/linux/generic/files ] && cp -fpR target/linux/generic/files/. "$KDIR/"
+          [ -d target/linux/zte/files ] && cp -fpR target/linux/zte/files/. "$KDIR/"
+
+          for gdir in target/linux/generic/backport-7.3 target/linux/generic/pending-7.3 target/linux/generic/hack-7.3; do
+            if [ -d "$gdir" ]; then
+              for gp in "$gdir"/*.patch; do
+                [ -f "$gp" ] || continue
+                patch -d "$KDIR" -p1 --no-backup-if-mismatch -F0 < "$gp" > /dev/null
+              done
+            fi
+          done
+
+          python3 - "$KDIR" <<'PY'
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          kdir = Path(sys.argv[1])
+          pdir = Path("target/linux/zte/patches-7.3")
+          patches = sorted(pdir.glob("*.patch"))
+          bad = []
+          for p in patches:
+              res = subprocess.run(
+                  ["patch", "-d", str(kdir), "-p1", "--no-backup-if-mismatch", "-F0"],
+                  input=p.read_bytes(),
+                  capture_output=True,
+              )
+              out = (res.stdout + res.stderr).decode("utf-8", errors="replace")
+              if res.returncode != 0:
+                  print(f"[FAIL] {p.name} failed to apply:\n{out}")
+                  bad.append(p.name)
+              elif "offset" in out.lower() or "fuzz" in out.lower():
+                  print(f"[FAIL] {p.name} applied with non-zero line offset/fuzz:\n{out}")
+                  bad.append(p.name)
+          if bad:
+              sys.exit(1)
+          print(f"[OK] All {len(patches)} patches in patches-7.3/ applied with 100% 0-offset and 0-fuzz!")
+          PY
+
+          echo "Compiling all ZTE Device Trees (gcc -E + dtc)..."
+          DTS_COUNT=0
+          for dts in "$KDIR"/arch/arm64/boot/dts/zte/*.dts; do
+            base=$(basename "$dts" .dts)
+            gcc -E -nostdinc \
+              -I"$KDIR/include" \
+              -I"$KDIR/arch/arm64/boot/dts" \
+              -I"$KDIR/arch/arm64/boot/dts/zte" \
+              -undef -D__DTS__ -x assembler-with-cpp \
+              "$dts" -o "$WORK/${base}.dts.tmp"
+            dtc -q -I dts -O dtb -o "$WORK/${base}.dtb" "$WORK/${base}.dts.tmp"
+            test -s "$WORK/${base}.dtb"
+            echo "  [OK] ${base}.dtb ($(stat -c%s "$WORK/${base}.dtb") bytes)"
+            DTS_COUNT=$((DTS_COUNT + 1))
+          done
+          echo "[OK] Successfully compiled ${DTS_COUNT} DTB(s)."
+          rm -rf "$WORK"
+
+      - name: Verify standard 3-line .config & module isolation across all boards
+        run: |
+          DEVICES=$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+          devs = set()
+          for mk in sorted(Path("target/linux/zte/image").rglob("*.mk")):
+              if mk.name == "Makefile":
+                  continue
+              for m in re.finditer(r"^\s*TARGET_DEVICES\s*\+=\s*(.+)$", mk.read_text(encoding="utf-8", errors="ignore"), re.M):
+                  devs.update(m.group(1).split())
+          print(" ".join(sorted(devs)))
+          PY
+          )
+
+          for dev in $DEVICES; do
+            echo "=== Testing 3-line defconfig for Device/${dev} ==="
+            printf 'CONFIG_TARGET_zte=y\nCONFIG_TARGET_zte_zx279133=y\nCONFIG_TARGET_zte_zx279133_DEVICE_%s=y\n' "$dev" > .config
+            make defconfig > /dev/null
+            grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${dev}=y" .config
+            grep -q "^CONFIG_PACKAGE_kmod-zte-npu=y" .config
+            grep -q "^CONFIG_PACKAGE_kmod-zte-fnoffload=y" .config
+            grep -q "^CONFIG_PACKAGE_zte-core=y" .config
+
+            case "$dev" in
+              *sr1010*)
+                if grep -q "^CONFIG_PACKAGE_kmod-zte-npu-pon=y" .config; then
+                  echo "[FAIL] Router profile ${dev} unexpectedly enabled kmod-zte-npu-pon"
+                  exit 1
+                fi
+                grep -q "^CONFIG_PACKAGE_kmod-zte-rtl8372n=y" .config
+                echo "  [OK] ${dev}: DSA router packages enabled, PON modules isolated"
+                ;;
+              star_sg350h|zte_f7005mv3|zte_g7615)
+                if grep -q "^CONFIG_PACKAGE_kmod-zte-rtl8372n=y" .config; then
+                  echo "[FAIL] PON ONU profile ${dev} unexpectedly enabled kmod-zte-rtl8372n"
+                  exit 1
+                fi
+                grep -q "^CONFIG_PACKAGE_kmod-zte-npu-pon=y" .config
+                grep -q "^CONFIG_PACKAGE_zte-pon-tools=y" .config
+                echo "  [OK] ${dev}: PON ONU packages enabled, DSA switch isolated"
+                ;;
+              *)
+                echo "  [OK] ${dev}: community/extension profile defconfig & core NPU packages verified"
+                ;;
+            esac
+          done
+          rm -f .config .config.old
