@@ -235,7 +235,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +#endif /* _UAPI_LINUX_ZTE_PON_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-pon.c
-@@ -0,0 +1,6851 @@
+@@ -0,0 +1,6878 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 Native Optical PON Driver (npu-pon.ko, ABI v2.0)
@@ -4114,20 +4114,30 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	if (!ani_vid)
 +		return;
 +
-+	spin_lock_bh(&pon->path_lock);
-+	for (i = 0; i < pon->flow_count; i++) {
-+		const struct zx279133_pon_flow_entry *f = &pon->flows[i];
++	{
++		bool is_mc = is_multicast_ether_addr(vhdr->h_dest);
 +
-+		if (f->ani_vid != ani_vid)
-+			continue;
-+		if (f->vlan_act == ZTE_PON_VLAN_TRANSLATE ||
-+		    f->vlan_act == ZTE_PON_VLAN_PUSH_ANI) {
-+			target_act = f->vlan_act;
-+			target_uni = f->uni_vid;
-+			break;
++		spin_lock_bh(&pon->path_lock);
++		for (i = 0; i < pon->flow_count; i++) {
++			const struct zx279133_pon_flow_entry *f = &pon->flows[i];
++
++			if (f->ani_vid != ani_vid)
++				continue;
++			if (f->vlan_act == ZTE_PON_VLAN_TRANSLATE ||
++			    f->vlan_act == ZTE_PON_VLAN_PUSH_ANI) {
++				if (f->multicast == is_mc) {
++					target_act = f->vlan_act;
++					target_uni = f->uni_vid;
++					break;
++				}
++				if (target_act == ZTE_PON_VLAN_PASS) {
++					target_act = f->vlan_act;
++					target_uni = f->uni_vid;
++				}
++			}
 +		}
++		spin_unlock_bh(&pon->path_lock);
 +	}
-+	spin_unlock_bh(&pon->path_lock);
 +
 +	if (target_act == ZTE_PON_VLAN_TRANSLATE &&
 +	    target_uni >= 1 && target_uni < VLAN_VID_MASK &&
@@ -4159,7 +4169,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +{
 +	struct zx279133_pon_flow_entry resolved[ZTE_PON_MAX_FLOWS];
 +	u16 slot_allocs[15];
-+	u16 primary_gem = 0;
++	u16 primary_gem = 0, mc_gem = 0;
 +	u8 primary_tcont = 1;
 +	bool have_primary = false, need_rewrite = false;
 +	unsigned int i, j;
@@ -4300,21 +4310,38 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +						 slot_allocs[i] != 0);
 +
 +		for (i = 0; i < count; i++) {
-+			bool dup = false;
++			bool dup = false, is_mc = resolved[i].multicast;
++			bool has_uc = !resolved[i].multicast, aes_en = resolved[i].aes_enable;
 +
 +			for (j = 0; j < i; j++) {
-+				if (resolved[j].gem_id == resolved[i].gem_id &&
-+				    resolved[j].multicast == resolved[i].multicast) {
++				if (resolved[j].gem_id == resolved[i].gem_id) {
 +					dup = true;
 +					break;
 +				}
 +			}
 +			if (dup)
 +				continue;
++			for (j = i + 1; j < count; j++) {
++				if (resolved[j].gem_id != resolved[i].gem_id)
++					continue;
++				if (resolved[j].multicast)
++					is_mc = true;
++				else
++					has_uc = true;
++				if (resolved[j].aes_enable)
++					aes_en = true;
++			}
++			if (is_mc && !mc_gem)
++				mc_gem = resolved[i].gem_id;
++			/*
++			 * XGMAC DGEM CAM (0x5881c): BIT(1)=valid/enable,
++			 * BIT(0)=multicast/broadcast. OEM zte_xgpon.ko writes
++			 * 0x3 for multicast GEMs and 0x2 for unicast GEMs.
++			 */
 +			zx279133_pon_cam_write(pon, resolved[i].gem_id,
-+					       resolved[i].multicast ? 1 : 2);
-+			if (!resolved[i].multicast) {
-+				bool ugem_aes = resolved[i].aes_enable &&
++					       is_mc ? 3U : 2U);
++			if (has_uc) {
++				bool ugem_aes = aes_en &&
 +					(xgmac ?
 +					 !!(readl(pon->pon_base + 0x5a040) & BIT(2)) :
 +					 (pon->pon_mode == ZTE_PON_MODE_GPON));
@@ -4330,8 +4357,8 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	}
 +
 +	dev_info(pon->dev,
-+		 "SG351 PON: Applied %u flow(s), primary GEM=%#x (tx_ctrl=%#x, vlan_rewrite=%u)\n",
-+		 count, primary_gem, READ_ONCE(zx279133_tx_pon_control),
++		 "SG351 PON: Applied %u flow(s), primary GEM=%#x (mc_gem=%#x, tx_ctrl=%#x, vlan_rewrite=%u)\n",
++		 count, primary_gem, mc_gem, READ_ONCE(zx279133_tx_pon_control),
 +		 need_rewrite ? 1 : 0);
 +	return 0;
 +}

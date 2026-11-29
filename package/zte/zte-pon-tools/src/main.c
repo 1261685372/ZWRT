@@ -115,11 +115,44 @@ static void log_cfg_warnings(struct zte_pond_ctx *ctx)
 				   "WARNING: invalid macaddr ignored (must be unicast XX:XX:XX:XX:XX:XX); using factory MAC");
 }
 
-static int open_ipc_server(const char *sock_path)
+static void ensure_parent_dir(const char *path)
+{
+	char tmp[256];
+	char *p;
+	size_t n;
+
+	if (!path || !path[0])
+		return;
+	n = strlen(path);
+	if (n >= sizeof(tmp))
+		return;
+	memcpy(tmp, path, n + 1U);
+	p = strrchr(tmp, '/');
+	if (!p || p == tmp)
+		return;
+	*p = '\0';
+	for (p = tmp + 1; *p; p++) {
+		if (*p == '/') {
+			*p = '\0';
+			(void)mkdir(tmp, 0755);
+			*p = '/';
+		}
+	}
+	(void)mkdir(tmp, 0755);
+}
+
+static int open_ipc_server(const char *sock_path, dev_t *out_dev, ino_t *out_ino)
 {
 	struct sockaddr_un sun;
+	struct stat st;
 	int fd, fl;
 
+	if (out_dev)
+		*out_dev = 0;
+	if (out_ino)
+		*out_ino = 0;
+
+	ensure_parent_dir(sock_path);
 	unlink(sock_path);
 	fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0)
@@ -148,7 +181,42 @@ static int open_ipc_server(const char *sock_path)
 		unlink(sock_path);
 		return err;
 	}
+	if (stat(sock_path, &st) == 0) {
+		if (out_dev)
+			*out_dev = st.st_dev;
+		if (out_ino)
+			*out_ino = st.st_ino;
+	}
 	return fd;
+}
+
+static void ensure_ipc_server_alive(struct zte_pond_ctx *ctx,
+				    const char *sock_path, uint64_t now_ms)
+{
+	struct stat st;
+	bool need_rebind = false;
+
+	if (now_ms < ctx->next_sock_check_ms)
+		return;
+	ctx->next_sock_check_ms = now_ms + 2000ULL;
+
+	if (ctx->sock_fd < 0) {
+		need_rebind = true;
+	} else if (stat(sock_path, &st) != 0 ||
+		   (ctx->sock_ino != 0 &&
+		    (st.st_dev != ctx->sock_dev || st.st_ino != ctx->sock_ino))) {
+		need_rebind = true;
+	}
+	if (!need_rebind)
+		return;
+
+	if (ctx->sock_fd >= 0) {
+		close(ctx->sock_fd);
+		ctx->sock_fd = -1;
+	}
+	ctx->sock_fd = open_ipc_server(sock_path, &ctx->sock_dev, &ctx->sock_ino);
+	if (ctx->sock_fd >= 0)
+		zte_pond_log_event(ctx, "init", "IPC socket %s ready", sock_path);
 }
 
 static void push_auth_state_to_kernel(struct zte_pond_ctx *ctx)
@@ -648,10 +716,11 @@ int main(int argc, char **argv)
 	snprintf(ctx->backend_state, sizeof(ctx->backend_state),
 		 ctx->cfg.enabled ? "starting" : "disabled");
 
-	ctx->sock_fd = open_ipc_server(sock_path);
+	ctx->sock_fd = open_ipc_server(sock_path, &ctx->sock_dev, &ctx->sock_ino);
 	if (ctx->sock_fd < 0)
 		fprintf(stderr, "zte-pond: warning: IPC socket %s failed (%d)\n",
 			sock_path, ctx->sock_fd);
+	ctx->next_sock_check_ms = zte_mono_ms() + 2000ULL;
 
 	zte_pond_log_event(ctx, "init", "zte-pond v%s started (mode=%s, dev=%s)",
 			   ZTE_POND_VERSION, ctx->cfg.mode_str, dev_path);
@@ -688,6 +757,7 @@ int main(int argc, char **argv)
 			(void)zte_oam_open_socket(ctx);
 
 		now_ms = zte_mono_ms();
+		ensure_ipc_server_alive(ctx, sock_path, now_ms);
 		if ((ctx->led_pon_dir[0] || ctx->led_los_dir[0]) &&
 		    ctx->pon_fd >= 0 && now_ms >= ctx->next_led_poll_ms) {
 			ctx->next_led_poll_ms = now_ms + 1000ULL;
@@ -776,8 +846,14 @@ int main(int argc, char **argv)
 	pon_leds_apply(ctx, 0, 0);
 	zte_oam_close_socket(ctx);
 	if (ctx->sock_fd >= 0) {
+		struct stat st;
+
 		close(ctx->sock_fd);
-		unlink(sock_path);
+		/* Only remove sock_path if it still belongs to this process instance. */
+		if (stat(sock_path, &st) == 0 &&
+		    (ctx->sock_ino == 0 ||
+		     (st.st_dev == ctx->sock_dev && st.st_ino == ctx->sock_ino)))
+			unlink(sock_path);
 	}
 	if (ctx->pon_fd >= 0)
 		close(ctx->pon_fd);

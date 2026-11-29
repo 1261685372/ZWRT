@@ -659,6 +659,56 @@ static int cmd_l2br(const char *dev_path, bool as_json)
 	return 0;
 }
 
+static bool query_kernel_datapath_json(const char *dev_path, struct zte_strbuf *sb)
+{
+	struct zte_pon_info info;
+	struct zte_pon_diag_snap snap;
+	uint32_t i, cnt;
+	int fd;
+
+	fd = open_pon_rdonly(dev_path, &info);
+	if (fd < 0)
+		return false;
+	memset(&snap, 0, sizeof(snap));
+	if (ioctl(fd, ZTE_PON_IOC_GET_DIAG_SNAP, &snap) < 0) {
+		close(fd);
+		return false;
+	}
+	close(fd);
+
+	cnt = snap.flow_count;
+	if (cnt > ZTE_PON_MAX_FLOWS)
+		cnt = ZTE_PON_MAX_FLOWS;
+
+	sb_appendf(sb, "{\"service_ready\":%s,\"source\":\"kernel\",\"count\":%u,\"candidates\":[",
+		   info.service_ready ? "true" : "false",
+		   (unsigned int)cnt);
+	for (i = 0; i < cnt; i++) {
+		const struct zte_pon_diag_flow *f = &snap.flows[i];
+		uint16_t compat_vid = (f->uni_vid >= 1U && f->uni_vid <= 4094U) ? f->uni_vid :
+				      ((f->ani_vid >= 1U && f->ani_vid <= 4094U) ? f->ani_vid : 4096U);
+
+		if (i > 0)
+			sb_puts(sb, ",");
+		sb_appendf(sb,
+			   "{\"alloc_id\":%u,\"gem_id\":%u,\"tcont\":%u,\"vlan_id\":%u,"
+			   "\"uni_vid\":%u,\"ani_vid\":%u,\"vlan_act\":%u,\"vlan_act_str\":",
+			   (unsigned int)f->alloc_id,
+			   (unsigned int)f->gem_id,
+			   (unsigned int)f->tcont_idx,
+			   (unsigned int)compat_vid,
+			   (unsigned int)f->uni_vid,
+			   (unsigned int)f->ani_vid,
+			   (unsigned int)f->vlan_act);
+		sb_put_json_str(sb, l2br_vlan_act_str(f->vlan_act));
+		sb_appendf(sb, ",\"pbit_mask\":255,\"multicast\":%s,\"aes_enable\":%s}",
+			   f->multicast ? "true" : "false",
+			   f->aes_enable ? "true" : "false");
+	}
+	sb_puts(sb, "]}");
+	return !sb->oom && sb->buf != NULL;
+}
+
 static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 			   const char *sock_path)
 {
@@ -699,6 +749,8 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	sb_init(&dp_sb, 1024);
 	have_pond = query_pond_ipc(sock_path, "STATUS\n", &pond_sb);
 	have_dp = query_pond_ipc(sock_path, "DATAPATH\n", &dp_sb);
+	if (!have_dp)
+		have_dp = query_kernel_datapath_json(dev_path, &dp_sb);
 
 	if (!have_drv || info.onu_id >= 0x3feU)
 		snprintf(onu_id_buf, sizeof(onu_id_buf), "-");
@@ -979,6 +1031,8 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 		printf("Daemon Status      : %s\n", pond_sb.buf);
 	if (query_pond_ipc(sock_path, "DATAPATH\n", &dp_sb))
 		printf("Daemon Datapath    : %s\n", dp_sb.buf);
+	else if (query_kernel_datapath_json(dev_path, &dp_sb))
+		printf("Kernel Datapath    : %s\n", dp_sb.buf);
 	sb_free(&pond_sb);
 	sb_free(&dp_sb);
 
@@ -2774,7 +2828,8 @@ int main(int argc, char **argv)
 		struct zte_strbuf dp;
 
 		sb_init(&dp, 512);
-		if (query_pond_ipc(sock_path, "DATAPATH\n", &dp))
+		if (query_pond_ipc(sock_path, "DATAPATH\n", &dp) ||
+		    query_kernel_datapath_json(dev_path, &dp))
 			printf("%s\n", dp.buf);
 		else
 			printf("{\"service_ready\":false,\"count\":0,\"candidates\":[]}\n");

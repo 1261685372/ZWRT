@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include <linux/zte_pon.h>
 
 #ifndef ZTE_PON_IOC_GET_DIAG_SNAP
@@ -306,6 +307,9 @@ struct zte_pond_ctx {
 
 	int pon_fd;
 	int sock_fd;
+	dev_t sock_dev;
+	ino_t sock_ino;
+	uint64_t next_sock_check_ms;
 	int oam_fd;
 	int oam_ifindex;
 	uint8_t local_mac[6];

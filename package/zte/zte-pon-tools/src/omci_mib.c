@@ -213,7 +213,8 @@ static const struct me_spec g_me_specs[] = {
 	    A_RW_REQ(5,1,16), A_RW_REQ(6,1,17), A_RW_REQ(7,1,18), A_RO_REQ(8,1,19), A_END } },
 	{ 281, ORIGIN_OLT, ACTS_OLT_TBL,
 	  { A_RW_REQ(1,2,0), A_RW_REQ(2,1,2), A_RW_REQ(3,2,3), A_RW_REQ(4,2,5),
-	    A_RO(5,1), A_RO(6,1), A_RW_REQ(7,2,7), A_RW_OPT(8,1,9), A_TBL_RW(9,12), A_END } },
+	    A_RO(5,1), A_RO(6,1), A_RW_REQ(7,2,7), A_RW_OPT(8,1,9),
+	    A_TBL_RW(9,12), A_TBL_RW(10,24), A_END } },
 	{ 287, ORIGIN_ONU, ACTS_GET | ACT_BIT(OMCI_ACT_GET_NEXT),
 	  { A_TBL_RO(1,2), A_TBL_RO(2,1), A_END } },
 	{ 290, ORIGIN_ONU, ACTS_ONU_RW,
@@ -225,14 +226,15 @@ static const struct me_spec g_me_specs[] = {
 	{ 309, ORIGIN_OLT, ACTS_OLT_TBL,
 	  { A_RW_REQ(1,1,0), A_RW_REQ(2,1,1), A_RW_REQ(3,1,2), A_RW_REQ(4,2,3),
 	    A_RW_REQ(5,1,5), A_RW_REQ(6,4,6), A_TBL_RW(7,24), A_TBL_RW(8,24),
-	    A_TBL_RO(9,1), A_RW_OPT(10,1,10), A_RW_OPT(11,4,11), A_RW_OPT(12,4,15),
+	    A_TBL_RO(9,10), A_RW_OPT(10,1,10), A_RW_OPT(11,4,11), A_RW_OPT(12,4,15),
 	    A_RW_OPT(13,4,19), A_RW(14,4), A_RW(15,1), A_RW_OPT(16,3,23), A_END } },
-	{ 310, ORIGIN_OLT, ACTS_OLT_RW,
+	{ 310, ORIGIN_OLT, ACTS_OLT_TBL,
 	  { A_RW_REQ(1,1,0), A_RW_REQ(2,2,1), A_RW_OPT(3,2,3),
-	    A_RW_OPT(4,4,5), A_RW_OPT(5,1,9), A_END } },
+	    A_RW_OPT(4,4,5), A_RW_OPT(5,1,9), A_TBL_RW(6,20),
+	    A_TBL_RW(7,22), A_END } },
 	{ 311, ORIGIN_OLT, ACTS_OLT_RW | ACT_BIT(OMCI_ACT_GET_NEXT),
 	  { A_RW_REQ(1,1,0), A_RO(2,4), A_RO(3,4), A_RO(4,4),
-	    A_TBL_RO(5,1), A_TBL_RO(6,1), A_END } },
+	    A_TBL_RO(5,24), A_TBL_RO(6,58), A_END } },
 	{ 312, ORIGIN_OLT, ACTS_PM,
 	  { A_RO(1,1), A_RW_REQ(2,2,0), A_RO_RT(3,4), A_RO_RT(4,4),
 	    A_RO_RT(5,4), A_RO_RT(6,4), A_RO_RT(7,2), A_END } },
@@ -1591,12 +1593,42 @@ static void apply_table_row_write(struct zte_pond_ctx *ctx,
 		return;
 	}
 
+	if (e->class_id == 281 && ((idx == 9U && a->len == 12U) || (idx == 10U && a->len == 24U))) {
+		bool all_zero = true;
+		unsigned int b;
+
+		for (b = 4U; b < a->len; b++) {
+			if (v[b] != 0U) {
+				all_zero = false;
+				break;
+			}
+		}
+		if (all_zero)
+			tbl_remove_key(t, v, 4U);
+		else
+			tbl_insert_sorted(t, v, 4U, v, a->len);
+		return;
+	}
+
 	if (e->class_id == 309 && (idx == 7U || idx == 8U) && a->len == 24U) {
 		uint8_t ctrl = (v[0] >> 6) & 0x03U;
 		uint8_t rkey[2] = { (uint8_t)(v[0] & 0x3fU), v[1] };
 
 		if (ctrl == 1U)
 			tbl_insert_sorted(t, rkey, 2U, v, 24U);
+		else if (ctrl == 2U)
+			tbl_remove_key(t, rkey, 2U);
+		else if (ctrl == 3U)
+			t->row_count = 0;
+		return;
+	}
+
+	if (e->class_id == 310 && ((idx == 6U && a->len == 20U) || (idx == 7U && a->len == 22U))) {
+		uint8_t ctrl = (v[0] >> 6) & 0x03U;
+		uint8_t rkey[2] = { (uint8_t)(v[0] & 0x3fU), v[1] };
+
+		if (ctrl == 1U)
+			tbl_insert_sorted(t, rkey, 2U, v, a->len);
 		else if (ctrl == 2U)
 			tbl_remove_key(t, rkey, 2U);
 		else if (ctrl == 3U)
