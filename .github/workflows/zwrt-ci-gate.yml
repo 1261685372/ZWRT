@@ -416,7 +416,7 @@ jobs:
                 grep -q "^CONFIG_PACKAGE_kmod-zte-rtl8372n=y" .config
                 echo "  [OK] ${dev}: DSA router packages enabled, PON modules isolated"
                 ;;
-              star_sg350h|zte_f7005mv3|zte_g7615)
+              star_sg350h|zte_f7005mv3|zte_g7615|zte_g7615av5)
                 if grep -q "^CONFIG_PACKAGE_kmod-zte-rtl8372n=y" .config; then
                   echo "[FAIL] PON ONU profile ${dev} unexpectedly enabled kmod-zte-rtl8372n"
                   exit 1
