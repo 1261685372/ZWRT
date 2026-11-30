@@ -9,6 +9,17 @@
 	model = "STAR SG350H";
 	compatible = "star,sg350h", "zte,sg351-sg350-v1.1", "zte,zx279133";
 
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: power {
+			label = "green:power";
+			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+			retain-state-shutdown;
+		};
+	};
+
 	keys {
 		compatible = "gpio-keys";
 
