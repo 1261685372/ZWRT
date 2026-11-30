@@ -83,6 +83,9 @@ case "$DISTRIB_TARGET" in
 			;;
 		esac
 		;;
+	"zte/zx279133")
+		uci_write_config 0 schedutil 500000 1400000
+		;;
 esac
 
 exit 0
