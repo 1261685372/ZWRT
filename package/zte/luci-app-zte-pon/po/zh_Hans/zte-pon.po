@@ -621,11 +621,17 @@ msgstr "仅当老旧 OLT 在 ME 332 增强安全握手阶段异常时开启。"
 msgid "Enhanced Security Handshake Mode"
 msgstr "增强安全握手模式"
 
+msgid "Auto negotiates ITU-T G.988 AES-CMAC-128 (16-byte), Huawei MA5800 HMAC-SHA-256, and 17-byte ZTE OLT formats."
+msgstr "自动模式可根据 OLT 协商标准 16 字节 ITU-T G.988、华为 MA5800 HMAC-SHA-256 及中兴 OLT 17 字节格式。"
+
 msgid "Auto handles both standard 16-byte ITU-T G.988 and 17-byte ZTE OLT formats."
 msgstr "自动模式兼容标准 16 字节 ITU-T G.988 及中兴 OLT 17 字节格式。"
 
 msgid "Auto (Recommended)"
 msgstr "自动兼容（推荐）"
+
+msgid "ITU-HMAC-SHA256 (Huawei MA5800 Compatible)"
+msgstr "ITU-HMAC-SHA256（华为MA5800兼容）"
 
 msgid "Standard ITU-T G.988 (16-byte)"
 msgstr "标准 ITU-T G.988（16 字节）"

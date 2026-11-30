@@ -172,9 +172,17 @@ int zte_find_mtd_dev(const char *part_name, char *dev_out, size_t dev_sz,
 		     char *idx_out, size_t idx_sz);
 
 enum zte_enh_row_mode {
-	ZTE_ENH_ROW_ZTE17	= 0, /* 17B OLT row + ITU 16B auto-fallback */
-	ZTE_ENH_ROW_ITU16	= 1, /* 16B OLT row + ZTE 17B auto-fallback */
-	ZTE_ENH_ROW_AUTO	= 2, /* Auto by OLT vendor (ZTEG -> 17B, HWTC/other -> 16B) */
+	ZTE_ENH_ROW_ZTE17		= 0, /* 17B OLT row + AES-CMAC-128 (ITU 16B auto-fallback) */
+	ZTE_ENH_ROW_ITU16		= 1, /* 16B OLT row + AES-CMAC-128 (ZTE 17B auto-fallback) */
+	ZTE_ENH_ROW_AUTO		= 2, /* Auto by OLT vendor + ME 332 Attr 1 crypto caps */
+	ZTE_ENH_ROW_ITU_HMAC_SHA256	= 3, /* ITU-T G.988 16B + HMAC-SHA-256 (Huawei MA5800) */
+};
+
+const char *zte_enh_mode_to_str(enum zte_enh_row_mode mode);
+
+enum zte_esc_crypto {
+	ZTE_ESC_CRYPTO_AES_CMAC_128	= 1, /* ITU-T G.988 §9.13.11 bit 1 (0x01) */
+	ZTE_ESC_CRYPTO_HMAC_SHA256	= 2, /* ITU-T G.988 §9.13.11 bit 2 (0x02) */
 };
 
 enum zte_enh_psk_src {
@@ -359,6 +367,7 @@ struct zte_pond_ctx {
 
 	/* ME 332 Enhanced Security Control */
 	enum zte_enh_row_mode esc_active_mode;
+	enum zte_esc_crypto esc_active_crypto;
 	uint8_t esc_auth_state; /* 1=init, 2=chal_ready, 3=success, 4=failed, 5=err */
 	bool esc_msk_active;
 	bool esc_pending_msk_push;
@@ -413,11 +422,14 @@ void zte_pond_log_event(struct zte_pond_ctx *ctx, const char *type,
 			const char *fmt, ...)
 	__attribute__((format(printf, 3, 4)));
 
-/* AES-128 & AES-CMAC (RFC 4493 / ITU-T G.988 9.13.11) */
+/* AES-128, AES-CMAC (RFC 4493) & HMAC-SHA-256 (RFC 2104 / ITU-T G.988 9.13.11) */
 void zte_aes128_encrypt(const uint8_t key[16], const uint8_t in[16],
 			uint8_t out[16]);
 void zte_aes128_cmac(const uint8_t key[16], const uint8_t *msg, size_t len,
 		     uint8_t mac[16]);
+void zte_sha256(const uint8_t *msg, size_t len, uint8_t digest[32]);
+void zte_hmac_sha256(const uint8_t *key, size_t key_len,
+		     const uint8_t *msg, size_t len, uint8_t mac[32]);
 
 /* OMCI MIB engine (omci_mib.c) */
 void zte_omci_mib_reset(struct zte_pond_ctx *ctx);

@@ -1243,9 +1243,9 @@ void zte_pond_format_status_json(const struct zte_pond_ctx *ctx,
 		   ctx->cfg.enh_sec_enable ? "true" : "false",
 		   ctx->cfg.enh_sec_enable ? "true" : "false");
 	sb_puts(sb, ",\"enhanced_security_mode\":");
-	sb_put_json_str(sb, ctx->esc_active_mode == ZTE_ENH_ROW_ITU16 ? "itu" : "zte");
+	sb_put_json_str(sb, zte_enh_mode_to_str(ctx->esc_active_mode));
 	sb_puts(sb, ",\"enh_sec_mode\":");
-	sb_put_json_str(sb, ctx->esc_active_mode == ZTE_ENH_ROW_ITU16 ? "itu" : "zte");
+	sb_put_json_str(sb, zte_enh_mode_to_str(ctx->esc_active_mode));
 	sb_appendf(sb, ",\"enhanced_security_state\":%u,\"enh_sec_state\":%u",
 		   (unsigned int)ctx->esc_auth_state,
 		   (unsigned int)ctx->esc_auth_state);

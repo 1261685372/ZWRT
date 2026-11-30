@@ -389,6 +389,212 @@ void zte_aes128_cmac(const uint8_t key[16], const uint8_t *msg, size_t len,
 	zte_secure_zero(m_last, sizeof(m_last));
 }
 
+/* --- Pure C11 SHA-256 (FIPS 180-4) & HMAC-SHA-256 (RFC 2104) --- */
+static const uint32_t g_sha256_k[64] = {
+	0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
+	0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+	0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
+	0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+	0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
+	0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+	0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
+	0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+	0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
+	0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+	0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U,
+	0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+	0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U,
+	0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+	0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
+	0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+};
+
+struct zte_sha256_ctx {
+	uint32_t state[8];
+	uint64_t total_bits;
+	uint8_t buf[64];
+	size_t buf_len;
+};
+
+static inline uint32_t sha256_rotr32(uint32_t x, unsigned int n)
+{
+	return (x >> n) | (x << (32U - n));
+}
+
+static void sha256_compress(struct zte_sha256_ctx *c, const uint8_t block[64])
+{
+	uint32_t w[64];
+	uint32_t a, b, cc, d, e, f, g, h;
+	unsigned int i;
+
+	for (i = 0; i < 16U; i++) {
+		w[i] = ((uint32_t)block[i * 4U] << 24) |
+		       ((uint32_t)block[i * 4U + 1U] << 16) |
+		       ((uint32_t)block[i * 4U + 2U] << 8) |
+		       (uint32_t)block[i * 4U + 3U];
+	}
+	for (i = 16U; i < 64U; i++) {
+		uint32_t s0 = sha256_rotr32(w[i - 15U], 7U) ^
+			      sha256_rotr32(w[i - 15U], 18U) ^ (w[i - 15U] >> 3);
+		uint32_t s1 = sha256_rotr32(w[i - 2U], 17U) ^
+			      sha256_rotr32(w[i - 2U], 19U) ^ (w[i - 2U] >> 10);
+		w[i] = w[i - 16U] + s0 + w[i - 7U] + s1;
+	}
+
+	a = c->state[0];
+	b = c->state[1];
+	cc = c->state[2];
+	d = c->state[3];
+	e = c->state[4];
+	f = c->state[5];
+	g = c->state[6];
+	h = c->state[7];
+
+	for (i = 0; i < 64U; i++) {
+		uint32_t S1 = sha256_rotr32(e, 6U) ^ sha256_rotr32(e, 11U) ^
+			      sha256_rotr32(e, 25U);
+		uint32_t ch = (e & f) ^ ((~e) & g);
+		uint32_t t1 = h + S1 + ch + g_sha256_k[i] + w[i];
+		uint32_t S0 = sha256_rotr32(a, 2U) ^ sha256_rotr32(a, 13U) ^
+			      sha256_rotr32(a, 22U);
+		uint32_t maj = (a & b) ^ (a & cc) ^ (b & cc);
+		uint32_t t2 = S0 + maj;
+
+		h = g;
+		g = f;
+		f = e;
+		e = d + t1;
+		d = cc;
+		cc = b;
+		b = a;
+		a = t1 + t2;
+	}
+
+	c->state[0] += a;
+	c->state[1] += b;
+	c->state[2] += cc;
+	c->state[3] += d;
+	c->state[4] += e;
+	c->state[5] += f;
+	c->state[6] += g;
+	c->state[7] += h;
+	zte_secure_zero(w, sizeof(w));
+}
+
+static void sha256_init(struct zte_sha256_ctx *c)
+{
+	c->state[0] = 0x6a09e667U;
+	c->state[1] = 0xbb67ae85U;
+	c->state[2] = 0x3c6ef372U;
+	c->state[3] = 0xa54ff53aU;
+	c->state[4] = 0x510e527fU;
+	c->state[5] = 0x9b05688cU;
+	c->state[6] = 0x1f83d9abU;
+	c->state[7] = 0x5be0cd19U;
+	c->total_bits = 0;
+	c->buf_len = 0;
+}
+
+static void sha256_update(struct zte_sha256_ctx *c, const uint8_t *data, size_t len)
+{
+	size_t off = 0;
+
+	if (!data || len == 0)
+		return;
+
+	c->total_bits += (uint64_t)len * 8ULL;
+
+	if (c->buf_len > 0) {
+		size_t need = 64U - c->buf_len;
+		size_t take = len < need ? len : need;
+
+		memcpy(c->buf + c->buf_len, data, take);
+		c->buf_len += take;
+		off += take;
+		if (c->buf_len == 64U) {
+			sha256_compress(c, c->buf);
+			c->buf_len = 0;
+		}
+	}
+
+	while (off + 64U <= len) {
+		sha256_compress(c, data + off);
+		off += 64U;
+	}
+
+	if (off < len) {
+		c->buf_len = len - off;
+		memcpy(c->buf, data + off, c->buf_len);
+	}
+}
+
+static void sha256_final(struct zte_sha256_ctx *c, uint8_t digest[32])
+{
+	uint64_t bits = c->total_bits;
+	unsigned int i;
+
+	c->buf[c->buf_len++] = 0x80U;
+	if (c->buf_len > 56U) {
+		memset(c->buf + c->buf_len, 0, 64U - c->buf_len);
+		sha256_compress(c, c->buf);
+		c->buf_len = 0;
+	}
+	memset(c->buf + c->buf_len, 0, 56U - c->buf_len);
+	for (i = 0; i < 8U; i++)
+		c->buf[56U + i] = (uint8_t)(bits >> (56U - i * 8U));
+	sha256_compress(c, c->buf);
+
+	for (i = 0; i < 8U; i++) {
+		digest[i * 4U] = (uint8_t)(c->state[i] >> 24);
+		digest[i * 4U + 1U] = (uint8_t)(c->state[i] >> 16);
+		digest[i * 4U + 2U] = (uint8_t)(c->state[i] >> 8);
+		digest[i * 4U + 3U] = (uint8_t)(c->state[i]);
+	}
+	zte_secure_zero(c, sizeof(*c));
+}
+
+void zte_sha256(const uint8_t *msg, size_t len, uint8_t digest[32])
+{
+	struct zte_sha256_ctx ctx;
+
+	sha256_init(&ctx);
+	sha256_update(&ctx, msg, len);
+	sha256_final(&ctx, digest);
+}
+
+void zte_hmac_sha256(const uint8_t *key, size_t key_len,
+		     const uint8_t *msg, size_t len, uint8_t mac[32])
+{
+	struct zte_sha256_ctx ctx;
+	uint8_t kblk[64] = { 0 };
+	uint8_t pad[64];
+	uint8_t inner[32];
+	size_t i;
+
+	if (key && key_len > 64U)
+		zte_sha256(key, key_len, kblk);
+	else if (key && key_len > 0U)
+		memcpy(kblk, key, key_len);
+
+	for (i = 0; i < 64U; i++)
+		pad[i] = kblk[i] ^ 0x36U;
+	sha256_init(&ctx);
+	sha256_update(&ctx, pad, 64U);
+	sha256_update(&ctx, msg, len);
+	sha256_final(&ctx, inner);
+
+	for (i = 0; i < 64U; i++)
+		pad[i] = kblk[i] ^ 0x5cU;
+	sha256_init(&ctx);
+	sha256_update(&ctx, pad, 64U);
+	sha256_update(&ctx, inner, 32U);
+	sha256_final(&ctx, mac);
+
+	zte_secure_zero(kblk, sizeof(kblk));
+	zte_secure_zero(pad, sizeof(pad));
+	zte_secure_zero(inner, sizeof(inner));
+}
+
 /* --- Mode & Enum String Mapping --- */
 uint8_t zte_mode_from_str(const char *s)
 {
@@ -1378,14 +1584,53 @@ bool zte_read_bosa_ddm_raw(int bus_override, uint8_t a2_60[10], int *bus_out)
 #endif
 }
 
+const char *zte_enh_mode_to_str(enum zte_enh_row_mode mode)
+{
+	switch (mode) {
+	case ZTE_ENH_ROW_ITU_HMAC_SHA256:
+		return "itu-hmac-sha256";
+	case ZTE_ENH_ROW_ITU16:
+		return "itu";
+	case ZTE_ENH_ROW_ZTE17:
+		return "zte";
+	case ZTE_ENH_ROW_AUTO:
+	default:
+		return "auto";
+	}
+}
+
+static bool is_enh_mode_token(const char *val)
+{
+	if (!val || !*val)
+		return false;
+	return !strcasecmp(val, "auto") || !strcasecmp(val, "zte") ||
+	       !strcasecmp(val, "itu") || !strcasecmp(val, "itu16") ||
+	       !strcasecmp(val, "itu-cmac") || !strcasecmp(val, "itu_cmac") ||
+	       !strcasecmp(val, "itu-aes-cmac") || !strcasecmp(val, "zte17") ||
+	       !strcasecmp(val, "itu-hmac-sha256") ||
+	       !strcasecmp(val, "itu_hmac_sha256") ||
+	       !strcasecmp(val, "hmac-sha256") ||
+	       !strcasecmp(val, "hmac_sha256") || !strcasecmp(val, "hmac") ||
+	       !strcasecmp(val, "sha256") || !strcmp(val, "0") ||
+	       !strcmp(val, "1") || !strcmp(val, "2") || !strcmp(val, "3");
+}
+
 static void parse_enh_mode_opt(struct zte_uci_cfg *cfg, const char *val)
 {
 	if (!val || !*val)
 		return;
 	if (!strcasecmp(val, "auto") || !strcmp(val, "2"))
 		cfg->enh_row_mode = ZTE_ENH_ROW_AUTO;
+	else if (!strcasecmp(val, "itu-hmac-sha256") ||
+		 !strcasecmp(val, "itu_hmac_sha256") ||
+		 !strcasecmp(val, "hmac-sha256") ||
+		 !strcasecmp(val, "hmac_sha256") ||
+		 !strcasecmp(val, "hmac") || !strcasecmp(val, "sha256") ||
+		 !strcmp(val, "3"))
+		cfg->enh_row_mode = ZTE_ENH_ROW_ITU_HMAC_SHA256;
 	else if (!strcasecmp(val, "itu") || !strcasecmp(val, "itu16") ||
-		 !strcmp(val, "1"))
+		 !strcasecmp(val, "itu-cmac") || !strcasecmp(val, "itu_cmac") ||
+		 !strcasecmp(val, "itu-aes-cmac") || !strcmp(val, "1"))
 		cfg->enh_row_mode = ZTE_ENH_ROW_ITU16;
 	else
 		cfg->enh_row_mode = ZTE_ENH_ROW_ZTE17;
@@ -1495,9 +1740,7 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 	} else if (!strcmp(key, "enh_sec_enable") && *val) {
 		cfg->enh_sec_enable = strcmp(val, "0") != 0;
 	} else if ((!strcmp(key, "enh_sec_mode") || !strcmp(key, "enh_psk_mode")) && *val) {
-		if (!strcasecmp(val, "auto") || !strcasecmp(val, "zte") ||
-		    !strcasecmp(val, "itu") || !strcasecmp(val, "itu16") ||
-		    !strcasecmp(val, "zte17"))
+		if (is_enh_mode_token(val))
 			parse_enh_mode_opt(cfg, val);
 		else
 			parse_enh_psk_opt(cfg, val);

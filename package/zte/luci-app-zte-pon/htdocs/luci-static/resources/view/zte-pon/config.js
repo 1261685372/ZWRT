@@ -350,8 +350,9 @@ return view.extend({
 		o.rmempty = true;
 
 		o = s.taboption('advanced', form.ListValue, 'enh_sec_mode', _('Enhanced Security Handshake Mode'),
-			_('Auto handles both standard 16-byte ITU-T G.988 and 17-byte ZTE OLT formats.'));
+			_('Auto negotiates ITU-T G.988 AES-CMAC-128 (16-byte), Huawei MA5800 HMAC-SHA-256, and 17-byte ZTE OLT formats.'));
 		o.value('auto', _('Auto (Recommended)'));
+		o.value('itu-hmac-sha256', _('ITU-HMAC-SHA256 (Huawei MA5800 Compatible)'));
 		o.value('itu', _('Standard ITU-T G.988 (16-byte)'));
 		o.value('zte', _('ZTE OLT Compatibility (17-byte)'));
 		o.default = 'auto';
