@@ -7,6 +7,7 @@
 'require uci';
 'require rpc';
 'require form';
+'require network';
 'require tools.widgets as widgets';
 
 var CUSTOM_OAF_PATH = '/etc/sqm-npu/custom_oaf.cfg';
@@ -292,6 +293,8 @@ return view.extend({
 	devListHovered: false,
 	devListHoldUntil: 0,
 	clientOrderKeys: null,
+	panelReqSeq: 0,
+	netAliasMap: {},
 
 	execJson: function(args, fallback) {
 		return fs.exec_direct('/usr/sbin/sqm-npu-ctl', args, 'json').then(function(res) {
@@ -331,13 +334,38 @@ return view.extend({
 		}
 	},
 
+	buildNetAliasMap: function(nets) {
+		var map = {};
+		(Array.isArray(nets) ? nets : []).forEach(function(net) {
+			if (!net || typeof net.getName !== 'function')
+				return;
+			var name = String(net.getName() || '').trim();
+			if (!name) return;
+			var dev = (typeof net.getL3Device === 'function' && net.getL3Device()) ||
+			          (typeof net.getDevice === 'function' && net.getDevice());
+			var devName = dev && typeof dev.getName === 'function' ? String(dev.getName() || '').trim() : '';
+			if (devName && devName.charAt(0) !== '@')
+				map['@' + name] = devName;
+		});
+		return map;
+	},
+
+	resolveWanAlias: function(val) {
+		var s = String(val || '').trim();
+		if (!s) return '';
+		if (s.charAt(0) === '@')
+			return (this.netAliasMap && this.netAliasMap[s]) || '';
+		return s;
+	},
+
 	load: function() {
 		var self = this;
 		return Promise.all([
 			uci.load('sqm-npu'),
 			self.execJson(['status'], {}),
 			self.execJson(['mac-snap'], { available: false, clients: [], rules: [] }),
-			L.resolveDefault(fs.read_direct(CUSTOM_OAF_PATH), '')
+			L.resolveDefault(fs.read_direct(CUSTOM_OAF_PATH), ''),
+			L.resolveDefault(network.getNetworks(), [])
 		]);
 	},
 
@@ -350,22 +378,34 @@ return view.extend({
 		if (ar.running && (Number(ar.ul_kbps) > 0 || Number(ar.dl_kbps) > 0))
 			return { ul: Number(ar.ul_kbps) || 0, dl: Number(ar.dl_kbps) || 0, active: true };
 		var shapers = (st && Array.isArray(st.shapers)) ? st.shapers : [];
+		var portShapers = shapers.filter(function(sh) {
+			return sh && (sh.queue === 'port' || Number(sh.queue) === 8) && String(sh.iface || '').trim();
+		});
+		var hasPon = portShapers.some(function(sh) { return String(sh.iface || '').trim() === 'pon'; });
 		var wanPhys = String(cfg.wan_phys || '').trim();
 		var rawWan = String(cfg.wan_dev || '').trim();
-		if (!wanPhys && rawWan && rawWan !== 'auto' && rawWan.indexOf('pppoe-') !== 0)
+		if (!wanPhys && rawWan && rawWan !== 'auto' &&
+		    rawWan.indexOf('pppoe-') !== 0 && rawWan.charAt(0) !== '@')
 			wanPhys = rawWan.split('.')[0];
-		var ul = 0, dl = 0;
-		shapers.forEach(function(sh) {
-			if (sh.queue !== 'port' && Number(sh.queue) !== 8)
-				return;
-			var ifn = String(sh.iface || '');
+		if (!wanPhys && hasPon)
+			wanPhys = 'pon';
+		var ul = 0, dl = 0, eth0Fallback = 0;
+		portShapers.forEach(function(sh) {
+			var ifn = String(sh.iface || '').trim();
+			var rate = Number(sh.rate_kbps) || 0;
 			if (!ifn) return;
-			if (ifn.indexOf('lan') === 0) {
-				dl = Number(sh.rate_kbps) || 0;
-			} else if ((wanPhys && ifn === wanPhys) || (!wanPhys && !ul)) {
-				ul = Number(sh.rate_kbps) || 0;
+			if (wanPhys && ifn === wanPhys) {
+				ul = rate;
+			} else if (ifn.indexOf('lan') === 0) {
+				dl = rate;
+			} else if (ifn === 'eth0' && (hasPon || (wanPhys && wanPhys !== 'eth0'))) {
+				eth0Fallback = rate;
+			} else if (!wanPhys && !ul) {
+				ul = rate;
 			}
 		});
+		if (!dl && eth0Fallback > 0)
+			dl = eth0Fallback;
 		return { ul: ul, dl: dl, active: true };
 	},
 
@@ -1044,6 +1084,9 @@ return view.extend({
 		});
 		devListEl.addEventListener('pointerdown', function() {
 			self.devListHoldUntil = Date.now() + 2500;
+		});
+		devListEl.addEventListener('pointercancel', function() {
+			self.devListHovered = false;
 		});
 		devListEl.addEventListener('touchstart', function() {
 			self.devListHoldUntil = Date.now() + 3000;
@@ -2419,7 +2462,13 @@ return view.extend({
 						var detail = '';
 						if (a.event === 'app_limit') detail = '挂载 PLCR 限速 ↓' + fmtKbps(a.value || 0);
 						else if (a.event === 'pcdn_alert') detail = '累计上传 ' + (a.value || 0) + ' MB (>3x 下行)';
-						else if (a.event === 'quota_hit') detail = (a.action_val === 2 ? '超配额自动转限速' : '超配额自动阻断');
+						else if (a.event === 'quota_hit') {
+							var qAct = Number(a.action_val);
+							if (qAct === 7 || qAct === 2)
+								detail = '超配额自动转限速' + (Number(a.value) > 0 ? (' ↓' + fmtKbps(a.value)) : '');
+							else
+								detail = '超配额自动阻断';
+						}
 						else if (a.event === 'doh_guard') detail = '拦截加密 DNS / 代理绕行连接';
 						else detail = 'TCP RST 阻断并踢除硬件流';
 						return E('tr', {}, [
@@ -2922,21 +2971,27 @@ return view.extend({
 
 	fetchPanelData: function() {
 		var self = this;
+		var seq = ++self.panelReqSeq;
+		var reqPanel = self.activePanel;
+		var wantMac = (reqPanel === 'overview' || reqPanel === 'behavior' || reqPanel === 'schedule');
+		var wantFlows = (reqPanel === 'flows');
 		var tasks = [self.execJson(['status'], {})];
-		if (self.activePanel === 'overview' || self.activePanel === 'behavior' || self.activePanel === 'schedule')
+		if (wantMac)
 			tasks.push(self.execJson(self.buildMacSnapArgs(), self.lastMacSnap || { clients: [], rules: [] }));
 		else
-			tasks.push(Promise.resolve(self.lastMacSnap));
+			tasks.push(Promise.resolve(null));
 
-		if (self.activePanel === 'flows')
+		if (wantFlows)
 			tasks.push(self.execJson(['connections'], self.lastConns || {}));
 		else
-			tasks.push(Promise.resolve(self.lastConns));
+			tasks.push(Promise.resolve(null));
 
 		return Promise.all(tasks).then(function(res) {
+			if (seq !== self.panelReqSeq)
+				return;
 			if (res[0]) self.lastStatus = res[0];
-			if (res[1]) self.lastMacSnap = res[1];
-			if (res[2]) self.lastConns = res[2];
+			if (wantMac && res[1]) self.lastMacSnap = res[1];
+			if (wantFlows && res[2]) self.lastConns = res[2];
 			self.refreshActiveView(true);
 		});
 	},
@@ -2955,12 +3010,17 @@ return view.extend({
 	refreshActiveView: function(fromPoll) {
 		if (!this.dashRoot || !this.customTextRef) return;
 
+		/* Self-heal stale hover flag if the previous .zsqm-dev-list lost hover or was detached */
+		var existList = this.dashRoot.querySelector ? this.dashRoot.querySelector('.zsqm-dev-list') : null;
+		if (this.devListHovered &&
+		    (!existList || (typeof existList.matches === 'function' && !existList.matches(':hover'))))
+			this.devListHovered = false;
+
 		/* If user is actively hovering/scrolling the client list during a background poll,
 		 * update client traffic labels in-place and only swap the right-hand detail column
 		 * so the scrollable client list NEVER jumps or loses click targets! */
 		if (fromPoll && this.activePanel === 'behavior' &&
 		    (this.devListHovered || Date.now() < this.devListHoldUntil)) {
-			var existList = this.dashRoot.querySelector('.zsqm-dev-list');
 			var existRight = this.dashRoot.querySelector('.zsqm-behavior-right');
 			if (existList && existRight) {
 				var ms = this.lastMacSnap || { clients: [] };
@@ -2986,9 +3046,10 @@ return view.extend({
 			}
 		}
 
-		var prevDevList = this.dashRoot.querySelector ? this.dashRoot.querySelector('.zsqm-dev-list') : null;
-		if (prevDevList)
-			this.devListScrollTop = prevDevList.scrollTop;
+		if (existList)
+			this.devListScrollTop = existList.scrollTop;
+		/* Full DOM replacement detaches old devListEl so mouseleave will never fire */
+		this.devListHovered = false;
 
 		var panelNode;
 		if (this.activePanel === 'behavior')
@@ -3020,6 +3081,7 @@ return view.extend({
 		self.lastStatus = data[1] || {};
 		self.lastMacSnap = data[2] || { clients: [], rules: [] };
 		self.customTextRef = { value: data[3] || '' };
+		self.netAliasMap = self.buildNetAliasMap(data[4]);
 
 		var styleEl = E('style', {}, STYLESHEET);
 		self.dashRoot = E('div', { 'class': 'zsqm-wrap' });
@@ -3055,9 +3117,25 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.taboption('basic', widgets.DeviceSelect, 'wan_ifname', _('WAN interface'),
-			'留空自动探测当前活动 WAN（支持电口 eth1、光口业务 pon.<VLAN> 或 pppoe-wan；光口自动保护 T-CONT 0 OMCI 通道）。');
+			'留空自动探测当前活动 WAN（支持电口 eth1、光口业务 pon.<VLAN>、pppoe-wan 或 @wan 逻辑别名；光口自动保护 T-CONT 0 OMCI 通道）。');
 		o.noaliases = false;
 		o.optional = true;
+		o.rmempty = true;
+		o.cfgvalue = function(section_id) {
+			var raw = uci.get('sqm-npu', section_id, 'wan_ifname');
+			if (!raw) return '';
+			var resolved = self.resolveWanAlias(raw);
+			return resolved || String(raw);
+		};
+		o.write = function(section_id, formvalue) {
+			var raw = String(formvalue || '').trim();
+			var resolved = self.resolveWanAlias(raw);
+			if (!resolved || resolved === 'auto') {
+				uci.unset('sqm-npu', section_id, 'wan_ifname');
+				return;
+			}
+			uci.set('sqm-npu', section_id, 'wan_ifname', resolved);
+		};
 
 		o = s.taboption('basic', form.Value, 'upload', _('Upload limit (kbit/s)'),
 			'建议填写运营商实测上行带宽的 90%–95%（例如 100Mbps 上行填 95000；填 0 不限总上行）。');
