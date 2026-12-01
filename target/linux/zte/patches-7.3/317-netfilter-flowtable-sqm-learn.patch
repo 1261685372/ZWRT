@@ -40,7 +40,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	atomic64_t sqm_bytes[FLOW_OFFLOAD_DIR_MAX];
 +	atomic64_t sqm_pkts[FLOW_OFFLOAD_DIR_MAX];
 +	atomic64_t sqm_pend_bytes[FLOW_OFFLOAD_DIR_MAX];
-+	atomic_t sqm_pend_pkts[FLOW_OFFLOAD_DIR_MAX];
++	atomic64_t sqm_pend_pkts[FLOW_OFFLOAD_DIR_MAX];
 +	unsigned long sqm_mac_flush_ts;
 +	unsigned long sqm_probe_ts;
 +	u16 sqm_cap_cookie;
@@ -1082,7 +1082,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
  
 --- a/net/netfilter/nf_flow_table_sqm.c
 +++ b/net/netfilter/nf_flow_table_sqm.c
-@@ -0,0 +1,8588 @@
+@@ -0,0 +1,8708 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * NPU-SQM v5: 1000-slot PPU SRAM L3/L4/L7 DPI integration (D-07 + D-11),
@@ -1185,8 +1185,8 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +
 +#define NF_SQM_RULE_ACT_LIMIT		32
 +#define NF_SQM_DPI_BYTES		64
-+#define NF_SQM_UDP_SIG_MAX		256
 +#define NF_SQM_TLS_BYTES		512
++#define NF_SQM_UDP_SIG_MAX		NF_SQM_TLS_BYTES
 +#define NF_SQM_LINEAR_TLS_MAX		1500U
 +#define NF_SQM_MAX_PORTS_PER_CLIENT	8U
 +
@@ -1734,6 +1734,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	u8				ct_tag_rr;
 +};
 +static_assert(sizeof(struct nf_sqm_net) <= 500000);
++static_assert(NF_SQM_UDP_SIG_MAX <= NF_SQM_TLS_BYTES);
 +
 +static const struct nf_sqm_hw_accel_ops __rcu *nf_sqm_hw_ops __read_mostly;
 +static DEFINE_MUTEX(nf_sqm_hw_ops_lock);
@@ -1938,7 +1939,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		return false;
 +	used_s = r->day_sec;
 +	used_b = r->day_bytes;
-+	if ((r->quota_min && used_s >= r->quota_min * 60U) ||
++	if ((r->quota_min && (u64)used_s >= (u64)r->quota_min * 60ULL) ||
 +	    (r->quota_mb && used_b >= ((u64)r->quota_mb << 20))) {
 +		if (is_quota_hit)
 +			*is_quota_hit = true;
@@ -2371,19 +2372,32 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +			}
 +		}
 +
-+		for (i = 0; i < NF_SQM_MAC_TOP_APPS; i++) {
-+			if (!m->apps[i].bytes && !m->apps[i].hits) {
-+				min_idx = i;
++		{
++			u32 stale_idx = NF_SQM_MAC_TOP_APPS;
++			u64 stale_bytes = U64_MAX;
++
++			for (i = 0; i < NF_SQM_MAC_TOP_APPS; i++) {
++				if (!m->apps[i].bytes && !m->apps[i].hits) {
++					min_idx = i;
++					goto fill_app;
++				}
++				if (now_sec >= m->apps[i].last_sec &&
++				    (now_sec - m->apps[i].last_sec) > 300U &&
++				    m->apps[i].bytes < stale_bytes) {
++					stale_bytes = m->apps[i].bytes;
++					stale_idx = i;
++				}
++				if (m->apps[i].bytes < min_bytes) {
++					min_bytes = m->apps[i].bytes;
++					min_idx = i;
++				}
++			}
++			if (stale_idx < NF_SQM_MAC_TOP_APPS) {
++				min_idx = stale_idx;
 +				goto fill_app;
 +			}
-+			if (m->apps[i].bytes < min_bytes) {
-+				min_bytes = m->apps[i].bytes;
-+				min_idx = i;
-+			}
-+		}
-+		if (bytes < min_bytes && !count_hit) {
-+			m->apps[min_idx].bytes += bytes;
-+			return;
++			if (bytes <= min_bytes)
++				return;
 +		}
 +
 +fill_app:
@@ -5906,9 +5920,9 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	if (!mac_slot)
 +		return;
 +	b0 = (u64)atomic64_xchg(&flow->sqm_pend_bytes[FLOW_OFFLOAD_DIR_ORIGINAL], 0);
-+	p0 = (u64)(u32)atomic_xchg(&flow->sqm_pend_pkts[FLOW_OFFLOAD_DIR_ORIGINAL], 0);
++	p0 = (u64)atomic64_xchg(&flow->sqm_pend_pkts[FLOW_OFFLOAD_DIR_ORIGINAL], 0);
 +	b1 = (u64)atomic64_xchg(&flow->sqm_pend_bytes[FLOW_OFFLOAD_DIR_REPLY], 0);
-+	p1 = (u64)(u32)atomic_xchg(&flow->sqm_pend_pkts[FLOW_OFFLOAD_DIR_REPLY], 0);
++	p1 = (u64)atomic64_xchg(&flow->sqm_pend_pkts[FLOW_OFFLOAD_DIR_REPLY], 0);
 +	if (!b0 && !b1)
 +		return;
 +
@@ -6182,11 +6196,11 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		atomic64_add(pkts, &flow->sqm_pkts[dir]);
 +		mac_slot = READ_ONCE(flow->sqm_mac_slot);
 +		if (mac_slot > 0 && bytes > 0) {
-+			int pend_p;
++			s64 pend_p;
 +
 +			atomic64_add(bytes, &flow->sqm_pend_bytes[dir]);
-+			pend_p = atomic_add_return((int)min_t(u64, pkts, 1024ULL),
-+						   &flow->sqm_pend_pkts[dir]);
++			pend_p = atomic64_add_return((s64)pkts,
++						     &flow->sqm_pend_pkts[dir]);
 +			if (hw || pend_p >= 16 ||
 +			    time_after_eq(jiffies,
 +					  READ_ONCE(flow->sqm_mac_flush_ts) + HZ / 4))
@@ -7923,6 +7937,271 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +}
 +#endif /* CONFIG_NF_FLOW_TABLE_PROCFS */
 +
++enum nf_sqm_cfg_bit {
++	NF_SQM_CFG_WAN_DEV,
++	NF_SQM_CFG_TZ_OFFSET,
++	NF_SQM_CFG_ENABLED,
++	NF_SQM_CFG_SENSITIVITY,
++	NF_SQM_CFG_OBS_PKTS,
++	NF_SQM_CFG_FANOUT,
++	NF_SQM_CFG_DS_BT_MODE,
++	NF_SQM_CFG_BW_UP,
++	NF_SQM_CFG_BW_DOWN,
++	NF_SQM_CFG_DS_BT_RATE,
++	NF_SQM_CFG_DS_BULK_RATE,
++	NF_SQM_CFG_ELEPHANT,
++	NF_SQM_CFG_PORT_TTL,
++	NF_SQM_CFG_P2P_TTL,
++	NF_SQM_CFG_TRUST_DSCP,
++	NF_SQM_CFG_WASH_UP,
++	NF_SQM_CFG_WASH_DOWN,
++	NF_SQM_CFG_UDP_GAME_PPS,
++	NF_SQM_CFG_ACK_RATIO,
++};
++
++struct nf_sqm_cfg_stage {
++	u32 mask;
++	char wan_ifname[IFNAMSIZ];
++	s32 tz_offset_min;
++	u8 enabled;
++	u8 sensitivity;
++	u8 ds_bt_mode;
++	u8 trust_dscp;
++	u8 wash_dscp_up;
++	u8 wash_dscp_down;
++	u32 obs_pkts;
++	u32 fanout_thresh;
++	u32 port_ttl_sec;
++	u32 p2p_ttl_sec;
++	u32 udp_game_max_pps;
++	u32 ack_demote_ratio;
++	u64 bw_up_bytes_ps;
++	u64 bw_down_bytes_ps;
++	u64 ds_bt_rate_bytes_ps;
++	u64 ds_bulk_rate_bytes_ps;
++	u64 elephant_bytes;
++};
++
++static noinline int nf_sqm_cmd_config(struct net *net, struct nf_sqm_net *sqm,
++				      char *arg, bool *need_kick)
++{
++	struct nf_sqm_cfg_stage st = {};
++	char *tok;
++	bool bump_policy = false, bump_plcr = false, enable_acct = false;
++
++	/* Phase 1: parse & validate all tokens locklessly before mutating sqm */
++	while ((tok = strsep(&arg, " \t")) != NULL) {
++		char *eq;
++		unsigned long long v;
++
++		if (!*tok)
++			continue;
++		eq = strchr(tok, '=');
++		if (!eq)
++			return -EINVAL;
++		*eq++ = '\0';
++
++		if (!strcmp(tok, "wan_dev")) {
++			const char *norm_wan;
++
++			if (!*eq || strlen(eq) >= IFNAMSIZ)
++				return -EINVAL;
++			norm_wan = !strcmp(eq, "auto") ? "" : eq;
++			strscpy(st.wan_ifname, norm_wan, sizeof(st.wan_ifname));
++			st.mask |= BIT(NF_SQM_CFG_WAN_DEV);
++			continue;
++		}
++		if (!strcmp(tok, "tz_offset_min")) {
++			int tzm;
++
++			if (kstrtoint(eq, 10, &tzm) || tzm < -840 || tzm > 840)
++				return -EINVAL;
++			st.tz_offset_min = tzm;
++			st.mask |= BIT(NF_SQM_CFG_TZ_OFFSET);
++			continue;
++		}
++
++		if (kstrtoull(eq, 10, &v))
++			return -EINVAL;
++
++		if (!strcmp(tok, "enabled")) {
++			st.enabled = v ? 1 : 0;
++			st.mask |= BIT(NF_SQM_CFG_ENABLED);
++		} else if (!strcmp(tok, "sensitivity")) {
++			if (v > 2)
++				return -EINVAL;
++			st.sensitivity = (u8)v;
++			st.mask |= BIT(NF_SQM_CFG_SENSITIVITY);
++			st.mask &= ~(BIT(NF_SQM_CFG_FANOUT) |
++				     BIT(NF_SQM_CFG_ELEPHANT) |
++				     BIT(NF_SQM_CFG_P2P_TTL));
++		} else if (!strcmp(tok, "obs_pkts")) {
++			st.obs_pkts = (u32)clamp_t(u64, v, 3ULL,
++						   (u64)NF_SQM_PKT_MAX);
++			st.mask |= BIT(NF_SQM_CFG_OBS_PKTS);
++		} else if (!strcmp(tok, "fanout_thresh")) {
++			st.fanout_thresh = (u32)clamp_t(u64, v, 8ULL,
++							(u64)NF_SQM_FANOUT_SLOTS);
++			st.mask |= BIT(NF_SQM_CFG_FANOUT);
++		} else if (!strcmp(tok, "ds_bt_mode")) {
++			if (v > 3)
++				return -EINVAL;
++			st.ds_bt_mode = (u8)v;
++			st.mask |= BIT(NF_SQM_CFG_DS_BT_MODE);
++		} else if (!strcmp(tok, "bw_up_kbps")) {
++			st.bw_up_bytes_ps = v ?
++				div_u64(clamp_t(u64, v, 64ULL, 10000000ULL) *
++					1000ULL, 8ULL) : 0ULL;
++			st.mask |= BIT(NF_SQM_CFG_BW_UP);
++		} else if (!strcmp(tok, "bw_down_kbps")) {
++			st.bw_down_bytes_ps = v ?
++				div_u64(clamp_t(u64, v, 64ULL, 10000000ULL) *
++					1000ULL, 8ULL) : 0ULL;
++			st.mask |= BIT(NF_SQM_CFG_BW_DOWN);
++		} else if (!strcmp(tok, "ds_bt_rate_kbps")) {
++			u64 kv = v ? clamp_t(u64, v, 64ULL, 2500000ULL) : 0ULL;
++
++			st.ds_bt_rate_bytes_ps = div_u64(kv * 1000ULL, 8ULL);
++			st.mask |= BIT(NF_SQM_CFG_DS_BT_RATE);
++		} else if (!strcmp(tok, "ds_bulk_rate_kbps")) {
++			u64 kv = v ? clamp_t(u64, v, 64ULL, 2500000ULL) : 0ULL;
++
++			st.ds_bulk_rate_bytes_ps = div_u64(kv * 1000ULL, 8ULL);
++			st.mask |= BIT(NF_SQM_CFG_DS_BULK_RATE);
++		} else if (!strcmp(tok, "elephant_mb")) {
++			st.elephant_bytes = clamp_t(u64, v, 2ULL, 1024ULL) << 20;
++			st.mask |= BIT(NF_SQM_CFG_ELEPHANT);
++		} else if (!strcmp(tok, "port_ttl")) {
++			st.port_ttl_sec = (u32)clamp_t(u64, v, 30ULL, 86400ULL);
++			st.mask |= BIT(NF_SQM_CFG_PORT_TTL);
++		} else if (!strcmp(tok, "p2p_ttl")) {
++			st.p2p_ttl_sec = (u32)clamp_t(u64, v, 30ULL, 86400ULL);
++			st.mask |= BIT(NF_SQM_CFG_P2P_TTL);
++		} else if (!strcmp(tok, "trust_dscp")) {
++			if (v > 2)
++				return -EINVAL;
++			st.trust_dscp = (u8)v;
++			st.mask |= BIT(NF_SQM_CFG_TRUST_DSCP);
++		} else if (!strcmp(tok, "wash_dscp_up")) {
++			st.wash_dscp_up = v ? 1 : 0;
++			st.mask |= BIT(NF_SQM_CFG_WASH_UP);
++		} else if (!strcmp(tok, "wash_dscp_down")) {
++			st.wash_dscp_down = v ? 1 : 0;
++			st.mask |= BIT(NF_SQM_CFG_WASH_DOWN);
++		} else if (!strcmp(tok, "udp_game_max_pps")) {
++			st.udp_game_max_pps = (u32)clamp_t(u64, v, 0ULL, 20000ULL);
++			st.mask |= BIT(NF_SQM_CFG_UDP_GAME_PPS);
++		} else if (!strcmp(tok, "ack_demote_ratio")) {
++			st.ack_demote_ratio = (u32)clamp_t(u64, v, 0ULL, 500ULL);
++			st.mask |= BIT(NF_SQM_CFG_ACK_RATIO);
++		} else {
++			return -EINVAL;
++		}
++	}
++
++	/* Phase 2: commit all validated fields atomically under sqm->lock */
++	spin_lock_bh(&sqm->lock);
++	if (st.mask & BIT(NF_SQM_CFG_WAN_DEV)) {
++		if (strcmp(sqm->wan_ifname, st.wan_ifname)) {
++			strscpy(sqm->wan_ifname, st.wan_ifname,
++				sizeof(sqm->wan_ifname));
++			sqm->wan_ifindex = 0;
++			sqm->wan_resolved_at = 0;
++			bump_policy = true;
++		}
++	}
++	if (st.mask & BIT(NF_SQM_CFG_TZ_OFFSET)) {
++		if (sqm->tz_offset_min != st.tz_offset_min) {
++			sqm->tz_offset_min = st.tz_offset_min;
++			sqm->cached_clk_valid = false;
++			bump_policy = true;
++		}
++	}
++	if (st.mask & BIT(NF_SQM_CFG_ENABLED)) {
++		if (sqm->enabled != st.enabled) {
++			sqm->enabled = st.enabled;
++			if (!st.enabled) {
++				WRITE_ONCE(sqm->hi_prio_busy, 0);
++				atomic64_set(&sqm->hi_window_pkts, 0);
++				atomic64_set(&sqm->hi_window_bytes, 0);
++				atomic64_set(&sqm->hi_rt_window_pkts, 0);
++			}
++			bump_policy = true;
++		}
++		if (st.enabled)
++			enable_acct = true;
++	}
++	if (st.mask & BIT(NF_SQM_CFG_SENSITIVITY))
++		nf_sqm_apply_sensitivity_locked(sqm, st.sensitivity);
++	if (st.mask & BIT(NF_SQM_CFG_OBS_PKTS))
++		sqm->obs_pkts = st.obs_pkts;
++	if (st.mask & BIT(NF_SQM_CFG_FANOUT))
++		sqm->fanout_thresh = st.fanout_thresh;
++	if (st.mask & BIT(NF_SQM_CFG_DS_BT_MODE)) {
++		if (sqm->ds_bt_mode != st.ds_bt_mode) {
++			sqm->ds_bt_mode = st.ds_bt_mode;
++			WRITE_ONCE(sqm->hi_prio_busy, 0);
++			sqm->hi_sample_jiffies = jiffies;
++			bump_policy = true;
++		}
++	}
++	if (st.mask & BIT(NF_SQM_CFG_BW_UP))
++		sqm->bw_up_bytes_ps = st.bw_up_bytes_ps;
++	if (st.mask & BIT(NF_SQM_CFG_BW_DOWN))
++		sqm->bw_down_bytes_ps = st.bw_down_bytes_ps;
++	if (st.mask & BIT(NF_SQM_CFG_DS_BT_RATE)) {
++		if (sqm->ds_bt_rate_bytes_ps != st.ds_bt_rate_bytes_ps) {
++			sqm->ds_bt_rate_bytes_ps = st.ds_bt_rate_bytes_ps;
++			bump_policy = true;
++			bump_plcr = true;
++		}
++	}
++	if (st.mask & BIT(NF_SQM_CFG_DS_BULK_RATE)) {
++		if (sqm->ds_bulk_rate_bytes_ps != st.ds_bulk_rate_bytes_ps) {
++			sqm->ds_bulk_rate_bytes_ps = st.ds_bulk_rate_bytes_ps;
++			bump_policy = true;
++			bump_plcr = true;
++		}
++	}
++	if (st.mask & BIT(NF_SQM_CFG_ELEPHANT))
++		sqm->elephant_bytes = st.elephant_bytes;
++	if (st.mask & BIT(NF_SQM_CFG_PORT_TTL))
++		sqm->port_ttl_sec = st.port_ttl_sec;
++	if (st.mask & BIT(NF_SQM_CFG_P2P_TTL))
++		sqm->p2p_ttl_sec = st.p2p_ttl_sec;
++	if (st.mask & BIT(NF_SQM_CFG_TRUST_DSCP))
++		sqm->trust_dscp = st.trust_dscp;
++	if (st.mask & BIT(NF_SQM_CFG_WASH_UP)) {
++		if (sqm->wash_dscp_up != st.wash_dscp_up) {
++			sqm->wash_dscp_up = st.wash_dscp_up;
++			bump_policy = true;
++		}
++	}
++	if (st.mask & BIT(NF_SQM_CFG_WASH_DOWN)) {
++		if (sqm->wash_dscp_down != st.wash_dscp_down) {
++			sqm->wash_dscp_down = st.wash_dscp_down;
++			bump_policy = true;
++		}
++	}
++	if (st.mask & BIT(NF_SQM_CFG_UDP_GAME_PPS))
++		sqm->udp_game_max_pps = st.udp_game_max_pps;
++	if (st.mask & BIT(NF_SQM_CFG_ACK_RATIO))
++		sqm->ack_demote_ratio = st.ack_demote_ratio;
++
++	if (bump_plcr) {
++		if (++sqm->plcr_gen == 0)
++			sqm->plcr_gen = 1;
++	}
++	if (bump_policy) {
++		nf_sqm_bump_policy_locked(sqm);
++		*need_kick = true;
++	}
++	spin_unlock_bh(&sqm->lock);
++	if (enable_acct)
++		nf_ct_set_acct(net, true);
++	return 0;
++}
++
 +static int nf_sqm_handle_cmd(struct net *net, struct nf_sqm_net *sqm,
 +			     char *line, bool *need_kick)
 +{
@@ -7958,179 +8237,8 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		return 0;
 +	}
 +
-+	if (!strcmp(cmd, "config")) {
-+		char *tok;
-+		bool bump_policy = false, bump_plcr = false, enable_acct = false;
-+
-+		spin_lock_bh(&sqm->lock);
-+		while ((tok = strsep(&arg, " \t")) != NULL) {
-+			char *eq;
-+			unsigned long long v;
-+
-+			if (!*tok)
-+				continue;
-+			eq = strchr(tok, '=');
-+			if (!eq) {
-+				spin_unlock_bh(&sqm->lock);
-+				return -EINVAL;
-+			}
-+			*eq++ = '\0';
-+
-+			if (!strcmp(tok, "wan_dev")) {
-+				const char *norm_wan;
-+
-+				if (!*eq || strlen(eq) >= IFNAMSIZ) {
-+					spin_unlock_bh(&sqm->lock);
-+					return -EINVAL;
-+				}
-+				norm_wan = !strcmp(eq, "auto") ? "" : eq;
-+				if (strcmp(sqm->wan_ifname, norm_wan)) {
-+					strscpy(sqm->wan_ifname, norm_wan,
-+						sizeof(sqm->wan_ifname));
-+					sqm->wan_ifindex = 0;
-+					sqm->wan_resolved_at = 0;
-+					bump_policy = true;
-+				}
-+				continue;
-+			}
-+			if (!strcmp(tok, "tz_offset_min")) {
-+				int tzm;
-+
-+				if (kstrtoint(eq, 10, &tzm) ||
-+				    tzm < -840 || tzm > 840) {
-+					spin_unlock_bh(&sqm->lock);
-+					return -EINVAL;
-+				}
-+				if (sqm->tz_offset_min != tzm) {
-+					sqm->tz_offset_min = tzm;
-+					sqm->cached_clk_valid = false;
-+					bump_policy = true;
-+				}
-+				continue;
-+			}
-+
-+			if (kstrtoull(eq, 10, &v)) {
-+				spin_unlock_bh(&sqm->lock);
-+				return -EINVAL;
-+			}
-+
-+			if (!strcmp(tok, "enabled")) {
-+				u8 nv = v ? 1 : 0;
-+
-+				if (sqm->enabled != nv) {
-+					sqm->enabled = nv;
-+					if (!nv) {
-+						WRITE_ONCE(sqm->hi_prio_busy, 0);
-+						atomic64_set(&sqm->hi_window_pkts, 0);
-+						atomic64_set(&sqm->hi_window_bytes, 0);
-+						atomic64_set(&sqm->hi_rt_window_pkts, 0);
-+					}
-+					bump_policy = true;
-+				}
-+				if (nv)
-+					enable_acct = true;
-+			} else if (!strcmp(tok, "sensitivity")) {
-+				if (v > 2) {
-+					spin_unlock_bh(&sqm->lock);
-+					return -EINVAL;
-+				}
-+				nf_sqm_apply_sensitivity_locked(sqm, (u8)v);
-+			} else if (!strcmp(tok, "obs_pkts")) {
-+				sqm->obs_pkts = (u32)clamp_t(u64, v, 3ULL,
-+							     (u64)NF_SQM_PKT_MAX);
-+			} else if (!strcmp(tok, "fanout_thresh")) {
-+				sqm->fanout_thresh = (u32)clamp_t(u64, v, 8ULL,
-+								  (u64)NF_SQM_FANOUT_SLOTS);
-+			} else if (!strcmp(tok, "ds_bt_mode")) {
-+				if (v > 3) {
-+					spin_unlock_bh(&sqm->lock);
-+					return -EINVAL;
-+				}
-+				if (sqm->ds_bt_mode != (u8)v) {
-+					sqm->ds_bt_mode = (u8)v;
-+					WRITE_ONCE(sqm->hi_prio_busy, 0);
-+					sqm->hi_sample_jiffies = jiffies;
-+					bump_policy = true;
-+				}
-+			} else if (!strcmp(tok, "bw_up_kbps")) {
-+				sqm->bw_up_bytes_ps = v ?
-+					div_u64(clamp_t(u64, v, 64ULL, 10000000ULL) *
-+						1000ULL, 8ULL) : 0ULL;
-+			} else if (!strcmp(tok, "bw_down_kbps")) {
-+				sqm->bw_down_bytes_ps = v ?
-+					div_u64(clamp_t(u64, v, 64ULL, 10000000ULL) *
-+						1000ULL, 8ULL) : 0ULL;
-+			} else if (!strcmp(tok, "ds_bt_rate_kbps")) {
-+				u64 kv = v ? clamp_t(u64, v, 64ULL, 2500000ULL) : 0ULL;
-+				u64 bps = div_u64(kv * 1000ULL, 8ULL);
-+
-+				if (sqm->ds_bt_rate_bytes_ps != bps) {
-+					sqm->ds_bt_rate_bytes_ps = bps;
-+					bump_policy = true;
-+					bump_plcr = true;
-+				}
-+			} else if (!strcmp(tok, "ds_bulk_rate_kbps")) {
-+				u64 kv = v ? clamp_t(u64, v, 64ULL, 2500000ULL) : 0ULL;
-+				u64 bps = div_u64(kv * 1000ULL, 8ULL);
-+
-+				if (sqm->ds_bulk_rate_bytes_ps != bps) {
-+					sqm->ds_bulk_rate_bytes_ps = bps;
-+					bump_policy = true;
-+					bump_plcr = true;
-+				}
-+			} else if (!strcmp(tok, "elephant_mb")) {
-+				sqm->elephant_bytes = clamp_t(u64, v, 2ULL,
-+							      1024ULL) << 20;
-+			} else if (!strcmp(tok, "port_ttl")) {
-+				sqm->port_ttl_sec = (u32)clamp_t(u64, v, 30ULL,
-+								 86400ULL);
-+			} else if (!strcmp(tok, "p2p_ttl")) {
-+				sqm->p2p_ttl_sec = (u32)clamp_t(u64, v, 30ULL,
-+								86400ULL);
-+			} else if (!strcmp(tok, "trust_dscp")) {
-+				if (v > 2) {
-+					spin_unlock_bh(&sqm->lock);
-+					return -EINVAL;
-+				}
-+				sqm->trust_dscp = (u8)v;
-+			} else if (!strcmp(tok, "wash_dscp_up")) {
-+				u8 nv = v ? 1 : 0;
-+
-+				if (sqm->wash_dscp_up != nv) {
-+					sqm->wash_dscp_up = nv;
-+					bump_policy = true;
-+				}
-+			} else if (!strcmp(tok, "wash_dscp_down")) {
-+				u8 nv = v ? 1 : 0;
-+
-+				if (sqm->wash_dscp_down != nv) {
-+					sqm->wash_dscp_down = nv;
-+					bump_policy = true;
-+				}
-+			} else if (!strcmp(tok, "udp_game_max_pps")) {
-+				sqm->udp_game_max_pps = (u32)clamp_t(u64, v,
-+								     0ULL, 20000ULL);
-+			} else if (!strcmp(tok, "ack_demote_ratio")) {
-+				sqm->ack_demote_ratio = (u32)clamp_t(u64, v,
-+								     0ULL, 500ULL);
-+			} else {
-+				spin_unlock_bh(&sqm->lock);
-+				return -EINVAL;
-+			}
-+		}
-+		if (bump_plcr) {
-+			if (++sqm->plcr_gen == 0)
-+				sqm->plcr_gen = 1;
-+		}
-+		if (bump_policy) {
-+			nf_sqm_bump_policy_locked(sqm);
-+			*need_kick = true;
-+		}
-+		spin_unlock_bh(&sqm->lock);
-+		if (enable_acct)
-+			nf_ct_set_acct(net, true);
-+		return 0;
-+	}
++	if (!strcmp(cmd, "config"))
++		return nf_sqm_cmd_config(net, sqm, arg, need_kick);
 +
 +	if (!strcmp(cmd, "oaf")) {
 +		char *sub = strsep(&arg, " \t");
@@ -9025,7 +9133,19 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		if (err)
 +			return err;
 +		spin_lock_bh(&sqm->lock);
-+		nf_sqm_unlearn_ip_locked(sqm, fam, &addr, jiffies);
++		if ((fam == NFPROTO_IPV4 && plen == 32) ||
++		    (fam == NFPROTO_IPV6 && plen == 128)) {
++			nf_sqm_unlearn_ip_locked(sqm, fam, &addr, jiffies);
++		} else {
++			struct nf_sqm_whitelist_entry we = {
++				.family = fam,
++				.prefixlen = plen,
++				.used = true,
++				.addr = addr,
++			};
++
++			nf_sqm_unlearn_cidr_locked(sqm, &we, jiffies);
++		}
 +		spin_unlock_bh(&sqm->lock);
 +		*need_kick = true;
 +		return 0;
