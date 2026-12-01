@@ -16,7 +16,3 @@ start_service() {
 reload_service() {
 	/usr/sbin/zte-iptv-ctl apply >/dev/null 2>&1 || true
 }
-
-service_triggers() {
-	procd_add_reload_trigger "zte_iptv"
-}
