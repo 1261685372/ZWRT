@@ -2,7 +2,7 @@
 
 # ImmortalWrt for ZTE ZX279133 / ZX279132
 
-基于 [ImmortalWrt](https://github.com/immortalwrt/immortalwrt) `v25.12.1` 与 **Linux 7.3.6** 内核，面向中兴 **ZX279133 / ZX279132 (ARM64 Cortex-A53)** 路由与光猫家族的开源统一适配分支。
+基于 [ImmortalWrt](https://github.com/immortalwrt/immortalwrt) `v25.12.1` 与 **Linux 7.3.7** 内核，面向中兴 **ZX279133 / ZX279132 (ARM64 Cortex-A53)** 路由与光猫家族的开源统一适配分支。
 
 所有机型均遵循标准 ImmortalWrt 目录与构建规范，无需额外脚本或自定义 `defconfig`，直接通过 `make menuconfig` 选择机型即可编译产出可刷写固件。
 

@@ -395,7 +395,7 @@ Subject: [PATCH] netfilter: flowtable: track hardware lifecycle and fallback
  }
  EXPORT_SYMBOL_GPL(flow_offload_teardown);
  
-@@ -593,6 +673,8 @@
+@@ -594,6 +674,8 @@
  		nf_flow_table_extend_ct_timeout(flow->ct);
  	}
  
@@ -404,7 +404,7 @@ Subject: [PATCH] netfilter: flowtable: track hardware lifecycle and fallback
  	if (teardown) {
  		if (test_bit(NF_FLOW_HW, &flow->flags)) {
  			if (!test_bit(NF_FLOW_HW_DYING, &flow->flags))
-@@ -607,7 +689,15 @@
+@@ -608,7 +690,15 @@
  		   !test_bit(NF_FLOW_HW_DYING, &flow->flags)) {
  		nf_flow_offload_del(flow_table, flow);
  	} else if (test_bit(NF_FLOW_HW, &flow->flags)) {
@@ -421,7 +421,7 @@ Subject: [PATCH] netfilter: flowtable: track hardware lifecycle and fallback
  	}
  }
  
-@@ -619,9 +709,47 @@
+@@ -620,9 +710,47 @@
  static void nf_flow_offload_work_gc(struct work_struct *work)
  {
  	struct nf_flowtable *flow_table;
@@ -469,7 +469,7 @@ Subject: [PATCH] netfilter: flowtable: track hardware lifecycle and fallback
  	queue_delayed_work(system_power_efficient_wq, &flow_table->gc_work, HZ);
  }
  
-@@ -718,6 +846,10 @@
+@@ -719,6 +847,10 @@
  	int err;
  
  	INIT_DELAYED_WORK(&flowtable->gc_work, nf_flow_offload_work_gc);
@@ -480,7 +480,7 @@ Subject: [PATCH] netfilter: flowtable: track hardware lifecycle and fallback
  	flow_block_init(&flowtable->flow_block);
  	init_rwsem(&flowtable->flow_block_lock);
  
-@@ -753,12 +885,36 @@
+@@ -754,12 +886,36 @@
  		flow_offload_teardown(flow);
  }
  
@@ -517,7 +517,7 @@ Subject: [PATCH] netfilter: flowtable: track hardware lifecycle and fallback
  }
  
  void nf_flow_table_cleanup(struct net_device *dev)
-@@ -774,28 +930,126 @@
+@@ -775,28 +931,126 @@
  
  void nf_flow_table_free(struct nf_flowtable *flow_table)
  {

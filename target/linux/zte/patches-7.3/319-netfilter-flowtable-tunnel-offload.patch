@@ -208,7 +208,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  		break;
  	default:
  		WARN_ON_ONCE(1);
-@@ -704,12 +731,10 @@
+@@ -705,12 +732,10 @@
  	} else if (test_bit(NF_FLOW_HW, &flow->flags)) {
  		/* Reuse the existing GC tick for due retries, even on idle peers. */
  		nf_flow_offload_add(flow_table, flow);
@@ -221,7 +221,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  			nf_flow_offload_stats(flow_table, flow);
  	}
  }
-@@ -734,9 +759,27 @@
+@@ -735,9 +760,27 @@
  }
  EXPORT_SYMBOL_GPL(nf_flow_table_kick_gc);
  
@@ -249,7 +249,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
  	struct net *net;
  	u64 now;
-@@ -744,6 +787,9 @@
+@@ -745,6 +788,9 @@
  #endif
  
  	flow_table = container_of(work, struct nf_flowtable, gc_work.work);
@@ -259,7 +259,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
  	net = read_pnet(&flow_table->net);
  	now = ktime_to_ms(ktime_get_boottime());
-@@ -753,15 +799,16 @@
+@@ -754,15 +800,16 @@
  		flow_table->clients_aggregate_stats =
  			nf_flow_offload_stats_aggregate(flow_table);
  	nf_flow_table_iterate(flow_table, nf_flow_offload_gc_step,
@@ -279,7 +279,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  		mutex_lock(&net->ft.clients_sample_lock);
  		now = ktime_to_ms(ktime_get_boottime());
  		if (!net->ft.clients_sequence ||
-@@ -776,9 +823,11 @@
+@@ -777,9 +824,11 @@
  		mutex_unlock(&net->ft.clients_sample_lock);
  	}
  #else
@@ -293,7 +293,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  }
  
  static void nf_flow_nat_port_tcp(struct sk_buff *skb, unsigned int thoff,
-@@ -897,6 +946,69 @@
+@@ -898,6 +947,69 @@
  }
  EXPORT_SYMBOL_GPL(nf_flow_table_init);
  
@@ -363,7 +363,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  static void nf_flow_table_do_cleanup(struct nf_flowtable *flow_table,
  				     struct flow_offload *flow, void *data)
  {
-@@ -908,8 +1020,10 @@
+@@ -909,8 +1021,10 @@
  	}
  
  	if (net_eq(nf_ct_net(flow->ct), dev_net(dev)) &&

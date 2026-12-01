@@ -488,7 +488,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
  }
  EXPORT_SYMBOL_GPL(flow_offload_teardown);
  
-@@ -655,8 +664,11 @@
+@@ -656,8 +665,11 @@
  {
  	bool teardown;
  
@@ -501,7 +501,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
  
  	teardown = test_bit(NF_FLOW_TEARDOWN, &flow->flags);
  
-@@ -664,15 +676,18 @@
+@@ -665,15 +677,18 @@
  	    nf_ct_is_dying(flow->ct) ||
  	    !nf_flow_dst_check(&flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple) ||
  	    !nf_flow_dst_check(&flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple) ||
@@ -522,7 +522,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
  	if (teardown) {
  		if (test_bit(NF_FLOW_HW, &flow->flags)) {
  			if (!test_bit(NF_FLOW_HW_DYING, &flow->flags))
-@@ -704,6 +719,21 @@
+@@ -705,6 +720,21 @@
  	nf_flow_table_iterate(flow_table, nf_flow_offload_gc_step, NULL);
  }
  
@@ -544,7 +544,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
  static void nf_flow_offload_work_gc(struct work_struct *work)
  {
  	struct nf_flowtable *flow_table;
-@@ -719,7 +749,7 @@
+@@ -720,7 +750,7 @@
  	now = ktime_to_ms(ktime_get_boottime());
  	sample = !flow_table->clients_polled_ms ||
  		 now - flow_table->clients_polled_ms >= 3000;
@@ -553,7 +553,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
  		flow_table->clients_aggregate_stats =
  			nf_flow_offload_stats_aggregate(flow_table);
  	nf_flow_table_iterate(flow_table, nf_flow_offload_gc_step,
-@@ -1042,12 +1072,18 @@
+@@ -1043,12 +1073,18 @@
  		free_percpu(net->ft.stat);
  		return -ENOMEM;
  	}
