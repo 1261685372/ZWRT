@@ -7046,9 +7046,9 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +
 +/* Base: PC 6896..7023 (128 words) */
 +static const u64 zx279133_l2br_d13_tmpl[ZX279133_PPU_L2BR_D13_WORDS] = {
-+	0x01080d788db73320ULL, /* 6896: DMAC == SPA_ONU_MAC -> oem_607 (7022) */
++	0x01080d788db72840ULL, /* 6896: SPR[10][2] (0x2840, DMAC == SPA_ONU_MAC) -> oem_607 (7022) */
 +	0x0290da960005c401ULL, /* 6897: SPR[18][25:24] != 0 (non-unicast) -> oem_607 */
-+	0x01080dbc0d79a840ULL, /* 6898: SPR[10][2] (iswanport) ? pon_in : lan_in (ext) */
++	0x01080dbc0d79b220ULL, /* 6898: SPR[12][17] (0x3220, SPA attr19 iswanport) ? pon_in : lan_in (ext) */
 +	0x0290da700005c405ULL, /* 6899: ZX279132 default: in_port != 0 -> oem_607 */
 +	0x0000000000000000ULL, /* 6900: ZX279132 align NOP (patched on ZX279133 for port 0/6) */
 +	0x0290da940005c422ULL, /* 6901: tag_cnt != 1 -> oem_607 */
@@ -7133,7 +7133,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	0x0100c0000200052fULL, /* 6980: SPR[3][15:0] <- pon_tci_2 */
 +	0x010400000000052fULL, /* 6981: SPR[16][15:0] <- gem_2 */
 +	0x0104200000000528ULL, /* 6982: SPR[16][24:16] <- qid_2 */
-+	0x01080da4031ba840ULL, /* 6983: PON->PON hairpin (SPR[10][2]==1) -> punt CPU */
++	0x01080da4031bb220ULL, /* 6983: PON->PON hairpin (SPR[12][17] 0x3220 iswanport==1) -> punt CPU */
 +	0x0290da110004a020ULL, /* 6984: in_tagged == 1 (tagged LAN -> PON) -> eg_pon_rewrite */
 +	0x021520a4000100e7ULL, /* 6985: L2_off -= 4 (OEM PC 879) */
 +	0x020500a0000101efULL, /* 6986: pkt_len += 4 (OEM PC 880) */
@@ -7151,7 +7151,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	0x0104200000000528ULL, /* 6998: SPR[16][24:16] <- 0 (SSCH Q0, RAW guard for SPR[7]) */
 +	0x0108031b8dac4bc0ULL, /* 6999: da_port != in_port ? ok : punt CPU (hairpin) */
 +	0x0290da1100042000ULL, /* 7000: in_tagged == 0 (untag -> untag) -> PC 7009 */
-+	0x029030a18006e007ULL, /* 7001: pkt_len < 64 (tag -> untag runt) -> punt CPU (keeps iswanport) */
++	0x029030a18006e007ULL, /* 7001: pkt_len < 64 (tag -> untag runt) -> punt CPU (keeps SPR[10][2]) */
 +	0x050180a400000527ULL, /* 7002: SPR[6][7:0] <- L2_off (OEM PC 869) */
 +	0x0501a0a400000527ULL, /* 7003: SPR[6][23:16] <- L2_off (OEM PC 870) */
 +	0x0503c12580000525ULL, /* 7004: SPR[15][5:0] <- da_port (RAW guard SPR[6]) */
