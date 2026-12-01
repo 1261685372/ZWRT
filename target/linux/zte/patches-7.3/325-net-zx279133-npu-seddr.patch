@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/include/uapi/linux/zte_seddr.h
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,114 @@
 +/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 +#ifndef _UAPI_LINUX_ZTE_SEDDR_H
 +#define _UAPI_LINUX_ZTE_SEDDR_H
@@ -81,11 +81,24 @@
 +	struct zte_seddr_slice_desc slices[ZTE_SEDDR_SLICES];
 +};
 +
++#define ZTE_SEDDR_INFO_FLAG_PREPARED		(1U << 0)
++#define ZTE_SEDDR_INFO_FLAG_SDT_FLOW_QOS	(1U << 1)
++#define ZTE_SEDDR_INFO_FLAG_SDT_PORT_HINT	(1U << 2)
++#define ZTE_SEDDR_INFO_FLAG_SDT_MASK_HI		(1U << 3)
++
 +struct zte_seddr_info {
 +	__u32 phys_base;
 +	__u32 total_bytes;
-+	__u32 active_sdt_mask;
++	__u32 active_sdt_mask;	/* low 32 SDTs (0..31); use GET_INFO_V2 for full 64-bit mask */
 +	__u32 flags;
++};
++
++struct zte_seddr_info_v2 {
++	__u32 phys_base;
++	__u32 total_bytes;
++	__u32 flags;
++	__u32 reserved;
++	__u64 active_sdt_mask;	/* full 64-bit SDT mask (0..63, incl. 0x36 & 0x39) */
 +};
 +
 +struct zte_seddr_row_req {
@@ -99,6 +112,7 @@
 +#define ZTE_SEDDR_IOC_MAGIC		'Z'
 +#define ZTE_SEDDR_IOC_GET_INFO		_IOR(ZTE_SEDDR_IOC_MAGIC, 0x01, struct zte_seddr_info)
 +#define ZTE_SEDDR_IOC_WRITE_ROW		_IOW(ZTE_SEDDR_IOC_MAGIC, 0x02, struct zte_seddr_row_req)
++#define ZTE_SEDDR_IOC_GET_INFO_V2	_IOR(ZTE_SEDDR_IOC_MAGIC, 0x03, struct zte_seddr_info_v2)
 +
 +#endif /* _UAPI_LINUX_ZTE_SEDDR_H */
 --- /dev/null
@@ -136,7 +150,7 @@
 +#endif /* _ZX279133_SEDDR_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-seddr.c
-@@ -0,0 +1,563 @@
+@@ -0,0 +1,647 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 32 MiB SE-DDR (SMMU1 linear directory + SDT Type 2)
@@ -162,6 +176,8 @@
 +#include "zx279133-seddr.h"
 +
 +static_assert(sizeof(struct zte_seddr_sqm_telemetry) == 104);
++static_assert(sizeof(struct zte_seddr_info) == 16);
++static_assert(sizeof(struct zte_seddr_info_v2) == 24);
 +static_assert(ZTE_SEDDR_SUPER_OFFSET >= sizeof(struct zte_seddr_sqm_telemetry));
 +static_assert(ZTE_SEDDR_SLICE6_OFFSET + ZTE_SEDDR_SLICE6_SIZE ==
 +	      ZTE_SEDDR_REQUIRED_SIZE);
@@ -233,7 +249,8 @@
 +
 +	if (!eth || !eth->se_ddr_mem)
 +		return -ENODEV;
-+	if (!IS_ALIGNED(slice_offset, SZ_4K) || slice_offset >= eth->se_ddr_size)
++	if (sdt_no >= ARRAY_SIZE(eth->seddr_sdt_entries) ||
++	    !IS_ALIGNED(slice_offset, SZ_4K) || slice_offset >= eth->se_ddr_size)
 +		return -EINVAL;
 +
 +	phys = eth->se_ddr_base + slice_offset;
@@ -357,11 +374,28 @@
 +	unsigned int p, q;
 +	u32 seq;
 +
-+	if (!eth->se_ddr_mem)
++	if (READ_ONCE(eth->se_ddr_stopping) || !READ_ONCE(eth->se_ddr_mem))
 +		return;
 +
-+	if (eth->has_pon_port && eth->pon_ndev)
-+		ul_bytes += zx279133_seddr_dev_tx_bytes(eth->pon_ndev);
++	/* Use trylock to avoid ABBA deadlock with zx279133_seddr_restore()
++	 * calling cancel_delayed_work_sync() under eth->datapath_lock.
++	 */
++	if (!mutex_trylock(&eth->datapath_lock)) {
++		if (!READ_ONCE(eth->se_ddr_stopping))
++			schedule_delayed_work(&eth->seddr_telemetry_work, HZ / 4);
++		return;
++	}
++	if (READ_ONCE(eth->se_ddr_stopping) || !eth->se_ddr_mem) {
++		mutex_unlock(&eth->datapath_lock);
++		return;
++	}
++
++	{
++		struct net_device *pon = READ_ONCE(eth->pon_ndev);
++
++		if (eth->has_pon_port && pon)
++			ul_bytes += zx279133_seddr_dev_tx_bytes(pon);
++	}
 +	if (eth->ndev) {
 +		if (!eth->multi_port_mode ||
 +		    test_bit(eth->primary_hw_port, &eth->multi_wan_ports))
@@ -477,8 +511,10 @@
 +	eth->seddr_telemetry_seq = seq;
 +	writel(seq, &out->seq);
 +	wmb();
++	mutex_unlock(&eth->datapath_lock);
 +
-+	schedule_delayed_work(&eth->seddr_telemetry_work, HZ);
++	if (!READ_ONCE(eth->se_ddr_stopping))
++		schedule_delayed_work(&eth->seddr_telemetry_work, HZ);
 +}
 +
 +int zx279133_seddr_prepare(struct zx279133_eth *eth)
@@ -546,26 +582,53 @@
 +	return 0;
 +}
 +
++static u32 zx279133_seddr_info_flags(const struct zx279133_eth *eth)
++{
++	u64 mask = READ_ONCE(eth->seddr_active_sdt_mask);
++	u32 flags = eth->se_ddr_prepared ? ZTE_SEDDR_INFO_FLAG_PREPARED : 0U;
++
++	if (mask & BIT_ULL(ZTE_SEDDR_SDT_FLOW_QOS))
++		flags |= ZTE_SEDDR_INFO_FLAG_SDT_FLOW_QOS;
++	if (mask & BIT_ULL(ZTE_SEDDR_SDT_PORT_HINT))
++		flags |= ZTE_SEDDR_INFO_FLAG_SDT_PORT_HINT;
++	if (upper_32_bits(mask))
++		flags |= ZTE_SEDDR_INFO_FLAG_SDT_MASK_HI;
++	return flags;
++}
++
 +static int zx279133_seddr_mmap(struct file *file, struct vm_area_struct *vma)
 +{
 +	struct zx279133_eth *eth = file->private_data;
 +	unsigned long size = vma->vm_end - vma->vm_start;
 +	unsigned long off;
++	int ret;
 +
-+	if (!eth || !eth->se_ddr_mem || !size)
-+		return -EINVAL;
-+	if (vma->vm_pgoff > (eth->se_ddr_size >> PAGE_SHIFT))
-+		return -EINVAL;
-+	off = vma->vm_pgoff << PAGE_SHIFT;
-+	if (size > eth->se_ddr_size - off)
++	if (!size)
 +		return -EINVAL;
 +	if ((vma->vm_flags & VM_WRITE) && !(file->f_mode & FMODE_WRITE))
 +		return -EACCES;
 +
++	mutex_lock(&zx279133_seddr_dev_lock);
++	if (!eth || eth != zx279133_seddr_singleton_eth || !eth->se_ddr_mem) {
++		mutex_unlock(&zx279133_seddr_dev_lock);
++		return -ENODEV;
++	}
++	if (vma->vm_pgoff > (eth->se_ddr_size >> PAGE_SHIFT)) {
++		mutex_unlock(&zx279133_seddr_dev_lock);
++		return -EINVAL;
++	}
++	off = vma->vm_pgoff << PAGE_SHIFT;
++	if (size > eth->se_ddr_size - off) {
++		mutex_unlock(&zx279133_seddr_dev_lock);
++		return -EINVAL;
++	}
++
 +	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
-+	return remap_pfn_range(vma, vma->vm_start,
-+			       (eth->se_ddr_base + off) >> PAGE_SHIFT,
-+			       size, vma->vm_page_prot);
++	ret = remap_pfn_range(vma, vma->vm_start,
++			      (eth->se_ddr_base + off) >> PAGE_SHIFT,
++			      size, vma->vm_page_prot);
++	mutex_unlock(&zx279133_seddr_dev_lock);
++	return ret;
 +}
 +
 +static long zx279133_seddr_ioctl(struct file *file, unsigned int cmd,
@@ -573,17 +636,41 @@
 +{
 +	struct zx279133_eth *eth = file->private_data;
 +
-+	if (!eth || !eth->se_ddr_mem)
-+		return -ENODEV;
-+
 +	switch (cmd) {
 +	case ZTE_SEDDR_IOC_GET_INFO: {
-+		struct zte_seddr_info info = {
-+			.phys_base = (u32)eth->se_ddr_base,
-+			.total_bytes = (u32)eth->se_ddr_size,
-+			.active_sdt_mask = (u32)eth->seddr_active_sdt_mask,
-+			.flags = eth->se_ddr_prepared ? 1U : 0U,
-+		};
++		struct zte_seddr_info info;
++
++		mutex_lock(&zx279133_seddr_dev_lock);
++		if (!eth || eth != zx279133_seddr_singleton_eth ||
++		    !eth->se_ddr_mem) {
++			mutex_unlock(&zx279133_seddr_dev_lock);
++			return -ENODEV;
++		}
++		info.phys_base = (u32)eth->se_ddr_base;
++		info.total_bytes = (u32)eth->se_ddr_size;
++		info.active_sdt_mask = (u32)READ_ONCE(eth->seddr_active_sdt_mask);
++		info.flags = zx279133_seddr_info_flags(eth);
++		mutex_unlock(&zx279133_seddr_dev_lock);
++
++		if (copy_to_user((void __user *)arg, &info, sizeof(info)))
++			return -EFAULT;
++		return 0;
++	}
++	case ZTE_SEDDR_IOC_GET_INFO_V2: {
++		struct zte_seddr_info_v2 info;
++
++		mutex_lock(&zx279133_seddr_dev_lock);
++		if (!eth || eth != zx279133_seddr_singleton_eth ||
++		    !eth->se_ddr_mem) {
++			mutex_unlock(&zx279133_seddr_dev_lock);
++			return -ENODEV;
++		}
++		info.phys_base = (u32)eth->se_ddr_base;
++		info.total_bytes = (u32)eth->se_ddr_size;
++		info.flags = zx279133_seddr_info_flags(eth);
++		info.reserved = 0;
++		info.active_sdt_mask = READ_ONCE(eth->seddr_active_sdt_mask);
++		mutex_unlock(&zx279133_seddr_dev_lock);
 +
 +		if (copy_to_user((void __user *)arg, &info, sizeof(info)))
 +			return -EFAULT;
@@ -591,6 +678,7 @@
 +	}
 +	case ZTE_SEDDR_IOC_WRITE_ROW: {
 +		struct zte_seddr_row_req req;
++		int ret;
 +
 +		if (!(file->f_mode & FMODE_WRITE))
 +			return -EACCES;
@@ -598,8 +686,17 @@
 +			return -EFAULT;
 +		if (req.byte_offset < PAGE_SIZE)
 +			return -EPERM;
-+		return zx279133_seddr_write_raw(eth, req.byte_offset, req.data,
-+						req.row_bytes, !!req.valid);
++
++		mutex_lock(&zx279133_seddr_dev_lock);
++		if (!eth || eth != zx279133_seddr_singleton_eth ||
++		    !eth->se_ddr_mem) {
++			mutex_unlock(&zx279133_seddr_dev_lock);
++			return -ENODEV;
++		}
++		ret = zx279133_seddr_write_raw(eth, req.byte_offset, req.data,
++					       req.row_bytes, !!req.valid);
++		mutex_unlock(&zx279133_seddr_dev_lock);
++		return ret;
 +	}
 +	default:
 +		return -ENOTTY;
@@ -625,11 +722,12 @@
 +{
 +	struct zx279133_eth *eth = data;
 +
++	WRITE_ONCE(eth->se_ddr_stopping, true);
 +	cancel_delayed_work_sync(&eth->seddr_telemetry_work);
 +	mutex_lock(&zx279133_seddr_dev_lock);
 +	if (zx279133_seddr_singleton_eth == eth) {
-+		misc_deregister(&zx279133_seddr_miscdev);
 +		zx279133_seddr_singleton_eth = NULL;
++		misc_deregister(&zx279133_seddr_miscdev);
 +	}
 +	mutex_unlock(&zx279133_seddr_dev_lock);
 +}

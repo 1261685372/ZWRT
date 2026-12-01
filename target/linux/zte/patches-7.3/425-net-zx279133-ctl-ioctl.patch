@@ -1189,7 +1189,122 @@
  	return ret;
  }
  
-@@ -848,6 +867,155 @@
+@@ -116,11 +135,24 @@
+ 	return mode == 0 || mode == 1 || mode == 4;
+ }
+ 
++static u32 zx279133_qos_red_in_max(u8 port)
++{
++	/* Match per-queue RAM2 in_max limits from zx279133_red_buffer_prepare()
++	 * so WRED thresholds never exceed the queue hard admission ceiling.
++	 */
++	if (port == ZX279133_QOS_PORT_PON)
++		return 0x0834U;
++	if (port < 5U)
++		return 0x0200U;
++	return 0x0400U;
++}
++
+ static void zx279133_qos_red_apply(struct zx279133_eth *eth,
+ 				   struct zx279133_shaper_policy *policy,
+ 				   u8 port, u32 rate_kbps)
+ {
+ 	static const u32 target_ms[8] = { 4, 5, 6, 12, 12, 15, 25, 25 };
++	u32 in_max = zx279133_qos_red_in_max(port);
+ 	unsigned int q;
+ 
+ 	if (!eth->red_prepared)
+@@ -141,10 +173,13 @@
+ 	for (q = 0; q < 8; q++) {
+ 		struct zte_nppt_red_buffer cfg = policy->red_original[q];
+ 		u64 bdp_bytes = div_u64((u64)rate_kbps * target_ms[q], 8U);
+-		u32 blocks = clamp_t(u32, div_u64(bdp_bytes + 255U, 256U),
+-				     64U, cfg.max_space ?: 0x0e00U);
+-
+-		cfg.green_th0 = max_t(u32, (blocks * 3U) / 4U, 32U);
++		u64 raw_blocks = div_u64(bdp_bytes + 255U, 256U);
++		u32 max_blocks = min_t(u32, cfg.max_space ?: 0x0e00U, in_max);
++		u32 min_blocks = min_t(u32, 64U, max_blocks);
++		u32 blocks = (u32)clamp_t(u64, raw_blocks, min_blocks, max_blocks);
++
++		cfg.green_th0 = clamp_t(u32, (blocks * 3U) / 4U,
++					min_t(u32, 32U, blocks), blocks);
+ 		cfg.green_th1 = blocks;
+ 		cfg.yellow_th0 = cfg.green_th0;
+ 		cfg.yellow_th1 = cfg.green_th1;
+@@ -224,7 +259,8 @@
+ 
+ static int zx279133_qos_plan(struct zx279133_eth *eth, u8 port,
+ 			     const struct zte_nppt_shaper_request *request,
+-			     struct zte_nppt_shaper_status *status)
++			     struct zte_nppt_shaper_status *status,
++			     bool require_shaping)
+ {
+ 	struct zte_nppt_ssch_global global;
+ 	u64 clock = 0, interval, fill;
+@@ -249,20 +285,13 @@
+ 	if (!clock)
+ 		return -ERANGE;
+ 
+-	if (port == ZX279133_QOS_PORT_PON) {
++	if (port == ZX279133_QOS_PORT_PON)
+ 		ret = zx279133_native_usch_global_get(eth, &global);
+-	} else {
+-		if (eth->ssch_prepared) {
+-			u32 cfg = readl(eth->base + ZX279133_SSCH_CFG);
+-
+-			if (!(cfg & BIT(0)))
+-				writel(cfg | BIT(0), eth->base + ZX279133_SSCH_CFG);
+-		}
++	else
+ 		ret = zx279133_native_ssch_global_get(eth, &global);
+-	}
+ 	if (ret)
+ 		return ret;
+-	if (!global.shaping)
++	if (require_shaping && !global.shaping)
+ 		return -EOPNOTSUPP;
+ 
+ 	interval = 32000ULL * (global.fill_time + 1);
+@@ -337,7 +366,8 @@
+ 		       ZX279133_USCH_SHARP_MAX_MASK : GENMASK(20, 0);
+ 	int ret;
+ 
+-	ret = zx279133_qos_plan(eth, port, request, &next);
++	ret = zx279133_qos_plan(eth, port, request, &next,
++				port == ZX279133_QOS_PORT_PON);
+ 	if (ret)
+ 		return ret;
+ 	ret = zx279133_qos_read(eth, port, queue, &before);
+@@ -347,6 +377,18 @@
+ 	    !zx279133_qos_equal(&before, &policy->status.hardware)) {
+ 		policy->status.uncertain = true;
+ 		return -ESTALE;
++	}
++	if (port != ZX279133_QOS_PORT_PON) {
++		u32 cfg;
++
++		if (!eth->ssch_prepared)
++			return -EOPNOTSUPP;
++		mutex_lock(&eth->np_ind_lock);
++		cfg = readl(eth->base + ZX279133_SSCH_CFG);
++		if ((cfg & GENMASK(1, 0)) != GENMASK(1, 0))
++			writel(cfg | GENMASK(1, 0),
++			       eth->base + ZX279133_SSCH_CFG);
++		mutex_unlock(&eth->np_ind_lock);
+ 	}
+ 	next.hardware.fill |= before.fill & ~fill_mask;
+ 	next.hardware.cap |= before.cap & ~cap_mask;
+@@ -601,7 +643,7 @@
+ 			.applied = false,
+ 		};
+ 		int ret = zx279133_qos_plan(eth, zx279133_qos_ports[slot],
+-					    request, &staged);
++					    request, &staged, false);
+ 		if (ret)
+ 			return ret;
+ 		policy = &eth->qos.policy[slot][queue];
+@@ -848,6 +890,155 @@
  			}
  		}
  	return 0;
@@ -1345,7 +1460,7 @@
  }
  
  static struct zx279133_eth *zx279133_qos_device(struct device *dev)
-@@ -915,16 +1083,6 @@
+@@ -915,16 +1106,6 @@
  	return len;
  }
  
@@ -1388,7 +1503,16 @@
  #include <net/dsa.h>
  #include <net/dsa_zx279133_rtl8372n.h>
  #include "zx279133.h"
-@@ -2804,6 +2805,381 @@
+@@ -42,6 +43,8 @@
+ 	/* Serializes external transactions against supplier destruction. */
+ 	struct mutex access;
+ 	struct rw_semaphore driver_lock;
++	/* Serializes long-running unlocked-access operations against devm teardown. */
++	struct rw_semaphore eth_lock;
+ 	struct zx279133_eth *eth;
+ 	struct device *dev;
+ 	const struct zte_nppt_client_ops *ops;
+@@ -2804,6 +2807,383 @@
  }
  EXPORT_SYMBOL_GPL(zte_nppt_native_invlan_set);
  
@@ -1514,20 +1638,22 @@
 +			    struct zte_npu_wan_ports_req *req)
 +{
 +	struct zx279133_eth *eth;
-+	struct device *edev;
 +	int ret = 0;
 +
 +	if (!np || !req || req->count > ZTE_NPU_WAN_MAX_PORTS)
 +		return -EINVAL;
++	down_read(&np->eth_lock);
 +	mutex_lock(&np->access);
 +	eth = np->eth;
 +	if (!eth || !eth->dev) {
 +		mutex_unlock(&np->access);
++		up_read(&np->eth_lock);
 +		return -ENODEV;
 +	}
-+	edev = get_device(eth->dev);
 +	/* Release np->access around port switching because multi/lan wan_set
 +	 * calls zx279133_nppt_topology_reset() which acquires np->access.
++	 * Holding np->eth_lock prevents devm teardown from running while
++	 * eth and its netdevs are accessed.
 +	 */
 +	mutex_unlock(&np->access);
 +
@@ -1601,7 +1727,7 @@
 +		break;
 +	default:
 +		ret = -EINVAL;
-+		goto out_put;
++		goto out_unlock;
 +	}
 +
 +	mutex_lock(&np->access);
@@ -1612,8 +1738,8 @@
 +		ret = -ENODEV;
 +	}
 +	mutex_unlock(&np->access);
-+out_put:
-+	put_device(edev);
++out_unlock:
++	up_read(&np->eth_lock);
 +	return ret;
 +}
 +EXPORT_SYMBOL_GPL(zte_nppt_sync_wan_ports);
@@ -1770,3 +1896,27 @@
  static struct zx279133_eth *zx279133_wan_ports_eth(struct device *dev)
  {
  	struct zx279133_lan_service *service = dev_get_drvdata(dev);
+@@ -2960,6 +3340,7 @@
+ 
+ 	/* Stop event producers before taking locks needed by the event worker. */
+ 	zx279133_hosts_quiesce(np->hosts);
++	down_write(&np->eth_lock);
+ 	mutex_lock(&zte_nppt_devices_lock);
+ 	list_del(&np->list);
+ 	mutex_lock(&np->access);
+@@ -2978,6 +3359,7 @@
+ 	if (ret)
+ 		list_add_tail(&np->list, &zte_nppt_quarantined);
+ 	mutex_unlock(&zte_nppt_devices_lock);
++	up_write(&np->eth_lock);
+ 	synchronize_rcu();
+ 	if (!ret)
+ 		zte_nppt_put(np);
+@@ -2996,6 +3378,7 @@
+ 	INIT_LIST_HEAD(&np->vlans);
+ 	mutex_init(&np->access);
+ 	init_rwsem(&np->driver_lock);
++	init_rwsem(&np->eth_lock);
+ 	np->eth = eth;
+ 	np->dev = get_device(eth->dev);
+ 	eth->flow_offload = np;
