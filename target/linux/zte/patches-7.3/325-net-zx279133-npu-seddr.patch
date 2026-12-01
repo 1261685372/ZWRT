@@ -150,7 +150,7 @@
 +#endif /* _ZX279133_SEDDR_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-seddr.c
-@@ -0,0 +1,647 @@
+@@ -0,0 +1,649 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 32 MiB SE-DDR (SMMU1 linear directory + SDT Type 2)
@@ -382,7 +382,8 @@
 +	 */
 +	if (!mutex_trylock(&eth->datapath_lock)) {
 +		if (!READ_ONCE(eth->se_ddr_stopping))
-+			schedule_delayed_work(&eth->seddr_telemetry_work, HZ / 4);
++			queue_delayed_work(system_dfl_wq,
++					   &eth->seddr_telemetry_work, HZ / 4);
 +		return;
 +	}
 +	if (READ_ONCE(eth->se_ddr_stopping) || !eth->se_ddr_mem) {
@@ -514,7 +515,8 @@
 +	mutex_unlock(&eth->datapath_lock);
 +
 +	if (!READ_ONCE(eth->se_ddr_stopping))
-+		schedule_delayed_work(&eth->seddr_telemetry_work, HZ);
++		queue_delayed_work(system_dfl_wq, &eth->seddr_telemetry_work,
++				   HZ);
 +}
 +
 +int zx279133_seddr_prepare(struct zx279133_eth *eth)
@@ -543,7 +545,7 @@
 +	if (ret)
 +		return ret;
 +
-+	mod_delayed_work(system_wq, &eth->seddr_telemetry_work, HZ / 4);
++	mod_delayed_work(system_dfl_wq, &eth->seddr_telemetry_work, HZ / 4);
 +	return 0;
 +}
 +
@@ -795,6 +797,6 @@
 +	if (ret)
 +		return ret;
 +
-+	schedule_delayed_work(&eth->seddr_telemetry_work, HZ);
++	queue_delayed_work(system_dfl_wq, &eth->seddr_telemetry_work, HZ);
 +	return 0;
 +}
