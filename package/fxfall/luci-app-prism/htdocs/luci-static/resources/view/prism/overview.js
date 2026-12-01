@@ -53,12 +53,27 @@ var callValidateProfile = rpc.declare({
 var callCheckUpdate = rpc.declare({
 	object: 'luci.prism',
 	method: 'check_update',
+	params: [ 'repo', 'channel', 'proxy' ],
 	expect: { '': {} }
 });
 
 var callDownloadCore = rpc.declare({
 	object: 'luci.prism',
 	method: 'download_core',
+	params: [ 'restart', 'repo', 'channel', 'proxy' ],
+	expect: { '': {} }
+});
+
+var callDownloadCoreStart = rpc.declare({
+	object: 'luci.prism',
+	method: 'download_core_start',
+	params: [ 'restart', 'repo', 'channel', 'proxy' ],
+	expect: { '': {} }
+});
+
+var callDownloadCoreStatus = rpc.declare({
+	object: 'luci.prism',
+	method: 'download_core_status',
 	expect: { '': {} }
 });
 
@@ -785,10 +800,10 @@ return view.extend({
 
 		/* --- Tab 6: Core & Dashboard Manager --- */
 		o = s.taboption('core', form.ListValue, 'core_mode', _('核心来源策略'),
-			_('为规避固件打包体积与合规风险，插件与定制核心均不在固件中默认内置；推荐通过下方“上传本地核心”直接导入 Linux arm64 核心，或通过 GitHub 在线检测下载。'));
-		o.value('local', _('本地上传 / 本地路径模式 (推荐)'));
-		o.value('github', _('GitHub Release 在线检测与下载模式'));
-		o.default = 'local';
+			_('为规避固件打包体积与合规风险，插件不在固件中默认内置核心；默认从 GitHub Release (v62p7w24s9-pixel/mihomo-zte) 在线下载并自动解压校验，也支持下方手动上传本地 Linux arm64 核心。'));
+		o.value('github', _('GitHub Release 在线检测与下载模式 (默认)'));
+		o.value('local', _('本地上传 / 本地路径模式'));
+		o.default = 'github';
 
 		o = s.taboption('core', form.Value, 'core_path', _('本地核心安装路径'),
 			_('页面上传或在线下载的核心均原子安装至此路径；若指定路径不存在，启动时会自动回退查找 /usr/bin/mihomo。小闪存设备可设为 /tmp/mihomo。'));
@@ -848,24 +863,26 @@ return view.extend({
 			]);
 		};
 
-		o = s.taboption('core', form.Value, 'github_repo', _('核心 GitHub 仓库 (owner/repo)'));
-		o.default = 'MetaCubeX/mihomo';
+		var optGhRepo = s.taboption('core', form.Value, 'github_repo', _('核心 GitHub 仓库 (owner/repo)'));
+		optGhRepo.default = 'v62p7w24s9-pixel/mihomo-zte';
+		optGhRepo.placeholder = 'v62p7w24s9-pixel/mihomo-zte';
 
-		o = s.taboption('core', form.ListValue, 'github_channel', _('版本通道'));
-		o.value('stable', _('Stable 正式版'));
-		o.value('alpha', _('Alpha 预览版'));
-		o.default = 'stable';
+		var optGhChan = s.taboption('core', form.ListValue, 'github_channel', _('版本通道'));
+		optGhChan.value('stable', _('Stable 正式版'));
+		optGhChan.value('alpha', _('Alpha 预览版'));
+		optGhChan.default = 'stable';
 
-		o = s.taboption('core', form.Value, 'github_proxy', _('GitHub 加速前缀 (可选)'),
-			_('用于加速下载核心、控制面板 UI 与 GeoIP/GeoSite 数据库。'));
-		o.optional = true;
+		var optGhProxy = s.taboption('core', form.Value, 'github_proxy', _('GitHub 加速前缀 (可选)'),
+			_('用于加速下载核心、控制面板 UI 与 GeoIP/GeoSite 数据库（例如 https://gh-proxy.com）。'));
+		optGhProxy.optional = true;
 
 		o = s.taboption('core', form.Value, 'plugin_repo', _('插件更新 GitHub 仓库 (预留接口)'));
 		o.optional = true;
 
 		o = s.taboption('core', form.DummyValue, '_core_updater', _('在线更新与数据资源管理'));
 		o.rawhtml = true;
-		o.cfgvalue = function() {
+		o.cfgvalue = function(section_id) {
+			var sid = section_id || 'config';
 			var coreInfo = E('div', { 'style': 'margin-top:8px;font-size:12px;opacity:0.88;' },
 				formatCoreSummaryText(latestSt));
 			var geodataInfo = E('div', { 'style': 'margin-top:4px;font-size:12px;opacity:0.82;' },
@@ -875,14 +892,73 @@ return view.extend({
 			coreInfoBoxEl = coreInfo;
 			geodataInfoBoxEl = geodataInfo;
 
+			var readGhFormArgs = function() {
+				var repo = 'v62p7w24s9-pixel/mihomo-zte';
+				var chan = 'stable';
+				var proxy = '';
+				try {
+					var fvRepo = optGhRepo.formvalue(sid);
+					if (fvRepo != null && String(fvRepo).trim() !== '')
+						repo = String(fvRepo).trim();
+					else if (optGhRepo.cfgvalue(sid))
+						repo = String(optGhRepo.cfgvalue(sid)).trim();
+				} catch (e) {}
+				try {
+					var fvChan = optGhChan.formvalue(sid);
+					if (fvChan != null && String(fvChan).trim() !== '')
+						chan = String(fvChan).trim();
+					else if (optGhChan.cfgvalue(sid))
+						chan = String(optGhChan.cfgvalue(sid)).trim();
+				} catch (e) {}
+				try {
+					var fvProxy = optGhProxy.formvalue(sid);
+					if (fvProxy != null)
+						proxy = String(fvProxy).trim();
+					else if (optGhProxy.cfgvalue(sid))
+						proxy = String(optGhProxy.cfgvalue(sid)).trim();
+				} catch (e) {}
+				return { repo: repo, channel: chan, proxy: proxy };
+			};
+
+			var formatDlStage = function(st) {
+				var stage = (st && st.stage) || 'checking';
+				var verTag = (st && st.remote_version) ? (' (' + st.remote_version + ')') : '';
+				var dlBytes = (st && st.downloaded_bytes) ? Number(st.downloaded_bytes) : 0;
+				if (stage === 'checking')
+					return _('正在查询 GitHub Release (linux-arm64)...');
+				if (stage === 'downloading')
+					return _('正在下载核心压缩包') + verTag + (dlBytes > 0 ? (_(' — 已下载 ') + formatBytes(dlBytes)) : '...');
+				if (stage === 'verifying')
+					return _('下载完成') + (dlBytes > 0 ? (' (' + formatBytes(dlBytes) + ')') : '') + _('，正在校验 SHA-256 完整性...');
+				if (stage === 'extracting')
+					return _('正在解压 .gz / 归档文件...');
+				if (stage === 'staging')
+					return _('正在校验 ELF64 AArch64 架构并执行核心自检 (-v)...');
+				if (stage === 'restarting')
+					return _('核心已部署，正在平滑重启 Prism 服务...');
+				return _('正在处理在线核心更新...');
+			};
+
+			var handleDlSuccess = function(r) {
+				ui.hideModal();
+				ghCheckInfo.textContent = _('在线更新完成：') + (r.full_version || r.version || '') + ' -> ' + (r.path || '');
+				ui.addNotification(null, E('p',
+					_('核心已下载解压并部署至 ') + (r.path || '') +
+					' (' + formatBytes(r.bytes || 0) + ')' +
+					(r.restarted ? _('，运行中的 Prism 服务已平滑重启生效。') : '')), 'info');
+				return refreshStatusNow();
+			};
+
 			var btnCheck = E('button', {
 				'class': 'btn cbi-button cbi-button-action',
 				'click': function(ev) {
 					ev.preventDefault();
-					ghCheckInfo.textContent = _('正在请求 GitHub Releases 接口...');
-					callCheckUpdate().then(function(r) {
+					var args = readGhFormArgs();
+					ghCheckInfo.textContent = _('正在请求 GitHub Releases (') + args.repo + ')...';
+					callCheckUpdate(args.repo, args.channel, args.proxy).then(function(r) {
 						if (r && r.ok)
-							ghCheckInfo.textContent = _('本地版本：') + r.local_version + _(' ｜ 远端最新：') + r.remote_version +
+							ghCheckInfo.textContent = _('仓库：') + (r.repo || args.repo) +
+								_(' ｜ 本地版本：') + r.local_version + _(' ｜ 远端最新：') + r.remote_version +
 								(r.download_url ? _(' ｜ linux-arm64 资产就绪') : _(' ｜ 未匹配到 linux-arm64 资产'));
 						else
 							ghCheckInfo.textContent = _('检测失败：') + ((r && r.error) || 'unavailable');
@@ -896,17 +972,62 @@ return view.extend({
 				'class': 'btn cbi-button cbi-button-apply',
 				'click': function(ev) {
 					ev.preventDefault();
-					ui.showModal(_('正在下载核心'), [ E('p', { 'class': 'spinning' }, _('正在从 GitHub 下载并校验 linux-arm64 核心...')) ]);
-					callDownloadCore().then(function(r) {
-						ui.hideModal();
+					var args = readGhFormArgs();
+					var modalMsg = E('p', { 'class': 'spinning' },
+						_('正在从 ') + args.repo + _(' 查询并下载 linux-arm64 核心...'));
+					ui.showModal(_('正在在线更新核心'), [ modalMsg ]);
+
+					var pollCount = 0;
+					var pollDownloadStatus = function() {
+						pollCount++;
+						if (pollCount > 300) {
+							ui.hideModal();
+							ui.addNotification(null, E('p', _('核心下载超时，请检查网络连接或配置 GitHub 加速前缀后重试。')), 'danger');
+							return;
+						}
+						callDownloadCoreStatus().then(function(st) {
+							if (st && st.state === 'running') {
+								modalMsg.textContent = formatDlStage(st);
+								window.setTimeout(pollDownloadStatus, 1200);
+							} else if (st && st.state === 'done' && st.ok) {
+								handleDlSuccess(st);
+							} else {
+								ui.hideModal();
+								var errMsg = (st && st.error) || 'unknown';
+								ghCheckInfo.textContent = _('核心下载失败：') + errMsg;
+								ui.addNotification(null, E('p', _('核心下载失败：') + errMsg), 'danger');
+							}
+						}).catch(function(err) {
+							ui.hideModal();
+							ui.addNotification(null, E('p', _('查询下载进度异常：') + err), 'danger');
+						});
+					};
+
+					callDownloadCoreStart(true, args.repo, args.channel, args.proxy).then(function(r) {
 						if (r && r.ok) {
-							ghCheckInfo.textContent = _('在线更新完成：') + (r.full_version || r.version) + ' -> ' + r.path;
-							ui.addNotification(null, E('p', _('核心已部署至 ') + r.path + ' (' + formatBytes(r.bytes || 0) + ')'), 'info');
-							return refreshStatusNow();
+							modalMsg.textContent = _('后台下载任务已启动，正在获取 Release 信息...');
+							window.setTimeout(pollDownloadStatus, 800);
 						} else {
-							ui.addNotification(null, E('p', _('核心下载失败：') + ((r && r.error) || 'unknown')), 'danger');
+							ui.hideModal();
+							var errMsg = (r && r.error) || 'unknown';
+							ghCheckInfo.textContent = _('核心下载失败：') + errMsg;
+							ui.addNotification(null, E('p', _('核心下载失败：') + errMsg), 'danger');
 						}
 					}).catch(function(err) {
+						var errStr = String(err && err.message || err || '');
+						if (errStr.indexOf('Method not found') !== -1 || errStr.indexOf('not found') !== -1) {
+							modalMsg.textContent = _('正在同步下载并校验 linux-arm64 核心...');
+							callDownloadCore(true, args.repo, args.channel, args.proxy).then(function(r) {
+								if (r && r.ok)
+									return handleDlSuccess(r);
+								ui.hideModal();
+								ui.addNotification(null, E('p', _('核心下载失败：') + ((r && r.error) || 'unknown')), 'danger');
+							}).catch(function(e2) {
+								ui.hideModal();
+								ui.addNotification(null, E('p', _('下载异常：') + e2), 'danger');
+							});
+							return;
+						}
 						ui.hideModal();
 						ui.addNotification(null, E('p', _('下载异常：') + err), 'danger');
 					});

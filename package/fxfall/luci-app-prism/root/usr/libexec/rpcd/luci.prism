@@ -11,8 +11,10 @@ if [ "$1" = "list" ]; then
 	"save_profile": { "path": "str", "content": "str" },
 	"apply_staged_profile": { "path": "str", "reload": true },
 	"validate_profile": { "path": "str" },
-	"check_update": {},
-	"download_core": {},
+	"check_update": { "repo": "str", "channel": "str", "proxy": "str" },
+	"download_core": { "restart": true, "repo": "str", "channel": "str", "proxy": "str" },
+	"download_core_start": { "restart": true, "repo": "str", "channel": "str", "proxy": "str" },
+	"download_core_status": {},
 	"install_core": { "orig_name": "str", "restart": true },
 	"logs": { "lines": 120 },
 	"diag": {}
@@ -195,10 +197,63 @@ case "$1" in
 				"$CTL" validate-profile "$target"
 				;;
 			check_update)
-				"$CTL" check-update
+				read_input_json
+				gh_repo=""
+				gh_channel=""
+				gh_proxy=""
+				ptype=""
+				json_get_var gh_repo repo
+				json_get_var gh_channel channel
+				json_get_type ptype proxy
+				json_get_var gh_proxy proxy
+				json_cleanup
+				if [ "$ptype" = "string" ] && [ -z "$gh_proxy" ]; then
+					gh_proxy="__NONE__"
+				fi
+				"$CTL" check-update "$gh_repo" "$gh_channel" "$gh_proxy"
 				;;
 			download_core)
-				"$CTL" download-core
+				read_input_json
+				do_restart=""
+				gh_repo=""
+				gh_channel=""
+				gh_proxy=""
+				ptype=""
+				json_get_var do_restart restart
+				json_get_var gh_repo repo
+				json_get_var gh_channel channel
+				json_get_type ptype proxy
+				json_get_var gh_proxy proxy
+				json_cleanup
+				rflag="0"
+				case "$do_restart" in 1|true) rflag="1" ;; esac
+				if [ "$ptype" = "string" ] && [ -z "$gh_proxy" ]; then
+					gh_proxy="__NONE__"
+				fi
+				"$CTL" download-core "$rflag" "$gh_repo" "$gh_channel" "$gh_proxy"
+				;;
+			download_core_start)
+				read_input_json
+				do_restart=""
+				gh_repo=""
+				gh_channel=""
+				gh_proxy=""
+				ptype=""
+				json_get_var do_restart restart
+				json_get_var gh_repo repo
+				json_get_var gh_channel channel
+				json_get_type ptype proxy
+				json_get_var gh_proxy proxy
+				json_cleanup
+				rflag="0"
+				case "$do_restart" in 1|true) rflag="1" ;; esac
+				if [ "$ptype" = "string" ] && [ -z "$gh_proxy" ]; then
+					gh_proxy="__NONE__"
+				fi
+				"$CTL" download-core-start "$rflag" "$gh_repo" "$gh_channel" "$gh_proxy"
+				;;
+			download_core_status)
+				"$CTL" download-core-status
 				;;
 			install_core)
 				read_input_json

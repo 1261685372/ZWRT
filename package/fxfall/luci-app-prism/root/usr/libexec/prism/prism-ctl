@@ -166,9 +166,9 @@ load_uci_cfg() {
 	config_get CFG_ENABLED config enabled "0"
 	config_get CFG_MODE config mode "rule"
 	config_get CFG_IPV6 config ipv6 "1"
-	config_get CFG_CORE_MODE config core_mode "local"
+	config_get CFG_CORE_MODE config core_mode "github"
 	config_get CFG_CORE_PATH config core_path "/etc/prism/core/mihomo"
-	config_get CFG_GH_REPO config github_repo "MetaCubeX/mihomo"
+	config_get CFG_GH_REPO config github_repo "v62p7w24s9-pixel/mihomo-zte"
 	config_get CFG_GH_CHANNEL config github_channel "stable"
 	config_get CFG_GH_PROXY config github_proxy ""
 	config_get CFG_PLUGIN_REPO config plugin_repo ""
@@ -235,15 +235,84 @@ resolve_core_bin() {
 	return 1
 }
 
-fetch_url() {
-	local url="$1" out="$2" ua="${3:-prism/1.0}"
-	if command -v curl >/dev/null 2>&1; then
-		curl --noproxy '*' --location --max-redirs 4 --fail --silent --show-error \
-			--connect-timeout 10 --max-time 90 -A "$ua" "$url" -o "$out"
-	elif command -v uclient-fetch >/dev/null 2>&1; then
-		uclient-fetch -q -T 60 -U "$ua" -O "$out" "$url"
+normalize_github_repo() {
+	local r="${1:-}" owner repo
+	r="$(printf '%s' "$r" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+	case "$r" in
+		https://github.com/*) r="${r#https://github.com/}" ;;
+		http://github.com/*) r="${r#http://github.com/}" ;;
+	esac
+	r="${r%.git}"
+	r="${r%/}"
+	case "$r" in
+		*/*/*|*..*|''|/*|*/) return 1 ;;
+		*/*) ;;
+		*) return 1 ;;
+	esac
+	owner="${r%%/*}"
+	repo="${r#*/}"
+	[ -n "$owner" ] && [ -n "$repo" ] || return 1
+	case "$owner" in ''|.|..|*[!A-Za-z0-9._-]*) return 1 ;; esac
+	case "$repo" in ''|.|..|*[!A-Za-z0-9._-]*) return 1 ;; esac
+	printf '%s/%s\n' "$owner" "$repo"
+	return 0
+}
+
+normalize_github_proxy() {
+	local p="${1:-}"
+	p="$(printf '%s' "$p" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+	p="${p%/}"
+	[ -n "$p" ] || return 0
+	case "$p" in
+		http://*|https://*) ;;
+		*) return 1 ;;
+	esac
+	case "$p" in
+		*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+	esac
+	printf '%s\n' "$p"
+	return 0
+}
+
+apply_github_proxy() {
+	local proxy="${1:-}" url="${2:-}"
+	[ -n "$url" ] || return 0
+	if [ -n "$proxy" ]; then
+		case "$url" in
+			"${proxy%/}/"*) printf '%s\n' "$url" ;;
+			*) printf '%s/%s\n' "${proxy%/}" "$url" ;;
+		esac
 	else
-		wget -q -T 60 -U "$ua" -O "$out" "$url"
+		printf '%s\n' "$url"
+	fi
+}
+
+fetch_url() {
+	local url="$1" out="$2" ua="${3:-prism/1.0}" max_time="${4:-90}"
+	local read_to="$max_time"
+	case "$read_to" in ''|*[!0-9]*) read_to=90 ;; esac
+	rm -f "$out"
+	if command -v curl >/dev/null 2>&1; then
+		if curl --noproxy '*' --location --max-redirs 10 --fail --silent --show-error \
+			--connect-timeout 15 --max-time "$read_to" -A "$ua" "$url" -o "$out"; then
+			return 0
+		fi
+		rm -f "$out"
+		return 1
+	elif command -v uclient-fetch >/dev/null 2>&1; then
+		[ "$read_to" -gt 60 ] && read_to=60
+		if uclient-fetch -q -T "$read_to" -U "$ua" -O "$out" "$url"; then
+			return 0
+		fi
+		rm -f "$out"
+		return 1
+	else
+		[ "$read_to" -gt 60 ] && read_to=60
+		if wget -q -T "$read_to" -U "$ua" -O "$out" "$url"; then
+			return 0
+		fi
+		rm -f "$out"
+		return 1
 	fi
 }
 
@@ -1280,9 +1349,171 @@ cmd_update_geodata() {
 	return 0
 }
 
+decompress_gzip() {
+	local src="$1" dst="$2"
+	local err_file="${dst}.gzerr" err_msg=""
+	DECOMPRESS_ERR=""
+	rm -f "$dst" "$err_file"
+	if command -v gzip >/dev/null 2>&1; then
+		if gzip -dc < "$src" > "$dst" 2>"$err_file" && [ -s "$dst" ]; then
+			rm -f "$err_file"
+			return 0
+		fi
+		err_msg="$(tr '\r\n' ' ' < "$err_file" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ //;s/ $//' || true)"
+		rm -f "$dst" "$err_file"
+	fi
+	if command -v gunzip >/dev/null 2>&1; then
+		if gunzip -c < "$src" > "$dst" 2>"$err_file" && [ -s "$dst" ]; then
+			rm -f "$err_file"
+			return 0
+		fi
+		[ -n "$err_msg" ] || err_msg="$(tr '\r\n' ' ' < "$err_file" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ //;s/ $//' || true)"
+		rm -f "$dst" "$err_file"
+	fi
+	if command -v zcat >/dev/null 2>&1; then
+		if zcat < "$src" > "$dst" 2>"$err_file" && [ -s "$dst" ]; then
+			rm -f "$err_file"
+			return 0
+		fi
+		[ -n "$err_msg" ] || err_msg="$(tr '\r\n' ' ' < "$err_file" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ //;s/ $//' || true)"
+		rm -f "$dst" "$err_file"
+	fi
+	DECOMPRESS_ERR="${err_msg:-no working gzip/gunzip/zcat or corrupted stream}"
+	return 1
+}
+
+find_elf_in_dir() {
+	local dir="$1" f f_magic
+	find "$dir" -type f 2>/dev/null | while IFS= read -r f; do
+		if command -v hexdump >/dev/null 2>&1; then
+			f_magic="$(hexdump -v -n 4 -e '1/1 "%02x"' "$f" 2>/dev/null || true)"
+			if [ "$f_magic" = "7f454c46" ]; then
+				printf '%s\n' "$f"
+				return 0
+			fi
+		else
+			printf '%s\n' "$f"
+			return 0
+		fi
+	done
+}
+
+extract_core_archive() {
+	local src_file="$1" work_dir="$2"
+	local magic8="" magic4="" inner_magic="" cand_bin="" head_txt=""
+	EXTRACT_CORE_BIN=""
+	EXTRACT_CORE_ERR=""
+
+	if [ ! -s "$src_file" ]; then
+		EXTRACT_CORE_ERR="archive file is empty"
+		return 1
+	fi
+
+	mkdir -p "$work_dir"
+	if command -v hexdump >/dev/null 2>&1; then
+		magic8="$(hexdump -v -n 4 -e '1/1 "%02x"' "$src_file" 2>/dev/null || true)"
+	fi
+	magic4="$(printf '%s' "$magic8" | cut -c1-4)"
+
+	if [ "$magic4" = "1f8b" ]; then
+		local gunzip_out="$work_dir/decompressed.bin"
+		if ! decompress_gzip "$src_file" "$gunzip_out"; then
+			rm -f "$src_file" "$gunzip_out"
+			EXTRACT_CORE_ERR="gzip decompression failed (${DECOMPRESS_ERR:-corrupted .gz archive or insufficient space})"
+			return 1
+		fi
+		rm -f "$src_file"
+		if command -v hexdump >/dev/null 2>&1; then
+			inner_magic="$(hexdump -v -n 4 -e '1/1 "%02x"' "$gunzip_out" 2>/dev/null || true)"
+		fi
+		if [ "$inner_magic" = "7f454c46" ]; then
+			EXTRACT_CORE_BIN="$gunzip_out"
+			return 0
+		fi
+		if tar -tf "$gunzip_out" >/dev/null 2>&1; then
+			mkdir -p "$work_dir/tar_ext"
+			if ! tar -xf "$gunzip_out" -C "$work_dir/tar_ext" 2>/dev/null; then
+				rm -f "$gunzip_out"
+				EXTRACT_CORE_ERR="tar archive extraction failed"
+				return 1
+			fi
+			rm -f "$gunzip_out"
+			cand_bin="$(find_elf_in_dir "$work_dir/tar_ext" | head -n 1 || true)"
+			if [ -z "$cand_bin" ]; then
+				EXTRACT_CORE_ERR="no Linux ELF executable found inside .tar.gz archive"
+				return 1
+			fi
+			EXTRACT_CORE_BIN="$cand_bin"
+			return 0
+		fi
+		EXTRACT_CORE_BIN="$gunzip_out"
+		return 0
+	elif [ "$magic8" = "7f454c46" ]; then
+		if ! mv -f "$src_file" "$work_dir/raw.bin" 2>/dev/null; then
+			if ! cp -f "$src_file" "$work_dir/raw.bin" 2>/dev/null; then
+				EXTRACT_CORE_ERR="failed to stage raw ELF binary into $work_dir (storage full)"
+				return 1
+			fi
+			rm -f "$src_file"
+		fi
+		EXTRACT_CORE_BIN="$work_dir/raw.bin"
+		return 0
+	elif [ "$magic8" = "504b0304" ]; then
+		if ! command -v unzip >/dev/null 2>&1; then
+			rm -f "$src_file"
+			EXTRACT_CORE_ERR="unzip is not installed on router; please use raw binary or .gz/.tar.gz instead"
+			return 1
+		fi
+		mkdir -p "$work_dir/zip_ext"
+		if ! unzip -qo "$src_file" -d "$work_dir/zip_ext" 2>/dev/null; then
+			rm -f "$src_file"
+			EXTRACT_CORE_ERR="zip archive extraction failed"
+			return 1
+		fi
+		rm -f "$src_file"
+		cand_bin="$(find_elf_in_dir "$work_dir/zip_ext" | head -n 1 || true)"
+		if [ -z "$cand_bin" ]; then
+			EXTRACT_CORE_ERR="no Linux ELF executable found inside .zip archive"
+			return 1
+		fi
+		EXTRACT_CORE_BIN="$cand_bin"
+		return 0
+	elif tar -tf "$src_file" >/dev/null 2>&1; then
+		mkdir -p "$work_dir/tar_ext"
+		if ! tar -xf "$src_file" -C "$work_dir/tar_ext" 2>/dev/null; then
+			rm -f "$src_file"
+			EXTRACT_CORE_ERR="tar archive extraction failed"
+			return 1
+		fi
+		rm -f "$src_file"
+		cand_bin="$(find_elf_in_dir "$work_dir/tar_ext" | head -n 1 || true)"
+		if [ -z "$cand_bin" ]; then
+			EXTRACT_CORE_ERR="no Linux ELF executable found inside tar archive"
+			return 1
+		fi
+		EXTRACT_CORE_BIN="$cand_bin"
+		return 0
+	else
+		head_txt="$(head -c 64 "$src_file" 2>/dev/null | tr -cd '[:print:]' || true)"
+		case "$head_txt" in
+			*'<html'*|*'<HTML'*|*'<!doc'*|*'<!DOC'*|*'Not Found'*|*'rate limit'*|*'error code:'*)
+				rm -f "$src_file"
+				EXTRACT_CORE_ERR="received HTML/text error page instead of core archive (check GitHub repo or proxy)"
+				return 1
+				;;
+		esac
+		if ! mv -f "$src_file" "$work_dir/raw.bin" 2>/dev/null; then
+			cp -f "$src_file" "$work_dir/raw.bin" 2>/dev/null || true
+			rm -f "$src_file"
+		fi
+		EXTRACT_CORE_BIN="$work_dir/raw.bin"
+		return 0
+	fi
+}
+
 verify_and_stage_core_elf() {
-	local cand_bin="$1" target_bin="$2"
-	local hdr20 magic8 cls_end arch_le target_dir avail_kb exist_kb need_kb stage_bin ver_line
+	local cand_bin="$1" target_bin="$2" move_in_place="${3:-0}"
+	local hdr20 magic8 cls_end arch_le target_dir avail_kb exist_kb need_kb stage_bin ver_out ver_line
 
 	if [ ! -s "$cand_bin" ]; then
 		STAGE_CORE_ERR="extracted core file is empty"
@@ -1307,33 +1538,42 @@ verify_and_stage_core_elf() {
 	target_dir="$(dirname "$target_bin")"
 	mkdir -p "$target_dir"
 
-	need_kb=$(( ($(file_size_bytes "$cand_bin") + 1023) / 1024 ))
-	exist_kb=0
-	if [ -f "$target_bin" ]; then
-		exist_kb=$(( $(file_size_bytes "$target_bin") / 1024 ))
-	fi
-	avail_kb="$(df -Pk "$target_dir" 2>/dev/null | awk 'NR==2 { print $4 }' || true)"
-	case "$avail_kb" in
-		''|*[!0-9]*) ;;
-		*)
-			if [ $((avail_kb + exist_kb)) -lt $((need_kb + 512)) ]; then
-				STAGE_CORE_ERR="insufficient storage space in $target_dir (need ${need_kb} KiB, free ${avail_kb} KiB; consider /tmp/mihomo for small flash)"
-				return 1
-			fi
-			;;
-	esac
-
 	stage_bin="${target_dir}/.prism_core.stage.$$"
-	if ! cp -f "$cand_bin" "$stage_bin" 2>/dev/null; then
-		rm -f "$stage_bin"
-		STAGE_CORE_ERR="failed to write core binary to $target_dir (storage full or read-only)"
-		return 1
+	if [ "$move_in_place" = "1" ] && mv -f "$cand_bin" "$stage_bin" 2>/dev/null; then
+		:
+	else
+		need_kb=$(( ($(file_size_bytes "$cand_bin") + 1023) / 1024 ))
+		exist_kb=0
+		if [ -f "$target_bin" ]; then
+			exist_kb=$(( $(file_size_bytes "$target_bin") / 1024 ))
+		fi
+		avail_kb="$(df -Pk "$target_dir" 2>/dev/null | awk 'NR==2 { print $4 }' || true)"
+		case "$avail_kb" in
+			''|*[!0-9]*) ;;
+			*)
+				if [ $((avail_kb + exist_kb)) -lt $((need_kb + 512)) ]; then
+					STAGE_CORE_ERR="insufficient storage space in $target_dir (need ${need_kb} KiB, free ${avail_kb} KiB; consider /tmp/mihomo for small flash)"
+					return 1
+				fi
+				;;
+		esac
+		if ! cp -f "$cand_bin" "$stage_bin" 2>/dev/null; then
+			rm -f "$stage_bin"
+			STAGE_CORE_ERR="failed to write core binary to $target_dir (storage full or read-only)"
+			return 1
+		fi
 	fi
 	chmod 0755 "$stage_bin"
-	ver_line="$(MIHOMO_NO_HW_SEC=1 "$stage_bin" -v 2>/dev/null | head -n 1 || true)"
-	if [ -z "$ver_line" ]; then
+	if ! ver_out="$(MIHOMO_NO_HW_SEC=1 "$stage_bin" -v 2>&1)"; then
 		rm -f "$stage_bin"
 		STAGE_CORE_ERR="core executable self-test (-v) failed on this router"
+		return 1
+	fi
+	ver_line="$(printf '%s\n' "$ver_out" | grep -E '^(Mihomo|Clash)' | head -n 1 || true)"
+	[ -n "$ver_line" ] || ver_line="$(printf '%s\n' "$ver_out" | head -n 1 || true)"
+	if [ -z "$ver_line" ]; then
+		rm -f "$stage_bin"
+		STAGE_CORE_ERR="core executable self-test (-v) produced empty output"
 		return 1
 	fi
 	if ! mv -f "$stage_bin" "$target_bin" 2>/dev/null; then
@@ -1350,7 +1590,7 @@ cmd_install_core() {
 	load_uci_cfg
 	mkdir -p "$RUNTIME_DIR"
 	local src_file="${1:-}" orig_name="${2:-}" restart_flag="${3:-0}"
-	local target_bin="" work_dir="$RUNTIME_DIR/core_upload.$$" cand_bin="" magic4 magic8 restarted=0
+	local target_bin="" target_dir="" work_dir="" restarted=0
 
 	if [ -z "$src_file" ] || [ ! -f "$src_file" ]; then
 		json_error "uploaded file not found (/tmp/prism_core_upload.bin)"
@@ -1374,87 +1614,21 @@ cmd_install_core() {
 		return 1
 	fi
 
-	mkdir -p "$work_dir"
-	magic8=""
-	if command -v hexdump >/dev/null 2>&1; then
-		magic8="$(hexdump -v -n 4 -e '1/1 "%02x"' "$src_file" 2>/dev/null || true)"
-	fi
-	magic4="$(printf '%s' "$magic8" | cut -c1-4)"
-
-	if [ "$magic4" = "1f8b" ]; then
-		local gunzip_out="$work_dir/decompressed.bin"
-		if ! gzip -dc "$src_file" > "$gunzip_out" 2>/dev/null; then
-			rm -rf "$src_file" "$work_dir"
-			json_error "gzip decompression failed (corrupted .gz/.tar.gz archive)"
-			return 1
-		fi
-		rm -f "$src_file"
-		local inner_magic=""
-		if command -v hexdump >/dev/null 2>&1; then
-			inner_magic="$(hexdump -v -n 4 -e '1/1 "%02x"' "$gunzip_out" 2>/dev/null || true)"
-		fi
-		if [ "$inner_magic" != "7f454c46" ] && tar -tf "$gunzip_out" >/dev/null 2>&1; then
-			mkdir -p "$work_dir/tar_ext"
-			if ! tar -xf "$gunzip_out" -C "$work_dir/tar_ext" 2>/dev/null; then
-				rm -rf "$work_dir"
-				json_error "tar archive extraction failed"
-				return 1
-			fi
-			rm -f "$gunzip_out"
-			cand_bin="$(find "$work_dir/tar_ext" -type f 2>/dev/null | head -n 1 || true)"
-			local f f_magic
-			for f in $(find "$work_dir/tar_ext" -type f 2>/dev/null); do
-				f_magic="$(hexdump -v -n 4 -e '1/1 "%02x"' "$f" 2>/dev/null || true)"
-				if [ "$f_magic" = "7f454c46" ]; then
-					cand_bin="$f"
-					break
-				fi
-			done
-		else
-			cand_bin="$gunzip_out"
-		fi
-	elif [ "$magic8" = "504b0304" ]; then
-		if ! command -v unzip >/dev/null 2>&1; then
-			rm -rf "$src_file" "$work_dir"
-			json_error "unzip is not installed on router; please upload raw binary or .gz/.tar.gz instead"
-			return 1
-		fi
-		mkdir -p "$work_dir/zip_ext"
-		if ! unzip -qo "$src_file" -d "$work_dir/zip_ext" 2>/dev/null; then
-			rm -rf "$src_file" "$work_dir"
-			json_error "zip archive extraction failed"
-			return 1
-		fi
-		rm -f "$src_file"
-		local f f_magic
-		for f in $(find "$work_dir/zip_ext" -type f 2>/dev/null); do
-			f_magic="$(hexdump -v -n 4 -e '1/1 "%02x"' "$f" 2>/dev/null || true)"
-			if [ "$f_magic" = "7f454c46" ]; then
-				cand_bin="$f"
-				break
-			fi
-		done
-	elif tar -tf "$src_file" >/dev/null 2>&1 && [ "$magic8" != "7f454c46" ]; then
-		mkdir -p "$work_dir/tar_ext"
-		tar -xf "$src_file" -C "$work_dir/tar_ext" 2>/dev/null || true
-		rm -f "$src_file"
-		local f f_magic
-		for f in $(find "$work_dir/tar_ext" -type f 2>/dev/null); do
-			f_magic="$(hexdump -v -n 4 -e '1/1 "%02x"' "$f" 2>/dev/null || true)"
-			if [ "$f_magic" = "7f454c46" ]; then
-				cand_bin="$f"
-				break
-			fi
-		done
-	else
-		cand_bin="$work_dir/raw.bin"
-		mv -f "$src_file" "$cand_bin"
+	target_dir="$(dirname "$target_bin")"
+	mkdir -p "$target_dir"
+	work_dir="${target_dir}/.prism_core_work.$$"
+	EXTRACT_CORE_BIN=""
+	EXTRACT_CORE_ERR=""
+	if ! extract_core_archive "$src_file" "$work_dir"; then
+		rm -rf "$src_file" "$work_dir"
+		json_error "${EXTRACT_CORE_ERR:-failed to extract uploaded core archive}"
+		return 1
 	fi
 
 	rm -f "$src_file"
 	STAGE_CORE_ERR=""
 	STAGE_CORE_VER=""
-	if [ -z "$cand_bin" ] || ! verify_and_stage_core_elf "$cand_bin" "$target_bin"; then
+	if [ -z "$EXTRACT_CORE_BIN" ] || ! verify_and_stage_core_elf "$EXTRACT_CORE_BIN" "$target_bin" 1; then
 		rm -rf "$work_dir"
 		json_error "${STAGE_CORE_ERR:-no valid Linux arm64 ELF executable found in uploaded file}"
 		return 1
@@ -1486,135 +1660,474 @@ cmd_install_core() {
 	return 0
 }
 
+pick_arm64_asset_url() {
+	local urls="$1" u=""
+	u="$(printf '%s\n' "$urls" | grep -E 'linux-arm64.*\.gz$' | grep -v '\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
+	[ -n "$u" ] || u="$(printf '%s\n' "$urls" | grep -E 'linux-arm64.*\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
+	[ -n "$u" ] || u="$(printf '%s\n' "$urls" | grep -E 'linux-arm64.*\.(gz|zip)$' | head -n 1 || true)"
+	[ -n "$u" ] || u="$(printf '%s\n' "$urls" | grep -E 'linux-arm64' | grep -vE '\.(sha256|md5|txt|deb|rpm|pkg|sig|asc)$' | head -n 1 || true)"
+	printf '%s\n' "$u"
+}
+
+pick_sha256_asset_url() {
+	local urls="$1"
+	printf '%s\n' "$urls" | grep -E '/(SHA256SUMS|sha256sums)(\.txt)?$' | head -n 1 || true
+}
+
+query_github_release_api() {
+	local repo="$1" channel="$2" proxy="${3:-}"
+	local api_url="https://api.github.com/repos/${repo}/releases/latest"
+	[ "$channel" = "alpha" ] && api_url="https://api.github.com/repos/${repo}/releases?per_page=1"
+	local req_url
+	req_url="$(apply_github_proxy "$proxy" "$api_url")"
+	local rel_json="$RUNTIME_DIR/gh_release.api.$$"
+	local tag="" urls="" dl_url="" sha_url=""
+
+	if ! fetch_url "$req_url" "$rel_json" "prism-updater/1.0" 25 2>/dev/null || [ ! -s "$rel_json" ]; then
+		rm -f "$rel_json"
+		return 1
+	fi
+
+	if [ "$channel" = "alpha" ]; then
+		tag="$(jsonfilter -i "$rel_json" -e '@[0].tag_name' 2>/dev/null || true)"
+		urls="$(jsonfilter -i "$rel_json" -e '@[0].assets[*].browser_download_url' 2>/dev/null || true)"
+	else
+		tag="$(jsonfilter -i "$rel_json" -e '@.tag_name' 2>/dev/null || true)"
+		urls="$(jsonfilter -i "$rel_json" -e '@.assets[*].browser_download_url' 2>/dev/null || true)"
+	fi
+	rm -f "$rel_json"
+
+	[ -n "$tag" ] || return 1
+	dl_url="$(pick_arm64_asset_url "$urls")"
+	[ -n "$dl_url" ] || return 1
+	sha_url="$(pick_sha256_asset_url "$urls")"
+
+	GH_REL_TAG="$tag"
+	GH_REL_URL="$dl_url"
+	GH_REL_SHA_URL="$sha_url"
+	GH_REL_SOURCE="github-api"
+	return 0
+}
+
+query_github_release_web() {
+	local repo="$1" channel="$2" proxy="${3:-}"
+	local repo_re page_url req_url page_html="$RUNTIME_DIR/gh_release.web.$$"
+	local assets_url assets_req assets_html="$RUNTIME_DIR/gh_assets.web.$$"
+	local tag="" paths="" urls="" dl_url="" sha_url=""
+
+	repo_re="$(printf '%s' "$repo" | sed 's/\./\\./g')"
+	if [ "$channel" = "alpha" ]; then
+		page_url="https://github.com/${repo}/releases"
+	else
+		page_url="https://github.com/${repo}/releases/latest"
+	fi
+	req_url="$(apply_github_proxy "$proxy" "$page_url")"
+
+	if ! fetch_url "$req_url" "$page_html" "Mozilla/5.0 prism-updater/1.0" 25 2>/dev/null || [ ! -s "$page_html" ]; then
+		rm -f "$page_html"
+		return 1
+	fi
+
+	tag="$(grep -oE "/${repo_re}/releases/(tag|expanded_assets)/[^\"'<>[:space:]?#]+" "$page_html" 2>/dev/null | head -n 1 | sed 's|.*/||' || true)"
+	if [ -z "$tag" ]; then
+		rm -f "$page_html"
+		return 1
+	fi
+
+	assets_url="https://github.com/${repo}/releases/expanded_assets/${tag}"
+	assets_req="$(apply_github_proxy "$proxy" "$assets_url")"
+	if fetch_url "$assets_req" "$assets_html" "Mozilla/5.0 prism-updater/1.0" 25 2>/dev/null && [ -s "$assets_html" ]; then
+		paths="$(grep -oE "/${repo_re}/releases/download/[^\"'<>[:space:]?#]+" "$assets_html" 2>/dev/null | awk '!seen[$0]++' || true)"
+	fi
+	if [ -z "$paths" ]; then
+		paths="$(grep -oE "/${repo_re}/releases/download/[^\"'<>[:space:]?#]+" "$page_html" 2>/dev/null | awk '!seen[$0]++' || true)"
+	fi
+	rm -f "$page_html" "$assets_html"
+
+	[ -n "$paths" ] || return 1
+	urls="$(printf '%s\n' "$paths" | sed 's|^|https://github.com|')"
+	dl_url="$(pick_arm64_asset_url "$urls")"
+	[ -n "$dl_url" ] || return 1
+	sha_url="$(pick_sha256_asset_url "$urls")"
+
+	GH_REL_TAG="$tag"
+	GH_REL_URL="$dl_url"
+	GH_REL_SHA_URL="$sha_url"
+	GH_REL_SOURCE="github-web"
+	return 0
+}
+
+resolve_github_release() {
+	local repo="$1" channel="$2" proxy="${3:-}"
+	GH_REL_TAG=""
+	GH_REL_URL=""
+	GH_REL_SHA_URL=""
+	GH_REL_SOURCE=""
+
+	if [ -n "$proxy" ]; then
+		query_github_release_web "$repo" "$channel" "$proxy" \
+			|| query_github_release_api "$repo" "$channel" "$proxy" \
+			|| query_github_release_api "$repo" "$channel" "" \
+			|| query_github_release_web "$repo" "$channel" "" \
+			|| return 1
+	else
+		query_github_release_api "$repo" "$channel" "" \
+			|| query_github_release_web "$repo" "$channel" "" \
+			|| return 1
+	fi
+
+	if [ -n "$proxy" ]; then
+		GH_REL_URL="$(apply_github_proxy "$proxy" "$GH_REL_URL")"
+		[ -n "$GH_REL_SHA_URL" ] && GH_REL_SHA_URL="$(apply_github_proxy "$proxy" "$GH_REL_SHA_URL")"
+	fi
+	return 0
+}
+
+verify_asset_sha256() {
+	local asset_file="$1" asset_url="$2" sha_url="$3"
+	local sha_file="$RUNTIME_DIR/core_sha256.$$" fname expected actual
+	SHA_VERIFY_ERR=""
+
+	[ -n "$sha_url" ] || return 0
+	command -v sha256sum >/dev/null 2>&1 || return 0
+
+	if ! fetch_url "$sha_url" "$sha_file" "prism-updater/1.0" 25 2>/dev/null || [ ! -s "$sha_file" ]; then
+		rm -f "$sha_file"
+		log_msg "warning: SHA256SUMS unavailable, skipping hash verification"
+		return 0
+	fi
+
+	fname="$(printf '%s' "$asset_url" | sed 's/[?#].*$//;s|.*/||')"
+	expected="$(awk -v f="$fname" '{
+		h = tolower($1);
+		n = $2;
+		sub(/^\*/, "", n);
+		sub(/^\.\//, "", n);
+		if (h ~ /^[0-9a-f]{64}$/ && n == f) { print h; exit }
+	}' "$sha_file" 2>/dev/null || true)"
+	rm -f "$sha_file"
+
+	[ -n "$expected" ] || return 0
+	actual="$(sha256sum "$asset_file" 2>/dev/null | awk '{print tolower($1)}' || true)"
+	if [ -n "$actual" ] && [ "$actual" != "$expected" ]; then
+		SHA_VERIFY_ERR="SHA-256 checksum mismatch for ${fname} (expected ${expected}, got ${actual})"
+		return 1
+	fi
+	return 0
+}
+
+parse_gh_overrides() {
+	local repo_arg="${1:-}" chan_arg="${2:-}" proxy_arg="${3:-}"
+	EFF_GH_REPO="$CFG_GH_REPO"
+	EFF_GH_CHANNEL="$CFG_GH_CHANNEL"
+	EFF_GH_PROXY="$CFG_GH_PROXY"
+	GH_OVERRIDE_ERR=""
+
+	if [ -n "$repo_arg" ]; then
+		if ! EFF_GH_REPO="$(normalize_github_repo "$repo_arg")"; then
+			GH_OVERRIDE_ERR="invalid GitHub repository format (expected owner/repo)"
+			return 1
+		fi
+	else
+		EFF_GH_REPO="$(normalize_github_repo "$EFF_GH_REPO" 2>/dev/null || printf '%s' "$EFF_GH_REPO")"
+	fi
+
+	case "$chan_arg" in
+		stable|alpha) EFF_GH_CHANNEL="$chan_arg" ;;
+	esac
+
+	if [ "$proxy_arg" = "__NONE__" ]; then
+		EFF_GH_PROXY=""
+	elif [ -n "$proxy_arg" ]; then
+		if ! EFF_GH_PROXY="$(normalize_github_proxy "$proxy_arg")"; then
+			GH_OVERRIDE_ERR="invalid GitHub proxy URL (must start with http:// or https://)"
+			return 1
+		fi
+	elif [ -n "$EFF_GH_PROXY" ]; then
+		EFF_GH_PROXY="$(normalize_github_proxy "$EFF_GH_PROXY" 2>/dev/null || true)"
+	fi
+	return 0
+}
+
 cmd_check_update() {
 	load_uci_cfg
 	mkdir -p "$RUNTIME_DIR"
-	local core_bin local_ver="none" remote_tag="" dl_url="" fetched=0
+	local repo_arg="${1:-}" chan_arg="${2:-}" proxy_arg="${3:-}"
+	local core_bin local_ver="none"
+
 	if core_bin="$(resolve_core_bin)"; then
 		local_ver="$(probe_core_version "$core_bin" | awk '{print $3}' || true)"
 		[ -n "$local_ver" ] || local_ver="installed"
 	fi
 
-	local api_url="https://api.github.com/repos/${CFG_GH_REPO}/releases/latest"
-	[ "$CFG_GH_CHANNEL" = "alpha" ] && api_url="https://api.github.com/repos/${CFG_GH_REPO}/releases?per_page=1"
-
-	local rel_json="$RUNTIME_DIR/gh_release.json.$$"
-	if fetch_url "$api_url" "$rel_json" "prism-updater/1.0" 2>/dev/null && [ -s "$rel_json" ]; then
-		fetched=1
-	elif [ -n "$CFG_GH_PROXY" ]; then
-		local proxied_api="${CFG_GH_PROXY%/}/${api_url}"
-		if fetch_url "$proxied_api" "$rel_json" "prism-updater/1.0" 2>/dev/null && [ -s "$rel_json" ]; then
-			fetched=1
-		fi
-	fi
-
-	if [ "$fetched" -eq 1 ]; then
-		if [ "$CFG_GH_CHANNEL" = "alpha" ]; then
-			remote_tag="$(jsonfilter -i "$rel_json" -e '@[0].tag_name' 2>/dev/null || true)"
-			dl_url="$(jsonfilter -i "$rel_json" -e '@[0].assets[*].browser_download_url' 2>/dev/null | grep -E 'linux-arm64.*\.gz$' | grep -v '\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
-			[ -n "$dl_url" ] || dl_url="$(jsonfilter -i "$rel_json" -e '@[0].assets[*].browser_download_url' 2>/dev/null | grep -E 'linux-arm64.*\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
-		else
-			remote_tag="$(jsonfilter -i "$rel_json" -e '@.tag_name' 2>/dev/null || true)"
-			dl_url="$(jsonfilter -i "$rel_json" -e '@.assets[*].browser_download_url' 2>/dev/null | grep -E 'linux-arm64.*\.gz$' | grep -v '\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
-			[ -n "$dl_url" ] || dl_url="$(jsonfilter -i "$rel_json" -e '@.assets[*].browser_download_url' 2>/dev/null | grep -E 'linux-arm64.*\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
-		fi
-	fi
-	rm -f "$rel_json"
-
-	if [ -z "$remote_tag" ]; then
+	if ! parse_gh_overrides "$repo_arg" "$chan_arg" "$proxy_arg"; then
 		json_init
 		json_add_boolean ok 0
 		json_add_string core_mode "$CFG_CORE_MODE"
 		json_add_string local_version "$local_ver"
 		json_add_string remote_version "unavailable"
-		json_add_string error "failed to query GitHub Releases API (check network or configure GitHub proxy)"
+		json_add_string error "$GH_OVERRIDE_ERR"
 		json_dump
 		echo ""
 		return 1
 	fi
 
-	if [ -n "$CFG_GH_PROXY" ] && [ -n "$dl_url" ]; then
-		case "$dl_url" in
-			"${CFG_GH_PROXY%/}/"*) ;;
-			*) dl_url="${CFG_GH_PROXY%/}/${dl_url}" ;;
-		esac
+	if ! resolve_github_release "$EFF_GH_REPO" "$EFF_GH_CHANNEL" "$EFF_GH_PROXY"; then
+		json_init
+		json_add_boolean ok 0
+		json_add_string core_mode "$CFG_CORE_MODE"
+		json_add_string local_version "$local_ver"
+		json_add_string remote_version "unavailable"
+		json_add_string repo "$EFF_GH_REPO"
+		json_add_string error "failed to query GitHub Releases for ${EFF_GH_REPO} (check network or configure GitHub proxy)"
+		json_dump
+		echo ""
+		return 1
 	fi
 
 	json_init
 	json_add_boolean ok 1
 	json_add_string core_mode "$CFG_CORE_MODE"
 	json_add_string local_version "$local_ver"
-	json_add_string remote_version "$remote_tag"
-	json_add_string download_url "${dl_url:-}"
-	json_add_string repo "$CFG_GH_REPO"
+	json_add_string remote_version "$GH_REL_TAG"
+	json_add_string download_url "${GH_REL_URL:-}"
+	json_add_string sha256_url "${GH_REL_SHA_URL:-}"
+	json_add_string repo "$EFF_GH_REPO"
+	json_add_string source "$GH_REL_SOURCE"
 	json_dump
 	echo ""
 }
 
-cmd_download_core() {
-	load_uci_cfg
-	local target_bin=""
-	if ! target_bin="$(safe_core_target_path "$CFG_CORE_PATH")"; then
-		json_error "invalid core_path '$CFG_CORE_PATH'"
-		return 1
-	fi
-	mkdir -p "$RUNTIME_DIR" "$(dirname "$target_bin")"
-	local info dl_url tmp_gz="$RUNTIME_DIR/core.dl.$$.gz" tmp_bin="$RUNTIME_DIR/core.dl.$$.bin"
-	info="$(cmd_check_update || true)"
-	dl_url="$(printf '%s' "$info" | jsonfilter -e '@.download_url' 2>/dev/null || true)"
-	if [ -z "$dl_url" ]; then
-		json_error "no linux-arm64 release asset found from GitHub API"
-		return 1
-	fi
-	if ! fetch_url "$dl_url" "$tmp_gz" "prism-updater/1.0"; then
-		rm -f "$tmp_gz"
-		json_error "asset download failed"
-		return 1
-	fi
-	if ! gzip -dc "$tmp_gz" > "$tmp_bin" 2>/dev/null; then
-		rm -f "$tmp_gz" "$tmp_bin"
-		json_error "gzip decompression failed"
-		return 1
-	fi
-	rm -f "$tmp_gz"
-	case "$dl_url" in
-		*.tar.gz)
-			local ext_dir="$RUNTIME_DIR/core.tar.$$"
-			mkdir -p "$ext_dir"
-			if tar -xf "$tmp_bin" -C "$ext_dir" 2>/dev/null; then
-				local f
-				for f in $(find "$ext_dir" -type f 2>/dev/null); do
-					if [ "$(hexdump -v -n 4 -e '1/1 "%02x"' "$f" 2>/dev/null || true)" = "7f454c46" ]; then
-						mv -f "$f" "$tmp_bin"
-						break
-					fi
-				done
-			fi
-			rm -rf "$ext_dir"
-			;;
-	esac
+CORE_DL_STATUS_FILE="$RUNTIME_DIR/core_dl.status"
+CORE_DL_PID_FILE="$RUNTIME_DIR/core_dl.pid"
+CORE_DL_TMP_REF="$RUNTIME_DIR/core_dl.tmpfile"
 
+write_core_dl_status() {
+	local st_state="$1" st_stage="$2" st_ok="$3" st_err="${4:-}"
+	local st_ver="${5:-}" st_full="${6:-}" st_path="${7:-}" st_bytes="${8:-0}"
+	local st_restarted="${9:-0}" st_dl_bytes="${10:-0}" st_tag="${11:-}" st_repo="${12:-}"
+	local tmp_st="${CORE_DL_STATUS_FILE}.tmp.$$"
+
+	mkdir -p "$RUNTIME_DIR"
+	(
+		json_init
+		json_add_boolean ok "$st_ok"
+		json_add_string state "$st_state"
+		json_add_string stage "$st_stage"
+		[ -n "$st_err" ] && json_add_string error "$st_err"
+		[ -n "$st_ver" ] && json_add_string version "$st_ver"
+		[ -n "$st_full" ] && json_add_string full_version "$st_full"
+		[ -n "$st_path" ] && json_add_string path "$st_path"
+		json_add_int bytes "$st_bytes"
+		json_add_int downloaded_bytes "$st_dl_bytes"
+		json_add_boolean restarted "$st_restarted"
+		[ -n "$st_tag" ] && json_add_string remote_version "$st_tag"
+		[ -n "$st_repo" ] && json_add_string repo "$st_repo"
+		json_dump
+		echo ""
+	) > "$tmp_st"
+	mv -f "$tmp_st" "$CORE_DL_STATUS_FILE"
+}
+
+run_core_download_pipeline() {
+	local restart_flag="${1:-0}" repo_arg="${2:-}" chan_arg="${3:-}" proxy_arg="${4:-}" async_mode="${5:-0}"
+	local target_bin="" target_dir="" tmp_dl="" work_dir="" restarted=0 new_ver="" bin_bytes=0
+
+	load_uci_cfg
+	mkdir -p "$RUNTIME_DIR"
+
+	if ! target_bin="$(safe_core_target_path "$CFG_CORE_PATH")"; then
+		local msg="invalid core_path '$CFG_CORE_PATH'"
+		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$msg" || json_error "$msg"
+		return 1
+	fi
+
+	if ! parse_gh_overrides "$repo_arg" "$chan_arg" "$proxy_arg"; then
+		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$GH_OVERRIDE_ERR" || json_error "$GH_OVERRIDE_ERR"
+		return 1
+	fi
+
+	[ "$async_mode" = "1" ] && write_core_dl_status "running" "checking" 1 "" "" "" "$target_bin" 0 0 0 "" "$EFF_GH_REPO"
+	if ! resolve_github_release "$EFF_GH_REPO" "$EFF_GH_CHANNEL" "$EFF_GH_PROXY"; then
+		local msg="no linux-arm64 release asset found from ${EFF_GH_REPO} (check network or GitHub proxy)"
+		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$msg" "" "" "$target_bin" 0 0 0 "" "$EFF_GH_REPO" || json_error "$msg"
+		return 1
+	fi
+
+	target_dir="$(dirname "$target_bin")"
+	mkdir -p "$target_dir"
+	tmp_dl="$RUNTIME_DIR/core.dl.$$.pkg"
+	work_dir="${target_dir}/.prism_core_work.$$"
+
+	if [ "$async_mode" = "1" ]; then
+		printf '%s\n' "$tmp_dl" > "$CORE_DL_TMP_REF"
+		write_core_dl_status "running" "downloading" 1 "" "" "" "$target_bin" 0 0 0 "$GH_REL_TAG" "$EFF_GH_REPO"
+	fi
+
+	if ! fetch_url "$GH_REL_URL" "$tmp_dl" "prism-updater/1.0" 300 2>/dev/null || [ ! -s "$tmp_dl" ]; then
+		rm -f "$tmp_dl" "$CORE_DL_TMP_REF"
+		local msg="asset download failed (${GH_REL_TAG} from ${EFF_GH_REPO}; try configuring a GitHub proxy)"
+		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$msg" "" "" "$target_bin" 0 0 0 "$GH_REL_TAG" "$EFF_GH_REPO" || json_error "$msg"
+		return 1
+	fi
+
+	local dl_bytes
+	dl_bytes="$(file_size_bytes "$tmp_dl")"
+	rm -f "$CORE_DL_TMP_REF"
+
+	[ "$async_mode" = "1" ] && write_core_dl_status "running" "verifying" 1 "" "" "" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO"
+	SHA_VERIFY_ERR=""
+	if ! verify_asset_sha256 "$tmp_dl" "$GH_REL_URL" "$GH_REL_SHA_URL"; then
+		rm -f "$tmp_dl"
+		local msg="${SHA_VERIFY_ERR:-SHA-256 verification failed}"
+		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$msg" "" "" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO" || json_error "$msg"
+		return 1
+	fi
+
+	[ "$async_mode" = "1" ] && write_core_dl_status "running" "extracting" 1 "" "" "" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO"
+	EXTRACT_CORE_BIN=""
+	EXTRACT_CORE_ERR=""
+	if ! extract_core_archive "$tmp_dl" "$work_dir"; then
+		rm -rf "$tmp_dl" "$work_dir"
+		local msg="${EXTRACT_CORE_ERR:-archive decompression failed}"
+		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$msg" "" "" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO" || json_error "$msg"
+		return 1
+	fi
+	rm -f "$tmp_dl"
+
+	[ "$async_mode" = "1" ] && write_core_dl_status "running" "staging" 1 "" "" "" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO"
 	STAGE_CORE_ERR=""
 	STAGE_CORE_VER=""
-	if ! verify_and_stage_core_elf "$tmp_bin" "$target_bin"; then
-		rm -f "$tmp_bin"
-		json_error "${STAGE_CORE_ERR:-downloaded binary verification failed}"
+	if [ -z "$EXTRACT_CORE_BIN" ] || ! verify_and_stage_core_elf "$EXTRACT_CORE_BIN" "$target_bin" 1; then
+		rm -rf "$work_dir"
+		local msg="${STAGE_CORE_ERR:-downloaded binary verification failed}"
+		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$msg" "" "" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO" || json_error "$msg"
 		return 1
 	fi
-	rm -f "$tmp_bin"
+	rm -rf "$work_dir"
 
-	local new_ver
+	clear_last_error
+	log_msg "downloaded core (${EFF_GH_REPO}@${GH_REL_TAG} via ${GH_REL_SOURCE}) -> $target_bin [$STAGE_CORE_VER]"
+
+	if [ "$restart_flag" = "1" ] && pgrep -f "$RUNTIME_DIR/config.yaml" >/dev/null 2>&1; then
+		[ "$async_mode" = "1" ] && write_core_dl_status "running" "restarting" 1 "" "" "$STAGE_CORE_VER" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO"
+		if /etc/init.d/prism restart >/dev/null 2>&1; then
+			restarted=1
+		fi
+	fi
+
 	new_ver="$(printf '%s\n' "$STAGE_CORE_VER" | awk '{print $3}')"
-	[ -n "$new_ver" ] || new_ver="installed"
+	[ -n "$new_ver" ] || new_ver="$GH_REL_TAG"
+	bin_bytes="$(file_size_bytes "$target_bin")"
+
+	if [ "$async_mode" = "1" ]; then
+		write_core_dl_status "done" "done" 1 "" "$new_ver" "$STAGE_CORE_VER" "$target_bin" "$bin_bytes" "$restarted" "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO"
+		return 0
+	fi
+
 	json_init
 	json_add_boolean ok 1
 	json_add_string path "$target_bin"
 	json_add_string version "$new_ver"
 	json_add_string full_version "$STAGE_CORE_VER"
-	json_add_int bytes "$(file_size_bytes "$target_bin")"
+	json_add_int bytes "$bin_bytes"
+	json_add_boolean restarted "$restarted"
+	json_add_string remote_version "$GH_REL_TAG"
+	json_add_string repo "$EFF_GH_REPO"
+	json_add_string source "$GH_REL_SOURCE"
 	json_dump
 	echo ""
 	return 0
+}
+
+cmd_download_core() {
+	run_core_download_pipeline "${1:-0}" "${2:-}" "${3:-}" "${4:-}" 0
+}
+
+cmd_download_core_worker() {
+	mkdir -p "$RUNTIME_DIR"
+	printf '%s\n' "$$" > "$CORE_DL_PID_FILE"
+	trap 'rm -f "$CORE_DL_PID_FILE" "$CORE_DL_TMP_REF"' EXIT INT TERM
+	run_core_download_pipeline "${1:-0}" "${2:-}" "${3:-}" "${4:-}" 1
+}
+
+cmd_download_core_start() {
+	load_uci_cfg
+	mkdir -p "$RUNTIME_DIR"
+	local restart_flag="${1:-0}" repo_arg="${2:-}" chan_arg="${3:-}" proxy_arg="${4:-}"
+	local target_bin="" old_pid=""
+
+	if [ -f "$CORE_DL_PID_FILE" ]; then
+		old_pid="$(cat "$CORE_DL_PID_FILE" 2>/dev/null || true)"
+		if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+			json_init
+			json_add_boolean ok 1
+			json_add_boolean started 0
+			json_add_string state "running"
+			json_dump
+			echo ""
+			return 0
+		fi
+		rm -f "$CORE_DL_PID_FILE"
+	fi
+
+	if ! target_bin="$(safe_core_target_path "$CFG_CORE_PATH")"; then
+		json_error "invalid core_path '$CFG_CORE_PATH'"
+		return 1
+	fi
+	if ! parse_gh_overrides "$repo_arg" "$chan_arg" "$proxy_arg"; then
+		json_error "$GH_OVERRIDE_ERR"
+		return 1
+	fi
+
+	write_core_dl_status "running" "checking" 1 "" "" "" "$target_bin" 0 0 0 "" "$EFF_GH_REPO"
+	(
+		exec </dev/null >/dev/null 2>&1
+		exec "$0" download-core-worker "$restart_flag" "$repo_arg" "$chan_arg" "$proxy_arg"
+	) &
+	printf '%s\n' "$!" > "$CORE_DL_PID_FILE"
+
+	json_init
+	json_add_boolean ok 1
+	json_add_boolean started 1
+	json_add_string state "running"
+	json_add_string repo "$EFF_GH_REPO"
+	json_dump
+	echo ""
+	return 0
+}
+
+cmd_download_core_status() {
+	mkdir -p "$RUNTIME_DIR"
+	if [ ! -f "$CORE_DL_STATUS_FILE" ]; then
+		json_init
+		json_add_boolean ok 1
+		json_add_string state "idle"
+		json_dump
+		echo ""
+		return 0
+	fi
+
+	local st_state="" st_stage="" st_pid="" tmp_path="" live_bytes=0
+	st_state="$(jsonfilter -i "$CORE_DL_STATUS_FILE" -e '@.state' 2>/dev/null || true)"
+	st_stage="$(jsonfilter -i "$CORE_DL_STATUS_FILE" -e '@.stage' 2>/dev/null || true)"
+
+	if [ "$st_state" = "running" ]; then
+		st_pid="$(cat "$CORE_DL_PID_FILE" 2>/dev/null || true)"
+		if [ -z "$st_pid" ] || ! kill -0 "$st_pid" 2>/dev/null; then
+			rm -f "$CORE_DL_PID_FILE" "$CORE_DL_TMP_REF"
+			write_core_dl_status "error" "failed" 0 "core download worker exited unexpectedly"
+		elif [ "$st_stage" = "downloading" ] && [ -f "$CORE_DL_TMP_REF" ]; then
+			tmp_path="$(cat "$CORE_DL_TMP_REF" 2>/dev/null || true)"
+			if [ -n "$tmp_path" ] && [ -f "$tmp_path" ]; then
+				live_bytes="$(file_size_bytes "$tmp_path")"
+				sed "s/\"downloaded_bytes\":[[:space:]]*[0-9]*/\"downloaded_bytes\": ${live_bytes}/" "$CORE_DL_STATUS_FILE"
+				return 0
+			fi
+		fi
+	fi
+
+	cat "$CORE_DL_STATUS_FILE"
 }
 
 cmd_download_ui() {
@@ -1810,14 +2323,17 @@ case "${1:-status}" in
 	validate-profile) cmd_validate_profile "${2:-}" ;;
 	update-chnroute) cmd_update_chnroute ;;
 	update-geodata) cmd_update_geodata ;;
-	check-update) cmd_check_update ;;
-	download-core) cmd_download_core ;;
+	check-update) cmd_check_update "${2:-}" "${3:-}" "${4:-}" ;;
+	download-core) cmd_download_core "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
+	download-core-start) cmd_download_core_start "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
+	download-core-worker) cmd_download_core_worker "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
+	download-core-status) cmd_download_core_status ;;
 	install-core) cmd_install_core "${2:-}" "${3:-}" "${4:-0}" ;;
 	download-ui) cmd_download_ui ;;
 	diag) cmd_diag ;;
 	status) cmd_status ;;
 	*)
-		echo "Usage: $0 {status|prepare|sync-cron|post-up|fw-reload|down|flush-mem|resolve-core|update-sub|apply-profile|validate-profile|update-chnroute|update-geodata|check-update|download-core|install-core|download-ui|clear-logs|diag}" >&2
+		echo "Usage: $0 {status|prepare|sync-cron|post-up|fw-reload|down|flush-mem|resolve-core|update-sub|apply-profile|validate-profile|update-chnroute|update-geodata|check-update|download-core|download-core-start|download-core-status|install-core|download-ui|clear-logs|diag}" >&2
 		exit 2
 		;;
 esac

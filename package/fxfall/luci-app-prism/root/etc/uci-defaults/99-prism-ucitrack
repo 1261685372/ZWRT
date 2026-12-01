@@ -5,5 +5,17 @@ add ucitrack prism
 set ucitrack.@prism[-1].init=prism
 commit ucitrack
 EOF
+
+cur_repo="$(uci -q get prism.config.github_repo 2>/dev/null || true)"
+if [ -z "$cur_repo" ] || [ "$cur_repo" = "MetaCubeX/mihomo" ]; then
+	uci -q set prism.config.github_repo='v62p7w24s9-pixel/mihomo-zte'
+	uci -q commit prism
+fi
+cur_mode="$(uci -q get prism.config.core_mode 2>/dev/null || true)"
+if [ -z "$cur_mode" ]; then
+	uci -q set prism.config.core_mode='github'
+	uci -q commit prism
+fi
+
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/*
 exit 0

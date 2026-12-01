@@ -12,6 +12,7 @@
 					"get_profile",
 					"validate_profile",
 					"check_update",
+					"download_core_status",
 					"logs",
 					"diag"
 				]
@@ -30,6 +31,7 @@
 					"save_profile",
 					"apply_staged_profile",
 					"download_core",
+					"download_core_start",
 					"install_core"
 				]
 			},
