@@ -3,8 +3,9 @@
 'require fs';
 'require ui';
 
-var CSS_ID = 'zpon-stylesheet-v3';
-var CSS_HREF = L.resource('zte-pon/zte-pon.css');
+var CSS_ID = 'zpon-stylesheet-v3-r8';
+var CSS_HREF = L.resource('zte-pon/zte-pon.css') + '?v=3.0.0-8';
+var BIND_REQ_PATH = '/tmp/.zte-pon-bind.req';
 
 function ensureCss() {
 	if (typeof document === 'undefined' || document.getElementById(CSS_ID))
@@ -58,6 +59,90 @@ function execMgrJson(cmd, fallback) {
 			return fallback;
 		throw err;
 	});
+}
+
+function serializeBindReq(params) {
+	var src = (params && typeof params === 'object') ? params : {};
+	var lines = [];
+	Object.keys(src).forEach(function(key) {
+		if (!/^[a-z0-9_]+$/.test(key))
+			return;
+		var raw = src[key];
+		if (raw === null || raw === undefined)
+			return;
+		var val;
+		if (typeof raw === 'boolean')
+			val = raw ? '1' : '0';
+		else if (Array.isArray(raw))
+			val = raw.join(' ');
+		else
+			val = String(raw);
+		val = val.replace(/[\r\n]+/g, '');
+		lines.push(key + '=' + val);
+	});
+	return lines.join('\n') + '\n';
+}
+
+function fetchBindContext(fallback) {
+	if (arguments.length >= 1)
+		return execMgrJson('bind-context', fallback);
+	return execMgrJson('bind-context', {
+		ok: false,
+		pon_dev: 'pon',
+		iptv_installed: false,
+		dsa_reserved_vids: [],
+		max_l2_bridges: 4,
+		br_lan_section: '',
+		br_lan_ports: [],
+		pulled_ports: [],
+		managed_bridges: [],
+		lan_pool: [],
+		wan: {
+			exists: false,
+			auto: true,
+			device: '',
+			proto: '',
+			username: '',
+			has_password: false,
+			wan6_bound: false
+		},
+		iptv: {
+			installed: false,
+			enabled: false,
+			mode: '',
+			wan_dev: '',
+			vlan_id: '',
+			mcast_vlan: '',
+			br_iptv_ports: []
+		}
+	});
+}
+
+function execBindAction(subcmd, params) {
+	var payload = serializeBindReq(params);
+	return fs.write(BIND_REQ_PATH, payload, 384).then(function() {
+		return execMgrJson(subcmd);
+	}).catch(function(err) {
+		return fs.remove(BIND_REQ_PATH).catch(function() {}).then(function() {
+			throw err;
+		});
+	});
+}
+
+function bindWan(params) {
+	return execBindAction('bind-wan', params);
+}
+
+function bindIptv(params) {
+	return execBindAction('bind-iptv', params);
+}
+
+function bindBridge(params) {
+	return execBindAction('bind-bridge', params);
+}
+
+function unbindBridge(params) {
+	return execBindAction('unbind-bridge', params);
 }
 
 function downloadTmpFile(tmpPath, filename) {
@@ -261,6 +346,12 @@ return baseclass.extend({
 	parseJsonSafe: parseJsonSafe,
 	execMgr: execMgr,
 	execMgrJson: execMgrJson,
+	fetchBindContext: fetchBindContext,
+	execBindAction: execBindAction,
+	bindWan: bindWan,
+	bindIptv: bindIptv,
+	bindBridge: bindBridge,
+	unbindBridge: unbindBridge,
 	downloadTmpFile: downloadTmpFile,
 	notify: notify,
 	flagOn: flagOn,

@@ -8,7 +8,8 @@
 			],
 			"uci": [
 				"pon",
-				"network"
+				"network",
+				"zte_iptv"
 			],
 			"ubus": {
 				"file": [
@@ -22,6 +23,9 @@
 			},
 			"file": {
 				"/usr/sbin/zte-pon-mgr status-json": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr bind-context": [
 					"exec"
 				],
 				"/usr/sbin/zte-pon-mgr l2br": [
@@ -66,10 +70,39 @@
 			"ubus": {
 				"file": [
 					"exec",
+					"write",
 					"remove"
 				]
 			},
 			"file": {
+				"/tmp/.zte-pon-bind.req": [
+					"write",
+					"remove"
+				],
+				"/usr/sbin/zte-pon-mgr bind-wan": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr bind-wan *": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr bind-iptv": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr bind-iptv *": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr bind-bridge": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr bind-bridge *": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr unbind-bridge": [
+					"exec"
+				],
+				"/usr/sbin/zte-pon-mgr unbind-bridge *": [
+					"exec"
+				],
 				"/usr/sbin/zte-pon-mgr apply": [
 					"exec"
 				],

@@ -892,4 +892,469 @@ msgid "HW GEM RX / TX"
 msgstr "硬件 GEM 收 / 发"
 
 msgid "No pure-L2 optical bridge active."
-msgstr "当前无活跃的纯二层光口透明网桥。"
+msgstr "当前无活跃的纯二层光口透明网桥（可在上方业务流表点击「桥接到 LAN」一键创建 D-13 硬件线速桥接或单线复用 Trunk）。"
+
+msgid "PUSH_ANI → ANI VID %d"
+msgstr "PUSH_ANI → 取 ANI VID %d"
+
+msgid "UNI is Untagged and ANI is %d (PUSH_ANI): binds %s.%d directly on the 420 driver fastpath."
+msgstr "当前流 UNI 为 Untagged、ANI 为 %d（PUSH_ANI）：按 420 驱动快路径直接绑定 %s.%d。"
+
+msgid "TRANSLATE (UNI %d ↔ ANI %d)"
+msgstr "TRANSLATE (UNI %d ↔ ANI %d)"
+
+msgid "OLT VLAN translation detected (UNI %d ↔ ANI %d): defaults to ANI VID %s.%d for zero-rewrite hardware offload."
+msgstr "检测到 OLT VLAN 转换映射（UNI %d ↔ ANI %d）：默认优先取 ANI VID 建立 %s.%d，命中零改写直通硬件快路径。"
+
+msgid "Standard 802.1Q subinterface %s.%d with automatic NPU hardware offload."
+msgstr "标准 802.1Q 子接口 %s.%d，自动挂载 NPU 硬件加速卸载。"
+
+msgid "Binds 802.1Q subinterface %s.%d based on UNI VID."
+msgstr "按 UNI VID 建立 %s.%d 802.1Q 子接口。"
+
+msgid "Untagged → %s"
+msgstr "双侧 Untagged → 裸 %s"
+
+msgid "Both UNI and ANI are Untagged: WAN binds directly to the bare %s netdev without an 802.1Q tag."
+msgstr "UNI 与 ANI 均为 Untagged：WAN 拨号直接绑定裸光口设备 %s（无需建 802.1Q 子接口）。"
+
+msgid "Bound WAN (%s)"
+msgstr "已绑 WAN (%s)"
+
+msgid "IPTV Service VLAN"
+msgstr "IPTV 业务 VLAN"
+
+msgid "IPTV Multicast VLAN"
+msgstr "IPTV 组播 VLAN"
+
+msgid "Untagged"
+msgstr "直出"
+
+msgid "D-13 Bridge (%s %s)"
+msgstr "D-13 桥接 (%s %s)"
+
+msgid "D-13 Bridge (%s)"
+msgstr "D-13 桥接 (%s)"
+
+msgid "Current Binding"
+msgstr "当前占用"
+
+msgid "Quick Bind / Actions"
+msgstr "快捷绑定 / 操作"
+
+msgid "Unbound"
+msgstr "未绑定"
+
+msgid "VLAN %d conflicts with reserved internal switch S-VLANs (%s)."
+msgstr "VLAN %d 与内置交换机保留 S-VLAN (%s) 冲突。"
+
+msgid "Modify WAN"
+msgstr "修改 WAN"
+
+msgid "Bind WAN"
+msgstr "WAN 拨号"
+
+msgid "Package luci-app-zte-iptv is not installed."
+msgstr "未安装 luci-app-zte-iptv 软件包。"
+
+msgid "Bind IPTV"
+msgstr "设为 IPTV 业务"
+
+msgid "IPTV binding requires a tagged 802.1Q VLAN ID (1–4094); untagged bare PON cannot be used as an IPTV VLAN."
+msgstr "IPTV 绑定要求 1–4094 数值型 802.1Q VLAN ID，双侧 Untagged 裸光口不可设为 IPTV VLAN。"
+
+msgid "IPTV Service ✓"
+msgstr "IPTV 业务 ✓"
+
+msgid "D-13 optical L2 bridge requires a numerical VLAN ID (1–4094) to build %s.<VID>."
+msgstr "D-13 纯二层光桥接需要 1–4094 数值型 VLAN ID 以建立 %s.<VID> 子接口。"
+
+msgid "Bridge to LAN"
+msgstr "桥接到 LAN"
+
+msgid "Configure Bridge"
+msgstr "配置光桥接"
+
+msgid "Bind IPTV Multicast"
+msgstr "设为 IPTV 组播"
+
+msgid "Multicast flow has no valid numerical ANI/UNI VLAN ID (1–4094)."
+msgstr "该组播流无有效的 1–4094 数值型 ANI/UNI VLAN ID。"
+
+msgid "Multicast VLAN %d ✓"
+msgstr "组播 VLAN %d ✓"
+
+msgid "Active OLT-pushed datapath mappings (%d entries) · One-click WAN, IPTV & D-13 bridge binding"
+msgstr "当前已生效的 OLT 业务流映射（共 %d 条）· 点击右侧按钮一键绑定 WAN、IPTV 与 D-13 光桥接"
+
+msgid "VID Derivation Rule (420 Driver): PASS uses %s.<VID>; PUSH_ANI (e.g. multicast UNI=Untagged, ANI=1) uses %s.<ANI_VID>; TRANSLATE defaults to %s.<ANI_VID> for zero-rewrite hardware offload; dual-side Untagged binds bare %s for WAN."
+msgstr "接口推导规则（对齐 420 驱动）：PASS 直接取 %s.<VID>；PUSH_ANI（如组播 UNI=Untagged, ANI=1）自动取 %s.<ANI_VID>；TRANSLATE 默认优先取 %s.<ANI_VID> 走驱动零改写直通快路径；双侧 Untagged 直接用裸 %s 绑 WAN。"
+
+msgid "Actions"
+msgstr "操作"
+
+msgid "Pending O5 / Traffic"
+msgstr "等待 O5 / 流量激活"
+
+msgid "Unbind & Restore"
+msgstr "解绑归还"
+
+msgid "External"
+msgstr "外部手动"
+
+msgid "Zero-CPU PPU wire-speed bridging for PPPoE, IPv4, IPv6, IPTV & VLAN trunks · br-lan management ports: %s"
+msgstr "PPU 微码零 CPU 线速转发 PPPoE、IPv4、IPv6、IPTV 与单线复用 VLAN Trunk · 当前 br-lan 管理口池: %s"
+
+msgid "e.g. 0755xxxxxxxx@163.gd"
+msgstr "例如 0755xxxxxxxx@163.gd"
+
+msgid "Leave blank to keep existing password"
+msgstr "留空则保留原已存密码"
+
+msgid "Enter PPPoE password"
+msgstr "输入宽带拨号密码"
+
+msgid "PPPoE Username"
+msgstr "宽带账号"
+
+msgid "PPPoE Password"
+msgstr "宽带密码"
+
+msgid "An existing PPPoE password is saved in network.wan; leave blank to preserve it."
+msgstr "当前 network.wan 已保存宽带密码，留空可无损保留原密码。"
+
+msgid "PPPoE Dial-up (Hardware Offloaded Router Mode)"
+msgstr "PPPoE 宽带拨号（光猫路由模式硬件加速）"
+
+msgid "DHCP / IPoE Automatic Address"
+msgstr "DHCP / IPoE 自动获取地址"
+
+msgid "Conflict protection: %s is currently occupied. Check automatic unbind above before saving."
+msgstr "冲突保护：%s 当前已被占用，请先勾选上方自动解除冲突后再保存。"
+
+msgid "Please enter the PPPoE username."
+msgstr "请填写 PPPoE 宽带账号。"
+
+msgid "Please enter the PPPoE password."
+msgstr "请填写 PPPoE 宽带密码。"
+
+msgid "Applying..."
+msgstr "正在应用..."
+
+msgid "WAN (%s) bound to %s and reloaded."
+msgstr "已将 WAN (%s) 绑定至 %s 并完成平滑重载。"
+
+msgid "Restored ports to br-lan: %s."
+msgstr "已自动归还端口至 br-lan：%s。"
+
+msgid "Save & Reload WAN"
+msgstr "保存并重载 WAN"
+
+msgid "Hardware Reserved S-VLAN Blocked:"
+msgstr "硬件保留 S-VLAN 冲突拦截："
+
+msgid "VLAN %d belongs to internal switch reserved channels (%s) and cannot be bound as WAN."
+msgstr "VLAN %d 属于内置交换机硬件保留通道 (%s)，禁止绑定为三层 WAN。"
+
+msgid "L2 Bridge (%s)"
+msgstr "纯二层网桥 (%s)"
+
+msgid "IPTV Service"
+msgstr "IPTV 专网业务"
+
+msgid "L2 / IPTV Binding Conflict Detected:"
+msgstr "检测到二层桥接 / IPTV 专网占用冲突："
+
+msgid "Interface %s is currently occupied by %s. L2 bridges and L3 WAN cannot share the same VLAN subinterface."
+msgstr "接口 %s 当前已被 %s 占用。禁止纯二层网桥与三层 WAN 同时混绑同一 VLAN 子接口。"
+
+msgid "Automatically unbind conflicting bridge / disable conflicting IPTV before binding WAN"
+msgstr "先自动解绑冲突网桥 / 停用冲突 IPTV，再切换为三层 WAN 拨号"
+
+msgid "OLT VLAN Translation: UNI %d ↔ ANI %d"
+msgstr "OLT VLAN 转换映射：UNI %d ↔ ANI %d"
+
+msgid "Defaults to ANI VID (%s) so packets hit the 420 driver zero-rewrite hardware offload path."
+msgstr "默认优先取 ANI VID (%s)，使报文命中 420 驱动零改写直通硬件加速路径。"
+
+msgid "<keep existing>"
+msgstr "<保留原密码>"
+
+msgid "<required>"
+msgstr "<必填>"
+
+msgid "Quick Bind WAN Interface"
+msgstr "快捷绑定 WAN 上网接口"
+
+msgid "Based on OLT flow GEM %s · Background 5s polling will not interrupt this dialog"
+msgstr "基于 OLT 业务流 GEM %s · 后台 5 秒自动轮询不会打断当前输入"
+
+msgid "Derived Device: %s"
+msgstr "自动推导设备：%s"
+
+msgid "Target PON Device"
+msgstr "绑定物理/VLAN 口"
+
+msgid "Protocol (proto)"
+msgstr "接入协议 (proto)"
+
+msgid "IPv6 Companion"
+msgstr "IPv6 联动"
+
+msgid "Bind wan6 (DHCPv6 client on @wan)"
+msgstr "同步绑定 wan6 (基于 @wan 的 DHCPv6 客户端)"
+
+msgid "Lossless update: only updates network.wan / wan6 while preserving custom firewall rules, mwan3, Prism, and NPU-SQM."
+msgstr "无损保护：仅原地增量更新 network.wan / wan6，完整保留自定义防火墙规则、mwan3、Prism 及 NPU-SQM 配置。"
+
+msgid "Controlled Backend Action Preview:"
+msgstr "受控后端子命令预览："
+
+msgid "Executes ubus call network reload after commit"
+msgstr "提交后自动执行 ubus call network reload"
+
+msgid "Target UCI Fields"
+msgstr "写入目标配置"
+
+msgid "Companion Multicast"
+msgstr "关联组播流"
+
+msgid "Also set detected multicast flow as mcast_vlan=%d"
+msgstr "顺便将同表检测到的组播流写入 mcast_vlan=%d"
+
+msgid "Saving..."
+msgstr "正在写入..."
+
+msgid "Parameters written to /etc/config/zte_iptv"
+msgstr "参数已成功写入 /etc/config/zte_iptv"
+
+msgid "Current prefilled config: %s"
+msgstr "当前预填配置：%s"
+
+msgid "Next step: open Network → ZTE IPTV to choose the topology mode, configure Option 60 / DHCP authentication if required, and click Save & Apply."
+msgstr "下一步：请前往「网络 → IPTV 专网」选择拓扑模式、按需完善 Option 60 / DHCP 鉴权参数并点击保存应用。"
+
+msgid "Stay on Current Page"
+msgstr "留在当前页继续绑定"
+
+msgid "Open ZTE IPTV Settings →"
+msgstr "前往 IPTV 专网页面完善鉴权并应用 →"
+
+msgid "Write IPTV Config"
+msgstr "写入 IPTV 配置"
+
+msgid "Pre-fills UCI parameters without disrupting active links"
+msgstr "仅预填 UCI 参数，不立即重载中断当前网络"
+
+msgid "primary WAN"
+msgstr "主 WAN 接口"
+
+msgid "Occupancy Notice:"
+msgstr "占用提示："
+
+msgid "%s is currently used by %s. Pre-filling UCI parameters will not drop traffic now, but please resolve conflicts before enabling IPTV."
+msgstr "%s 当前正被 %s 使用。预填 UCI 参数不会立即断网，但在正式启用 IPTV 前请先解除冲突。"
+
+msgid "Uses ANI VID %d so zte-iptv-ctl binds %s.%d on the zero-rewrite path."
+msgstr "默认取 ANI VID %d，以便 zte-iptv-ctl 绑定 %s.%d 命中零改写快路径。"
+
+msgid "Bind IPTV Multicast VLAN"
+msgstr "一键带参设为 IPTV 组播 VLAN (mcast_vlan)"
+
+msgid "Bind IPTV Service VLAN"
+msgstr "一键带参设为 IPTV 业务 VLAN (vlan_id)"
+
+msgid "One-click parameter handoff to luci-app-zte-iptv without duplicating DHCP Option 60 forms"
+msgstr "轻量一键带参移交 luci-app-zte-iptv，不在光口页重复维护 Option 60 鉴权表单"
+
+msgid "Extracted Numerical VID: %d"
+msgstr "自动提取数值 VID：%d"
+
+msgid "LAN Trunk VID"
+msgstr "LAN 侧 Trunk VID"
+
+msgid "802.1Q VLAN tag emitted on selected LAN port(s) (<port>.<LAN_VID>); defaults to %d while keeping untagged br-lan intact."
+msgstr "在所选物理 LAN 口上建立 <port>.<LAN_VID> 显式 802.1Q 子接口（默认 %d），同时完整保留原网口在 br-lan 中的管理访问。"
+
+msgid "Batch Trunk VLANs"
+msgstr "单线复用附加 VLAN"
+
+msgid "→ LAN VID:"
+msgstr "→ LAN VID:"
+
+msgid "Creates an independent hardware-offloaded br-pon-<VID> per checked VLAN on the same Trunk cable (single-wire multi-service #15)."
+msgstr "为每条勾选的单播 VLAN 各自生成独立的硬件加速网桥 br-pon-<VID>，一根网线同时透传多路业务（单线复用 #15）。"
+
+msgid "Mode A: Untagged Direct — Standard Optical Bridge (Downstream router dials PPPoE without VLAN)"
+msgstr "模式 A：Untagged 直出 — 标准光猫桥接（下级路由器 WAN 口免设 VLAN 直接拨号）"
+
+msgid "Mode B: Tagged Trunk — Single-Wire Multi-Service (Downstream router tags VLANs; keeps br-lan)"
+msgstr "模式 B：Tagged 透传 (Trunk) — 单线复用（保留 br-lan 管理口，下级主路由按 VLAN 接管宽带+IPTV）"
+
+msgid "Multicast Stream"
+msgstr "关联组播硬件流"
+
+msgid "Join multicast %s.%d into %s (sets learning=0 & unicast_flood=0)"
+msgstr "将组播 %s.%d 并入 %s（自动设 learning=0 与 unicast_flood=0）"
+
+msgid "Multicast %s.%d is already attached to %s."
+msgstr "组播子接口 %s.%d 已挂载至 %s。"
+
+msgid "Please resolve the configuration errors above before submitting."
+msgstr "请先修正上方配置冲突或错误后再提交。"
+
+msgid "Creating..."
+msgstr "正在生成..."
+
+msgid "Created D-13 optical L2 bridge: %s."
+msgstr "已创建 D-13 纯二层光桥接：%s。"
+
+msgid "Apply D-13 Bridge"
+msgstr "生成 D-13 硬件光桥接"
+
+msgid "Occupied by br-iptv"
+msgstr "已被 br-iptv 占用"
+
+msgid "Occupied by %s"
+msgstr "已被 %s 占用"
+
+msgid "Used as Ethernet WAN"
+msgstr "已作以太网 WAN"
+
+msgid "Has Trunk %s"
+msgstr "已挂 Trunk %s"
+
+msgid "Untagged in %s"
+msgstr "已在 %s 直出"
+
+msgid "LAN Trunk VID must be an integer between 1 and 4094."
+msgstr "LAN 侧 Trunk VID 必须是 1~4094 的有效整数。"
+
+msgid "LAN Trunk VID %d conflicts with reserved internal switch S-VLANs (%s)."
+msgstr "LAN 侧 Trunk VID %d 与内置交换机保留 S-VLAN (%s) 冲突。"
+
+msgid "Extra VLAN %d has an invalid LAN Trunk VID (1–4094)."
+msgstr "附加 VLAN %d 的 LAN 侧 Trunk VID 无效（需在 1–4094 之间）。"
+
+msgid "Extra LAN Trunk VID %d conflicts with reserved switch S-VLANs."
+msgstr "附加 LAN Trunk VID %d 与内置交换机保留 S-VLAN 冲突。"
+
+msgid "Duplicate LAN Trunk VID (%d) across bridged flows; each VLAN needs a distinct LAN VID."
+msgstr "单线复用存在重复的 LAN 侧 VLAN ID (%d)，不同业务流需设置不同的 LAN VID。"
+
+msgid "Subinterface %s.%d is already occupied by %s."
+msgstr "子接口 %s.%d 已被 %s 占用。"
+
+msgid "VLAN %d conflicts with reserved switch S-VLANs."
+msgstr "VLAN %d 与内置交换机保留 S-VLAN 冲突。"
+
+msgid "Exceeds the hardware limit of %d concurrent D-13 optical bridges (%d requested)."
+msgstr "超出最多 %d 个并发 D-13 硬件光桥接上限（本次共需 %d 个）。"
+
+msgid "Please select at least 1 physical LAN port."
+msgstr "请至少选择 1 个物理 LAN 端口。"
+
+msgid "Anti-lockout guard: br-lan must retain at least 1 physical management port."
+msgstr "防锁死保护：br-lan 必须至少保留 1 个物理管理口。"
+
+msgid "%s is currently active on network.wan; check disable WAN above to switch to L2 bridge."
+msgstr "%s 当前正在本机 network.wan 生效，请先勾选上方停用本机 WAN 后再切换为光桥接。"
+
+msgid "In br-lan"
+msgstr "当前在 br-lan"
+
+msgid "In %s"
+msgstr "当前在 %s"
+
+msgid "Idle"
+msgstr "空闲"
+
+msgid "Down"
+msgstr "未连"
+
+msgid "Selected port(s) are pulled from br-lan; remaining br-lan management ports: "
+msgstr "将从 br-lan 平滑抽离所选物理口，操作后 br-lan 剩余管理口："
+
+msgid "0 (blocked by anti-lockout guard!)"
+msgstr "0 个（已触发防锁死强校验拦截！）"
+
+msgid "Tagged Trunk mode keeps physical port(s) inside br-lan for management while creating explicit <port>.<LAN_VID> 802.1Q devices."
+msgstr "Tagged 单线复用模式不从 br-lan 抽离物理网口（保留 Untagged 管理访问），仅新建显式 <port>.<LAN_VID> 802.1Q 子接口入桥。"
+
+msgid "VLAN %d conflicts with reserved internal switch channels (%s)."
+msgstr "VLAN %d 与内置交换机保留通道 (%s) 冲突。"
+
+msgid "Bridge Instance Limit Reached:"
+msgstr "透明桥硬件实例上限拦截："
+
+msgid "Up to %d concurrent D-13 hardware bridges are supported (%d requested). Unbind an unused bridge first."
+msgstr "最多同时支持 %d 个 D-13 硬件加速网桥（本次操作后将达 %d 个），请先解绑不再使用的网桥。"
+
+msgid "Anti-Lockout Protection Triggered:"
+msgstr "防锁死强校验已拦截："
+
+msgid "Cannot pull the last physical management port out of br-lan! Leave at least 1 LAN port unselected."
+msgstr "禁止抽空最后一个物理管理口！br-lan 至少必须保留 1 个物理 LAN 口（请取消勾选至少 1 个端口）。"
+
+msgid "VLAN / Trunk Conflict:"
+msgstr "VLAN / 单线复用冲突："
+
+msgid "L3 WAN Mutual Exclusion:"
+msgstr "三层 WAN 互斥保护："
+
+msgid "%s is currently active on this device's network.wan. Disable local WAN to hand PPPoE over to a downstream router."
+msgstr "%s 当前绑定在本机 network.wan 上。切换给下级路由器桥接拨号需先停用本机 WAN。"
+
+msgid "Disable local network.wan (auto=0) before activating pure-L2 bridge"
+msgstr "同步停用本机 network.wan (auto=0)，改为纯光猫桥接由下级路由器拨号"
+
+msgid "<none>"
+msgstr "<未选>"
+
+msgid "Bridges ANI subinterface %s for D-13 PPU PC 607 wire-speed forwarding."
+msgstr "桥接 ANI 子接口 %s，命中 D-13 PPU PC 607 硬件线速透明转发。"
+
+msgid "Configure D-13 Optical L2 Bridge / Trunk"
+msgstr "一键配置 D-13 纯二层光桥接 / 单线复用"
+
+msgid "PPU PC 607 zero-CPU wire-speed bridge for PPPoE, IPv4, IPv6 & single-wire VLAN Trunk (max %d bridges)"
+msgstr "命中 PPU PC 607 微码零 CPU 线速桥接 PPPoE / IPv4 / IPv6 / 单线复用 Trunk（最多 %d 个并发网桥）"
+
+msgid "Primary Flow: %s → %s"
+msgstr "主桥接流：%s → %s"
+
+msgid "SPA_ONU_MAC Excluded · Downstream MAC Clone Ready"
+msgstr "自动排除 SPA_ONU_MAC · 支持下级路由克隆光猫 MAC"
+
+msgid "LAN Encapsulation"
+msgstr "电口封装模式"
+
+msgid "Physical LAN Ports"
+msgstr "目标物理 LAN 口"
+
+msgid "Active bridges appear immediately in the D-13 card below"
+msgstr "创建后将立即显示在正下方「纯二层光猫透明桥硬件加速 (D-13)」卡片中"
+
+msgid "Unbinding..."
+msgstr "正在解绑..."
+
+msgid "Unbound optical L2 bridge %s."
+msgstr "已解绑纯二层光口透明桥 %s。"
+
+msgid "Unbind D-13 Optical Bridge"
+msgstr "确认解绑 D-13 光口透明桥"
+
+msgid "Remove pure-L2 transparent bridge %s and reconcile physical LAN port assignments"
+msgstr "移除纯二层透明桥 %s 并自动校验归还物理 LAN 口"
+
+msgid "Target Bridge: %s (VLAN %d)"
+msgstr "目标网桥：%s (VLAN %d)"
+
+msgid "Tagged Trunk subinterface(s) (%s) will be removed cleanly while physical LAN ports remain attached to br-lan."
+msgstr "单线复用 Tagged 子接口 (%s) 将被清理移除，物理 LAN 口保持留在 br-lan 中不断联。"
+
+msgid "Pulled physical LAN port(s) (%s) will be losslessly restored back to br-lan with original VLAN port suffixes preserved."
+msgstr "原被抽离的物理 LAN 口 (%s) 将无损归还回 br-lan，并自动保留原 :u* / :t 端口后缀。"
+
+msgid "Executes ubus call network reload after cleanup"
+msgstr "清理后自动执行 ubus call network reload"
