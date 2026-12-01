@@ -1,9 +1,9 @@
-name: Auto-Close Resolved Issues (2-Day Feedback Window)
+name: Auto-Close Resolved Issues (24h Feedback Window)
 
 on:
   schedule:
-    # Check every 4 hours for issues awaiting feedback beyond 48 hours
-    - cron: '0 */4 * * *'
+    # Check every 2 hours for issues awaiting feedback beyond 24 hours
+    - cron: '0 */2 * * *'
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -52,12 +52,12 @@ jobs:
               if (err.status !== 404) throw err;
             }
 
-      - name: Auto-close awaiting-feedback issues after 2 days
+      - name: Auto-close awaiting-feedback issues after 24 hours
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         uses: actions/github-script@v7
         with:
           script: |
-            const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
+            const ONE_DAY_MS = 24 * 60 * 60 * 1000;
             const now = Date.now();
             const ownerLower = context.repo.owner.toLowerCase();
 
@@ -121,15 +121,15 @@ jobs:
               const refTime = Math.max(labeledAt, lastCommentAt, Date.parse(issue.created_at));
               const ageHours = (now - refTime) / (60 * 60 * 1000);
 
-              core.info(`Issue #${issue.number}: idle ${ageHours.toFixed(1)}h (threshold 48.0h)`);
-              if (now - refTime < TWO_DAYS_MS) continue;
+              core.info(`Issue #${issue.number}: idle ${ageHours.toFixed(1)}h (threshold 24.0h)`);
+              if (now - refTime < ONE_DAY_MS) continue;
 
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: issue.number,
                 body: [
-                  '本 Issue 对应修复已合入主线并等待反馈超过 2 天，期间未收到进一步复现或异常反馈，现自动标记为已解决并关闭。',
+                  '本 Issue 对应修复已合入主线并等待反馈超过 24 小时，期间未收到进一步复现或异常反馈，现自动标记为已解决并关闭。',
                   '',
                   '如后续实机验证仍有问题，欢迎随时在此回复并附日志，我们会重新打开跟进。',
                 ].join('\n'),
