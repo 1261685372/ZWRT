@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-prism
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=8
+PKG_RELEASE:=9
 PKG_LICENSE:=MIT
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
@@ -56,6 +56,13 @@ define Package/luci-app-prism/install
 
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/firewall
 	$(INSTALL_DATA) ./root/etc/hotplug.d/firewall/95-prism $(1)/etc/hotplug.d/firewall/95-prism
+
+	$(INSTALL_DIR) $(1)/usr/share/nftables.d/chain-pre/input
+	$(INSTALL_DIR) $(1)/usr/share/nftables.d/chain-pre/forward
+	$(INSTALL_DIR) $(1)/usr/share/nftables.d/chain-pre/output
+	$(LN) /var/run/prism/fw4-input.nft $(1)/usr/share/nftables.d/chain-pre/input/95-prism.nft
+	$(LN) /var/run/prism/fw4-forward.nft $(1)/usr/share/nftables.d/chain-pre/forward/95-prism.nft
+	$(LN) /var/run/prism/fw4-output.nft $(1)/usr/share/nftables.d/chain-pre/output/95-prism.nft
 
 	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
 	$(INSTALL_DATA) ./root/lib/upgrade/keep.d/prism $(1)/lib/upgrade/keep.d/prism

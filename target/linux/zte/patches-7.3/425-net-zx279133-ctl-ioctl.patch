@@ -1380,7 +1380,7 @@
  #endif
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -12,6 +12,7 @@
+@@ -13,6 +13,7 @@
  #include <linux/ktime.h>
  #include <linux/rwsem.h>
  #include <linux/zte_nppt_offload.h>
@@ -1388,7 +1388,7 @@
  #include <net/dsa.h>
  #include <net/dsa_zx279133_rtl8372n.h>
  #include "zx279133.h"
-@@ -2504,6 +2505,381 @@
+@@ -2804,6 +2805,381 @@
  }
  EXPORT_SYMBOL_GPL(zte_nppt_native_invlan_set);
  

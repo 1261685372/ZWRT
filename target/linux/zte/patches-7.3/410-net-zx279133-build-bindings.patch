@@ -362,13 +362,15 @@ Subject: [PATCH] net: zte: wire up ZX279133 Kconfig, Makefile and DT bindings
 +...
 --- a/drivers/net/ethernet/zte/Kconfig
 +++ b/drivers/net/ethernet/zte/Kconfig
-@@ -17,4 +17,68 @@
+@@ -17,4 +17,70 @@
  
  source "drivers/net/ethernet/zte/dinghai/Kconfig"
  
 +config ZTE_ZX279133_ETH
 +	tristate "ZTE ZX279133 NPPT Ethernet support"
 +	depends on OF && HAS_IOMEM && HAS_DMA
++	depends on BRIDGE || BRIDGE=n
++	depends on NET_SWITCHDEV
 +	depends on COMMON_CLK_ZX279133
 +	depends on PHY_ZX279133_PON_SERDES
 +	depends on PCS_XPCS

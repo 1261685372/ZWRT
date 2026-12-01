@@ -8,10 +8,11 @@ umask 022
 . /lib/functions.sh
 . /usr/share/libubox/jshn.sh
 
-RUNTIME_DIR="/var/run/prism"
-LOCK_FILE="/var/lock/prism.lock"
-POSTUP_LOCK_FILE="/var/lock/prism-postup.lock"
-APPLIED_STATE_FILE="/var/run/prism/applied.state"
+RUNTIME_DIR="${PRISM_RUNTIME_DIR:-/var/run/prism}"
+LOCK_FILE="${PRISM_LOCK_FILE:-/var/lock/prism.lock}"
+POSTUP_LOCK_FILE="${PRISM_POSTUP_LOCK_FILE:-/var/lock/prism-postup.lock}"
+APPLIED_STATE_FILE="$RUNTIME_DIR/applied.state"
+FW4_NFT_DIR="${PRISM_FW4_NFT_DIR:-/usr/share/nftables.d/chain-pre}"
 MEM_TOOL="/usr/libexec/prism/prism-mem"
 FWMARK_HEX="0x162"
 FWMARK_MASK="0xffffffff"
@@ -459,11 +460,13 @@ sniffer:
 EOF
 	fi
 
+	local dns_listen="0.0.0.0:${CFG_DNS_PORT}"
+	[ "$CFG_IPV6" = "1" ] && dns_listen=":${CFG_DNS_PORT}"
 	cat >> "$out" <<EOF
 dns:
   enable: true
   ipv6: ${bool_v6}
-  listen: 0.0.0.0:${CFG_DNS_PORT}
+  listen: "${dns_listen}"
   enhanced-mode: fake-ip
   fake-ip-range: ${CFG_FAKE4:-198.18.0.0/15}
 EOF
@@ -657,16 +660,62 @@ sync_sub_cron() {
 	return 0
 }
 
-cleanup_fw4_forward_rules() {
-	nft list chain inet fw4 forward >/dev/null 2>&1 || return 0
-	local h
-	for h in $(nft -a list chain inet fw4 forward 2>/dev/null | \
+cleanup_fw4_chain_rules() {
+	local chain="$1" h
+	nft list chain inet fw4 "$chain" >/dev/null 2>&1 || return 0
+	for h in $(nft -a list chain inet fw4 "$chain" 2>/dev/null | \
 		awk '/prism_tun_accept/ { for (i = 1; i <= NF; i++) if ($i == "handle" && (i + 1) <= NF) print $(i + 1) }'); do
 		case "$h" in
 			''|*[!0-9]*) continue ;;
 		esac
-		nft delete rule inet fw4 forward handle "$h" 2>/dev/null || true
+		nft delete rule inet fw4 "$chain" handle "$h" 2>/dev/null || true
 	done
+	return 0
+}
+
+cleanup_fw4_rules() {
+	cleanup_fw4_chain_rules input
+	cleanup_fw4_chain_rules forward
+	cleanup_fw4_chain_rules output
+	return 0
+}
+
+ensure_fw4_include_links() {
+	local chain link target cur
+	for chain in input forward output; do
+		link="${FW4_NFT_DIR}/${chain}/95-prism.nft"
+		target="${RUNTIME_DIR}/fw4-${chain}.nft"
+		if [ -L "$link" ]; then
+			cur="$(readlink "$link" 2>/dev/null || printf '%s' "$target")"
+			[ "$cur" = "$target" ] && continue
+		fi
+		mkdir -p "${FW4_NFT_DIR}/${chain}" 2>/dev/null || true
+		ln -sf "$target" "$link" 2>/dev/null || true
+	done
+	return 0
+}
+
+write_fw4_include_files() {
+	mkdir -p "$RUNTIME_DIR"
+	ensure_fw4_include_links
+	local tmp_in="${RUNTIME_DIR}/fw4-input.nft.tmp.$$"
+	local tmp_fwd="${RUNTIME_DIR}/fw4-forward.nft.tmp.$$"
+	local tmp_out="${RUNTIME_DIR}/fw4-output.nft.tmp.$$"
+	printf 'iifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV" > "$tmp_in" && \
+		mv -f "$tmp_in" "${RUNTIME_DIR}/fw4-input.nft"
+	{
+		printf 'iifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
+		printf 'oifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
+		printf 'iifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
+		printf 'oifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
+	} > "$tmp_fwd" && mv -f "$tmp_fwd" "${RUNTIME_DIR}/fw4-forward.nft"
+	printf 'oifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV" > "$tmp_out" && \
+		mv -f "$tmp_out" "${RUNTIME_DIR}/fw4-output.nft"
+	return 0
+}
+
+remove_fw4_include_files() {
+	rm -f "${RUNTIME_DIR}/fw4-input.nft" "${RUNTIME_DIR}/fw4-forward.nft" "${RUNTIME_DIR}/fw4-output.nft"
 	return 0
 }
 
@@ -782,6 +831,8 @@ build_and_apply_firewall() {
 
 		printf '\tchain raw_prerouting {\n\t\ttype filter hook prerouting priority raw; policy accept;\n'
 		printf '\t\tiifname "%s" counter notrack\n\t}\n' "$CFG_TUN_DEV"
+		printf '\tchain raw_output {\n\t\ttype filter hook output priority raw; policy accept;\n'
+		printf '\t\toifname "%s" counter notrack\n\t}\n' "$CFG_TUN_DEV"
 
 		printf '\tchain prerouting {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n'
 		printf '\t\tiifname != { %s } return\n' "$lan_set"
@@ -813,6 +864,9 @@ build_and_apply_firewall() {
 			printf '\t\tiifname != { %s } return\n' "$lan_set"
 			[ -n "$macs" ] && printf '\t\tether saddr @bypass_mac return\n'
 			[ -n "$lan_ips" ] && printf '\t\tip saddr @bypass_lan4 return\n'
+			if [ "$CFG_IPV6" != "1" ]; then
+				printf '\t\tmeta nfproto != ipv4 return\n'
+			fi
 			printf '\t\tudp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
 			printf '\t\ttcp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
 			printf '\t}\n'
@@ -836,7 +890,17 @@ build_and_apply_firewall() {
 		return 1
 	fi
 
-	cleanup_fw4_forward_rules
+	write_fw4_include_files
+	cleanup_fw4_rules
+	if nft list chain inet fw4 input >/dev/null 2>&1; then
+		if ! nft_err="$(nft -f - 2>&1 <<EOF
+insert rule inet fw4 input iifname "${CFG_TUN_DEV}" accept comment "prism_tun_accept"
+EOF
+)"; then
+			set_last_error "fw4 input inject failed: $(printf '%s' "$nft_err" | head -n 2 | tr '\n' ' ')"
+			return 1
+		fi
+	fi
 	if nft list chain inet fw4 forward >/dev/null 2>&1; then
 		if ! nft_err="$(nft -f - 2>&1 <<EOF
 insert rule inet fw4 forward oifname "${CFG_TUN_DEV}" accept comment "prism_tun_accept"
@@ -846,6 +910,15 @@ insert rule inet fw4 forward iifname "${CFG_TUN_DEV}" tcp flags syn / syn,rst tc
 EOF
 )"; then
 			set_last_error "fw4 forward inject failed: $(printf '%s' "$nft_err" | head -n 2 | tr '\n' ' ')"
+			return 1
+		fi
+	fi
+	if nft list chain inet fw4 output >/dev/null 2>&1; then
+		if ! nft_err="$(nft -f - 2>&1 <<EOF
+insert rule inet fw4 output oifname "${CFG_TUN_DEV}" accept comment "prism_tun_accept"
+EOF
+)"; then
+			set_last_error "fw4 output inject failed: $(printf '%s' "$nft_err" | head -n 2 | tr '\n' ' ')"
 			return 1
 		fi
 	fi
@@ -912,14 +985,15 @@ EOF
 	fi
 
 	clear_last_error
-	log_msg "dataplane active: tun=$CFG_TUN_DEV fw4=ok npu=$CFG_NPU"
+	log_msg "dataplane active: tun=$CFG_TUN_DEV stack=$CFG_TUN_STACK fw4=ok npu=$CFG_NPU"
 	sync_sub_cron auto
 	return 0
 }
 
 teardown_dataplane() {
 	load_uci_cfg
-	cleanup_fw4_forward_rules
+	remove_fw4_include_files
+	cleanup_fw4_rules
 	nft delete table inet prism 2>/dev/null || true
 
 	if [ -f "$APPLIED_STATE_FILE" ]; then
@@ -1616,6 +1690,19 @@ cmd_diag() {
 	else
 		echo '(table inet prism not loaded)'
 	fi
+	printf '\n--- fw4 Prism Rules ---\n'
+	local fc fw_hit=0
+	for fc in input forward output; do
+		if nft list chain inet fw4 "$fc" >/dev/null 2>&1; then
+			printf '[inet fw4 %s]\n' "$fc"
+			nft -a list chain inet fw4 "$fc" 2>&1 | grep 'prism_tun_accept' || echo '  (none)'
+			fw_hit=1
+		fi
+	done
+	[ "$fw_hit" -eq 1 ] || echo '(table inet fw4 not loaded)'
+	local frags=""
+	frags="$(ls -1 "$RUNTIME_DIR"/fw4-*.nft 2>/dev/null | tr '\n' ' ' || true)"
+	printf 'fw4 include fragments: %s\n' "${frags:-(none)}"
 	printf '\n--- NPU TUN Status ---\n'
 	npu_tun_read || echo '(unavailable)'
 	printf '\n--- Runtime Directory (%s) ---\n' "$RUNTIME_DIR"
