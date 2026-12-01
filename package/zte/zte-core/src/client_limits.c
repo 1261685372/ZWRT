@@ -161,14 +161,23 @@ static int apply_client_limit(const uint8_t mac[6], uint64_t up_bps,
 			      uint64_t dn_bps, uint32_t burst_bytes)
 {
 	struct zte_npu_client_req req;
+	bool is_clear = (up_bps == 0ULL && dn_bps == 0ULL);
+	int fd;
+
 	memset(&req, 0, sizeof(req));
 	memcpy(req.mac, mac, 6U);
 	req.burst_bytes = burst_bytes;
 	req.upload_bps = up_bps;
 	req.download_bps = dn_bps;
 
-	int rc = zc_npu_ctl_call(ZTE_NPU_CTL_IOC_SET_CLIENT, &req, true);
-	if (rc == -EOPNOTSUPP && (up_bps != 0ULL || dn_bps != 0ULL)) {
+	fd = zc_npu_ctl_open(true);
+	if (fd < 0) {
+		fprintf(stderr, "client-limits: open failed: %s\n", strerror(-fd));
+		return 1;
+	}
+
+	int rc = zc_npu_ctl_ioctl(fd, ZTE_NPU_CTL_IOC_SET_CLIENT, &req);
+	if (rc == -EOPNOTSUPP && !is_clear) {
 		/*
 		 * Kernels default experimental_mac_limits=false at module load;
 		 * enable only ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED via ioctl (zero
@@ -181,11 +190,12 @@ static int apply_client_limit(const uint8_t mac[6], uint64_t up_bps,
 		fl.flags_mask = ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED;
 		fl.flags_val = ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED;
 
-		if (zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &fl, true) == 0)
-			rc = zc_npu_ctl_call(ZTE_NPU_CTL_IOC_SET_CLIENT, &req, true);
+		if (zc_npu_ctl_ioctl(fd, ZTE_NPU_CTL_IOC_QOS_OP, &fl) == 0)
+			rc = zc_npu_ctl_ioctl(fd, ZTE_NPU_CTL_IOC_SET_CLIENT, &req);
 	}
+	zc_npu_ctl_close(fd);
 
-	if (rc < 0 && rc != -ENOENT) {
+	if (rc < 0 && !(is_clear && rc == -ENOENT)) {
 		fprintf(stderr, "client-limits: set failed: %s\n", strerror(-rc));
 		return 1;
 	}

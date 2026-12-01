@@ -388,7 +388,7 @@ void zc_oaf_catalog_free(struct zc_oaf_catalog *cat)
 	memset(cat, 0, sizeof(*cat));
 }
 
-static void save_catalog_tmpfs(const struct zc_oaf_catalog *cat)
+void zc_oaf_catalog_save_tmpfs(const struct zc_oaf_catalog *cat)
 {
 	char tmp_rel[384], run_rel[384], map_rel[384], json_rel[384];
 	const char *tmp_dir = zc_rel_path("/tmp", tmp_rel, sizeof(tmp_rel));
@@ -614,15 +614,60 @@ struct dns_dom_table {
 	bool oom;
 };
 
+struct oaf_uniq_set {
+	char **keys;
+	size_t count;
+	size_t cap;
+	bool oom;
+};
+
+static void oaf_uniq_free(struct oaf_uniq_set *s)
+{
+	if (!s)
+		return;
+	for (size_t i = 0; i < s->count; i++)
+		free(s->keys[i]);
+	free(s->keys);
+	memset(s, 0, sizeof(*s));
+}
+
+static void oaf_uniq_add(struct oaf_uniq_set *s, const char *key)
+{
+	if (!s || s->oom || !key || !*key)
+		return;
+	for (size_t i = 0; i < s->count; i++) {
+		if (!strcasecmp(s->keys[i], key))
+			return;
+	}
+	if (s->count >= s->cap) {
+		size_t ncap = s->cap ? (s->cap * 2U) : 256U;
+		char **nk = realloc(s->keys, ncap * sizeof(*nk));
+		if (!nk) {
+			s->oom = true;
+			return;
+		}
+		s->keys = nk;
+		s->cap = ncap;
+	}
+	char *dup = strdup(key);
+	if (!dup) {
+		s->oom = true;
+		return;
+	}
+	s->keys[s->count++] = dup;
+}
+
 static void dns_dom_upsert(struct dns_dom_table *dt, const char *pat,
 			   uint8_t tid, bool is_custom)
 {
 	if (!dt || dt->oom || !pat || !*pat)
 		return;
+	if (pat[0] == '*' && pat[1] == '.')
+		pat += 2;
+	else if (pat[0] == '.')
+		pat++;
 	if (strchr(pat, '*') != NULL)
 		return;
-	if (*pat == '.')
-		pat++;
 	if (strchr(pat, '.') == NULL)
 		return;
 	size_t n = strlen(pat);
@@ -675,6 +720,7 @@ static void dns_dom_emit_all(const struct dns_dom_table *dt,
 }
 
 static void emit_domain_rule(struct zc_buf *cmd_out, struct dns_dom_table *dt,
+			     struct oaf_uniq_set *uniq_doms,
 			     const char *pat, uint8_t tid,
 			     bool is_custom, uint8_t cat_id, uint16_t app_id)
 {
@@ -684,9 +730,18 @@ static void emit_domain_rule(struct zc_buf *cmd_out, struct dns_dom_table *dt,
 		      (unsigned int)cat_id,
 		      (unsigned int)app_id);
 	dns_dom_upsert(dt, pat, tid, is_custom);
+	if (uniq_doms) {
+		const char *k = pat;
+		if (k[0] == '*' && k[1] == '.')
+			k += 2;
+		else if (k[0] == '.')
+			k++;
+		oaf_uniq_add(uniq_doms, k);
+	}
 }
 
-static void emit_sig_rule(struct zc_buf *cmd_out, const char *name,
+static void emit_sig_rule(struct zc_buf *cmd_out, struct oaf_uniq_set *uniq_sigs,
+			  const char *name,
 			  uint8_t proto_id, uint16_t sp_lo, uint16_t sp_hi,
 			  uint16_t dp_lo, uint16_t dp_hi,
 			  const char *dict, const char *req, const char *host,
@@ -695,6 +750,7 @@ static void emit_sig_rule(struct zc_buf *cmd_out, const char *name,
 {
 	const char *pstr = (proto_id == 6U) ? "tcp" :
 			   (proto_id == 17U) ? "udp" : "any";
+	const char *eff_name = (name && *name) ? name : "sig";
 	char sp_buf[16], dp_buf[16];
 
 	if (sp_hi == 0U)
@@ -714,7 +770,7 @@ static void emit_sig_rule(struct zc_buf *cmd_out, const char *name,
 			 (unsigned int)dp_lo, (unsigned int)dp_hi);
 
 	zc_buf_printf(cmd_out, "sig add %s %s %s %s %s %s %s %s @%u:%u:%u\n",
-		      (name && *name) ? name : "sig",
+		      eff_name,
 		      pstr, sp_buf, dp_buf,
 		      (dict && *dict) ? dict : "-",
 		      target_id_to_str(tid),
@@ -723,6 +779,8 @@ static void emit_sig_rule(struct zc_buf *cmd_out, const char *name,
 		      is_custom ? 1U : 0U,
 		      (unsigned int)cat_id,
 		      (unsigned int)app_id);
+	if (uniq_sigs)
+		oaf_uniq_add(uniq_sigs, eff_name);
 }
 
 static uint16_t rd_le16(const uint8_t *p)
@@ -749,24 +807,45 @@ static bool oaf_valid_ascii_token(const uint8_t *p, size_t len, size_t min_len)
 	return true;
 }
 
+static bool oaf_valid_req_token(const uint8_t *p, size_t len)
+{
+	if (!oaf_valid_ascii_token(p, len, 1U) || len >= 32U)
+		return false;
+	if (p[0] == '@')
+		return false;
+	if (len == 1U && p[0] == '-')
+		return false;
+	return true;
+}
+
 static bool oaf_valid_domain_bytes(const uint8_t *p, size_t len)
 {
-	size_t non_wild = 0;
+	size_t non_wild_non_dot = 0;
+	size_t body_off = 0;
 
 	if (len < 2U || len >= 64U)
+		return false;
+	if (len >= 2U && p[0] == '*' && p[1] == '.')
+		body_off = 2U;
+	if (body_off >= len || p[body_off] == '.' || p[len - 1U] == '.')
 		return false;
 	for (size_t i = 0; i < len; i++) {
 		uint8_t c = p[i];
 		if (c == '*')
 			continue;
+		if (c == '.') {
+			if (i + 1U < len && p[i + 1U] == '.')
+				return false;
+			continue;
+		}
 		if (!((c >= 'a' && c <= 'z') ||
 		      (c >= 'A' && c <= 'Z') ||
 		      (c >= '0' && c <= '9') ||
-		      c == '.' || c == '-' || c == '_'))
+		      c == '-' || c == '_'))
 			return false;
-		non_wild++;
+		non_wild_non_dot++;
 	}
-	return non_wild >= 2U;
+	return non_wild_non_dot >= 2U;
 }
 
 static bool oaf_valid_utf8_label(const uint8_t *p, size_t len)
@@ -792,6 +871,8 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 			      struct zc_oaf_catalog *cat,
 			      struct zc_buf *cmd_out,
 			      struct dns_dom_table *dt,
+			      struct oaf_uniq_set *uniq_doms,
+			      struct oaf_uniq_set *uniq_sigs,
 			      struct zc_oaf_load_stats *st)
 {
 	char rel[384];
@@ -873,7 +954,7 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 					pat[slen] = '\0';
 					for (uint8_t k = 0; k < slen; k++)
 						pat[k] = (char)tolower((unsigned char)pat[k]);
-					emit_domain_rule(cmd_out, dt, pat, tid, false,
+					emit_domain_rule(cmd_out, dt, uniq_doms, pat, tid, false,
 							 target_id_default_cat(tid), 0U);
 					zc_secure_zero(pat, sizeof(pat));
 					if (cmd_out->oom || (dt && dt->oom)) {
@@ -908,8 +989,8 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 				const uint8_t *p = payload + off + 15U;
 				if (!oaf_valid_ascii_token(p, nl, 1U) ||
 				    (dl > 0U && !oaf_valid_ascii_token(p + nl, dl, 1U)) ||
-				    (rl > 0U && !oaf_valid_ascii_token(p + nl + dl, rl, 1U)) ||
-				    (hl > 0U && !oaf_valid_ascii_token(p + nl + dl + rl, hl, 2U))) {
+				    (rl > 0U && !oaf_valid_req_token(p + nl + dl, rl)) ||
+				    (hl > 0U && (hl >= 32U || !oaf_valid_domain_bytes(p + nl + dl + rl, hl)))) {
 					rc = -EINVAL;
 					break;
 				}
@@ -919,7 +1000,7 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 					memcpy(dict, p, dl); dict[dl] = '\0'; p += dl;
 					memcpy(req,  p, rl); req[rl]  = '\0'; p += rl;
 					memcpy(host, p, hl); host[hl] = '\0';
-					emit_sig_rule(cmd_out, name, pid, sp_lo, sp_hi,
+					emit_sig_rule(cmd_out, uniq_sigs, name, pid, sp_lo, sp_hi,
 						      dp_lo, dp_hi, dict, req, host, tid,
 						      false, target_id_default_cat(tid), 0U);
 					zc_secure_zero(name, sizeof(name));
@@ -978,7 +1059,7 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 					pat[slen] = '\0';
 					for (uint8_t k = 0; k < slen; k++)
 						pat[k] = (char)tolower((unsigned char)pat[k]);
-					emit_domain_rule(cmd_out, dt, pat, tid, false, cat_id, app_id);
+					emit_domain_rule(cmd_out, dt, uniq_doms, pat, tid, false, cat_id, app_id);
 					zc_secure_zero(pat, sizeof(pat));
 					if (cmd_out->oom || (dt && dt->oom)) {
 						rc = -ENOMEM;
@@ -1014,8 +1095,8 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 				const uint8_t *p = payload + off + 18U;
 				if (!oaf_valid_ascii_token(p, nl, 1U) ||
 				    (dl > 0U && !oaf_valid_ascii_token(p + nl, dl, 1U)) ||
-				    (rl > 0U && !oaf_valid_ascii_token(p + nl + dl, rl, 1U)) ||
-				    (hl > 0U && !oaf_valid_ascii_token(p + nl + dl + rl, hl, 2U))) {
+				    (rl > 0U && !oaf_valid_req_token(p + nl + dl, rl)) ||
+				    (hl > 0U && (hl >= 32U || !oaf_valid_domain_bytes(p + nl + dl + rl, hl)))) {
 					rc = -EINVAL;
 					break;
 				}
@@ -1025,7 +1106,7 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 					memcpy(dict, p, dl); dict[dl] = '\0'; p += dl;
 					memcpy(req,  p, rl); req[rl]  = '\0'; p += rl;
 					memcpy(host, p, hl); host[hl] = '\0';
-					emit_sig_rule(cmd_out, name, pid, sp_lo, sp_hi,
+					emit_sig_rule(cmd_out, uniq_sigs, name, pid, sp_lo, sp_hi,
 						      dp_lo, dp_hi, dict, req, host, tid,
 						      false, cat_id, app_id);
 					zc_secure_zero(name, sizeof(name));
@@ -1090,13 +1171,17 @@ static size_t split_port_ranges(const char *spec, uint16_t lo_out[8], uint16_t h
 		hi_out[0] = 0;
 		return 1;
 	}
+	if (strlen(spec) >= sizeof(buf))
+		return 0;
 	snprintf(buf, sizeof(buf), "%s", spec);
-	for (char *tok = strtok_r(buf, ",", &save); tok && n < 8U;
+	for (char *tok = strtok_r(buf, ",", &save); tok;
 	     tok = strtok_r(NULL, ",", &save)) {
 		while (*tok && isspace((unsigned char)*tok))
 			tok++;
 		if (!*tok)
-			continue;
+			return 0;
+		if (n >= 8U)
+			return 0;
 		char *dash = strchr(tok, '-');
 		unsigned long a = 0, b = 0;
 		bool ok;
@@ -1107,16 +1192,11 @@ static size_t split_port_ranges(const char *spec, uint16_t lo_out[8], uint16_t h
 			ok = parse_port_int(tok, &a);
 			b = a;
 		}
-		if (ok && a >= 1UL && b <= 65535UL && b >= a) {
-			lo_out[n] = (uint16_t)a;
-			hi_out[n] = (uint16_t)b;
-			n++;
-		}
-	}
-	if (n == 0) {
-		lo_out[0] = 0;
-		hi_out[0] = 0;
-		return 1;
+		if (!ok || a < 1UL || b > 65535UL || b < a)
+			return 0;
+		lo_out[n] = (uint16_t)a;
+		hi_out[n] = (uint16_t)b;
+		n++;
 	}
 	return n;
 }
@@ -1321,13 +1401,17 @@ static bool normalize_custom_domain(const char *raw, char out[64])
 		return false;
 	while (*raw && isspace((unsigned char)*raw))
 		raw++;
-	while (raw[n] && !isspace((unsigned char)raw[n]) && n < sizeof(tmp) - 1U) {
-		tmp[n] = (char)tolower((unsigned char)raw[n]);
-		n++;
+	size_t rlen = strlen(raw);
+	while (rlen > 0 && isspace((unsigned char)raw[rlen - 1U]))
+		rlen--;
+	if (rlen < 2U || rlen >= sizeof(tmp))
+		return false;
+	for (size_t i = 0; i < rlen; i++) {
+		if (isspace((unsigned char)raw[i]))
+			return false;
+		tmp[n++] = (char)tolower((unsigned char)raw[i]);
 	}
 	tmp[n] = '\0';
-	if (n < 2U)
-		return false;
 	if (strchr(tmp, '.') == NULL && strchr(tmp, '*') == NULL) {
 		if (n + 2U >= 64U)
 			return false;
@@ -1344,21 +1428,30 @@ static bool normalize_custom_sig_host(const char *raw, char out[32])
 	size_t n = 0;
 
 	out[0] = '\0';
-	if (!raw || !*raw || !strcmp(raw, "-"))
+	if (!raw)
 		return true;
 	while (*raw && isspace((unsigned char)*raw))
 		raw++;
-	if (raw[0] == '*' && raw[1] == '.')
+	size_t rlen = strlen(raw);
+	while (rlen > 0 && isspace((unsigned char)raw[rlen - 1U]))
+		rlen--;
+	if (rlen == 0U || (rlen == 1U && raw[0] == '-'))
+		return true;
+	if (rlen >= 2U && raw[0] == '*' && raw[1] == '.') {
 		raw += 2;
-	else if (raw[0] == '.')
+		rlen -= 2;
+	} else if (raw[0] == '.') {
 		raw++;
-	while (raw[n] && !isspace((unsigned char)raw[n]) && n < sizeof(tmp) - 1U) {
-		tmp[n] = (char)tolower((unsigned char)raw[n]);
-		n++;
+		rlen--;
+	}
+	if (rlen == 0U || rlen >= sizeof(tmp))
+		return false;
+	for (size_t i = 0; i < rlen; i++) {
+		if (isspace((unsigned char)raw[i]))
+			return false;
+		tmp[n++] = (char)tolower((unsigned char)raw[i]);
 	}
 	tmp[n] = '\0';
-	if (n == 0U)
-		return true;
 	if (strchr(tmp, '.') == NULL && strchr(tmp, '*') == NULL) {
 		if (n + 2U < 32U)
 			snprintf(out, 32U, "*%.29s*", tmp);
@@ -1395,9 +1488,14 @@ static int parse_custom_oaf_file(const char *custom_path,
 				 struct zc_oaf_catalog *cat,
 				 struct zc_buf *cmd_out,
 				 struct dns_dom_table *dt,
+				 struct oaf_uniq_set *uniq_doms,
+				 struct oaf_uniq_set *uniq_sigs,
 				 struct zc_oaf_load_stats *st)
 {
-	char rel[384], line[1024];
+	char rel[384];
+	char *line = NULL;
+	size_t line_cap = 0;
+	ssize_t gl;
 	FILE *fp = fopen(zc_rel_path(custom_path, rel, sizeof(rel)), "r");
 	uint8_t cur_tid = 4U;
 	uint8_t cur_cat = 4U;
@@ -1405,11 +1503,16 @@ static int parse_custom_oaf_file(const char *custom_path,
 	struct oaf_aid_seq aid_seqs[512];
 	size_t n_aid_seqs = 0;
 	bool cat_oom = false;
+	int parse_err = 0;
 
 	if (!fp)
 		return (errno == ENOENT) ? 0 : -errno;
 
-	while (fgets(line, sizeof(line), fp)) {
+	while ((gl = getline(&line, &line_cap, fp)) >= 0) {
+		if (gl > 65536) {
+			parse_err = -E2BIG;
+			break;
+		}
 		char *p = line;
 		while (*p && isspace((unsigned char)*p))
 			p++;
@@ -1437,8 +1540,13 @@ static int parse_custom_oaf_file(const char *custom_path,
 					*sp++ = '\0';
 					while (*sp && isspace((unsigned char)*sp))
 						sp++;
-					if (*sp)
+					if (*sp && *sp != '#') {
 						explicit_t = sp;
+						char *te = sp;
+						while (*te && !isspace((unsigned char)*te))
+							te++;
+						*te = '\0';
+					}
 				}
 				uint8_t alias_cat = 0, alias_tid = 4U;
 				if (match_cat_alias(c, &alias_cat, &alias_tid)) {
@@ -1455,13 +1563,22 @@ static int parse_custom_oaf_file(const char *custom_path,
 			st->custom_lines++;
 
 		char inline_lbl[64] = "";
-		char *hash = strstr(p, " #");
+		char *hash = NULL;
+		for (char *s = p; *s; s++) {
+			if ((*s == ' ' || *s == '\t') && s[1] == '#') {
+				hash = s;
+				break;
+			}
+		}
 		if (hash) {
 			*hash = '\0';
 			char *cm = hash + 2;
 			while (*cm && isspace((unsigned char)*cm))
 				cm++;
 			utf8_safe_copy(inline_lbl, sizeof(inline_lbl), cm);
+			size_t plen = strlen(p);
+			while (plen > 0 && isspace((unsigned char)p[plen - 1]))
+				p[--plen] = '\0';
 		}
 
 		char *colon_br = strstr(p, ":[");
@@ -1475,6 +1592,9 @@ static int parse_custom_oaf_file(const char *custom_path,
 			char *tail = last_rbr + 1;
 			while (*tail && isspace((unsigned char)*tail))
 				tail++;
+			size_t tlen = strlen(tail);
+			while (tlen > 0 && isspace((unsigned char)tail[tlen - 1]))
+				tail[--tlen] = '\0';
 			if (*tail)
 				(void)parse_target_name(tail, &line_tid);
 			*(last_rbr + 1) = '\0';
@@ -1559,6 +1679,11 @@ static int parse_custom_oaf_file(const char *custom_path,
 					const char *r_raw = fields[4];
 					const char *d_raw = fields[5];
 
+					if (strcmp(h_raw, "-") == 0)
+						h_raw = "";
+					if (strcmp(r_raw, "-") == 0)
+						r_raw = "";
+
 					if (*h_raw && !*sp_raw && !*dp_raw && !*r_raw && !*d_raw) {
 						char hbuf[256], *hsave = NULL;
 						snprintf(hbuf, sizeof(hbuf), "%s", h_raw);
@@ -1566,8 +1691,9 @@ static int parse_custom_oaf_file(const char *custom_path,
 						     ht = strtok_r(NULL, ",", &hsave)) {
 							char dom_norm[64];
 							if (normalize_custom_domain(ht, dom_norm)) {
-								emit_domain_rule(cmd_out, dt, dom_norm,
-										 line_tid, true, app_cat, aid);
+								emit_domain_rule(cmd_out, dt, uniq_doms,
+										 dom_norm, line_tid,
+										 true, app_cat, aid);
 								if (st)
 									st->custom_domains++;
 							}
@@ -1579,8 +1705,8 @@ static int parse_custom_oaf_file(const char *custom_path,
 					bool all_neg = false;
 					if (!normalize_custom_dict(d_raw, dict_norm, &all_neg))
 						continue;
-					if (*r_raw && !oaf_valid_ascii_token((const uint8_t *)r_raw,
-									     strlen(r_raw), 1U))
+					if (*r_raw && !oaf_valid_req_token((const uint8_t *)r_raw,
+									   strlen(r_raw)))
 						continue;
 
 					uint8_t protos[2] = { 0, 0 };
@@ -1598,21 +1724,33 @@ static int parse_custom_oaf_file(const char *custom_path,
 					uint16_t sp_lo[8], sp_hi[8], dp_lo[8], dp_hi[8];
 					size_t nsp = split_port_ranges(sp_raw, sp_lo, sp_hi);
 					size_t ndp = split_port_ranges(dp_raw, dp_lo, dp_hi);
+					if (nsp == 0U || ndp == 0U)
+						continue;
 
 					char hosts[8][32];
 					size_t nhost = 0;
+					bool host_bad = false;
 					if (*h_raw) {
 						char hbuf[256], *hsave = NULL;
-						snprintf(hbuf, sizeof(hbuf), "%s", h_raw);
-						for (char *ht = strtok_r(hbuf, ",", &hsave);
-						     ht && nhost < 8U;
-						     ht = strtok_r(NULL, ",", &hsave)) {
-							if (normalize_custom_sig_host(ht, hosts[nhost]) &&
-							    hosts[nhost][0])
+						if (strlen(h_raw) >= sizeof(hbuf)) {
+							host_bad = true;
+						} else {
+							snprintf(hbuf, sizeof(hbuf), "%s", h_raw);
+							for (char *ht = strtok_r(hbuf, ",", &hsave);
+							     ht;
+							     ht = strtok_r(NULL, ",", &hsave)) {
+								if (nhost >= 8U ||
+								    !normalize_custom_sig_host(ht, hosts[nhost]) ||
+								    !hosts[nhost][0]) {
+									host_bad = true;
+									break;
+								}
 								nhost++;
+							}
 						}
-					}
-					if (nhost == 0) {
+						if (host_bad || nhost == 0U)
+							continue;
+					} else {
 						hosts[0][0] = '\0';
 						nhost = 1;
 					}
@@ -1633,7 +1771,8 @@ static int parse_custom_oaf_file(const char *custom_path,
 									snprintf(sname, sizeof(sname), "c%u_%u",
 										 (unsigned int)aid,
 										 (unsigned int)sseq);
-									emit_sig_rule(cmd_out, sname, protos[pi],
+									emit_sig_rule(cmd_out, uniq_sigs,
+										      sname, protos[pi],
 										      sp_lo[si], sp_hi[si],
 										      dp_lo[di], dp_hi[di],
 										      dict_norm, r_raw, hosts[hi],
@@ -1673,7 +1812,7 @@ static int parse_custom_oaf_file(const char *custom_path,
 				uint16_t aid = catalog_register_custom(cat, 0U, app_cat,
 								       app_label, &next_custom_id,
 								       &cat_oom);
-				emit_domain_rule(cmd_out, dt, dom_norm, tid, true, app_cat, aid);
+				emit_domain_rule(cmd_out, dt, uniq_doms, dom_norm, tid, true, app_cat, aid);
 				zc_secure_zero(dom_norm, sizeof(dom_norm));
 				if (st)
 					st->custom_domains++;
@@ -1702,8 +1841,8 @@ static int parse_custom_oaf_file(const char *custom_path,
 			    !normalize_custom_sig_host(hs, host_norm))
 				continue;
 			const char *req_use = (rq && strcmp(rq, "-")) ? rq : "";
-			if (*req_use && !oaf_valid_ascii_token((const uint8_t *)req_use,
-							       strlen(req_use), 1U))
+			if (*req_use && !oaf_valid_req_token((const uint8_t *)req_use,
+							     strlen(req_use)))
 				continue;
 
 			uint8_t app_cat = cur_cat;
@@ -1719,6 +1858,8 @@ static int parse_custom_oaf_file(const char *custom_path,
 			uint16_t sp_lo[8], sp_hi[8], dp_lo[8], dp_hi[8];
 			size_t nsp = split_port_ranges(sp, sp_lo, sp_hi);
 			size_t ndp = split_port_ranges(dp, dp_lo, dp_hi);
+			if (nsp == 0U || ndp == 0U)
+				continue;
 			for (size_t i = 0; i < nsp; i++) {
 				for (size_t j = 0; j < ndp; j++) {
 					if (sp_hi[i] == 0U && dp_hi[j] == 0U &&
@@ -1728,7 +1869,7 @@ static int parse_custom_oaf_file(const char *custom_path,
 					uint16_t sseq = next_aid_sig_seq(aid_seqs, &n_aid_seqs, 512U, aid);
 					snprintf(sname, sizeof(sname), "c%u_%u",
 						 (unsigned int)aid, (unsigned int)sseq);
-					emit_sig_rule(cmd_out, sname, pid,
+					emit_sig_rule(cmd_out, uniq_sigs, sname, pid,
 						      sp_lo[i], sp_hi[i],
 						      dp_lo[j], dp_hi[j],
 						      dict_norm, req_use, host_norm,
@@ -1743,10 +1884,14 @@ static int parse_custom_oaf_file(const char *custom_path,
 	}
 
 	int io_err = ferror(fp) ? -EIO : 0;
+	free(line);
 	fclose(fp);
+	if (parse_err < 0)
+		return parse_err;
 	if (io_err < 0)
 		return io_err;
-	if (cat_oom || cmd_out->oom || (dt && dt->oom))
+	if (cat_oom || cmd_out->oom || (dt && dt->oom) ||
+	    (uniq_doms && uniq_doms->oom) || (uniq_sigs && uniq_sigs->oom))
 		return -ENOMEM;
 	return 0;
 }
@@ -1755,11 +1900,13 @@ int zc_oaf_build_sqm_cmds(const char *db_path, bool enable_builtin,
 			  const char *custom_path, bool enable_custom,
 			  struct zc_buf *cmd_out,
 			  struct zc_buf *dnsmasq_out,
-			  struct zc_oaf_load_stats *stats_out)
+			  struct zc_oaf_load_stats *stats_out,
+			  struct zc_oaf_catalog *cat_out)
 {
 	struct zc_oaf_load_stats st;
 	struct zc_oaf_catalog cat;
 	struct dns_dom_table dt;
+	struct oaf_uniq_set uniq_doms, uniq_sigs;
 	struct zc_buf stage_cmds;
 	int rc = 0;
 
@@ -1769,12 +1916,17 @@ int zc_oaf_build_sqm_cmds(const char *db_path, bool enable_builtin,
 	memset(&st, 0, sizeof(st));
 	memset(&cat, 0, sizeof(cat));
 	memset(&dt, 0, sizeof(dt));
+	memset(&uniq_doms, 0, sizeof(uniq_doms));
+	memset(&uniq_sigs, 0, sizeof(uniq_sigs));
+	if (cat_out)
+		memset(cat_out, 0, sizeof(*cat_out));
 	zc_buf_init(&stage_cmds, 4096);
 	if (stage_cmds.oom)
 		return -ENOMEM;
 
 	const char *p = (db_path && *db_path) ? db_path : ZTE_OAF_DB_DEFAULT_PATH;
-	rc = load_binary_oaf_db(p, enable_builtin, &cat, &stage_cmds, &dt, &st);
+	rc = load_binary_oaf_db(p, enable_builtin, &cat, &stage_cmds, &dt,
+				&uniq_doms, &uniq_sigs, &st);
 	if (rc < 0 && rc != -ENOENT) {
 		if (!enable_builtin) {
 			rc = 0;
@@ -1787,24 +1939,26 @@ int zc_oaf_build_sqm_cmds(const char *db_path, bool enable_builtin,
 	if (enable_custom) {
 		const char *cp = (custom_path && *custom_path) ?
 				 custom_path : ZTE_CUSTOM_OAF_DEFAULT_PATH;
-		rc = parse_custom_oaf_file(cp, &cat, &stage_cmds, &dt, &st);
+		rc = parse_custom_oaf_file(cp, &cat, &stage_cmds, &dt,
+					   &uniq_doms, &uniq_sigs, &st);
 		if (rc < 0)
 			goto out_fail;
 	}
 
-	if ((st.db_domains + st.custom_domains) > ZTE_OAF_MAX_DOMAINS ||
-	    (st.db_sigs + st.custom_sigs) > ZTE_OAF_MAX_SIGS) {
-		rc = -E2BIG;
-		goto out_fail;
-	}
-	if (stage_cmds.oom || dt.oom) {
+	if (stage_cmds.oom || dt.oom || uniq_doms.oom || uniq_sigs.oom) {
 		rc = -ENOMEM;
 		goto out_fail;
 	}
+	if (uniq_doms.count > ZTE_OAF_MAX_DOMAINS ||
+	    uniq_sigs.count > ZTE_OAF_MAX_SIGS) {
+		rc = -E2BIG;
+		goto out_fail;
+	}
 
-	zc_buf_puts(cmd_out, "domain clear\nsig clear\n");
+	zc_buf_puts(cmd_out, "oaf begin\n");
 	if (stage_cmds.len > 0)
 		zc_buf_putn(cmd_out, stage_cmds.data, stage_cmds.len);
+	zc_buf_puts(cmd_out, "oaf commit\n");
 	if (cmd_out->oom) {
 		rc = -ENOMEM;
 		goto out_fail;
@@ -1815,13 +1969,18 @@ int zc_oaf_build_sqm_cmds(const char *db_path, bool enable_builtin,
 		rc = -ENOMEM;
 		goto out_fail;
 	}
-	save_catalog_tmpfs(&cat);
+	if (cat_out) {
+		*cat_out = cat;
+		memset(&cat, 0, sizeof(cat));
+	}
 
 out_fail:
 	if (stage_cmds.data)
 		zc_secure_zero(stage_cmds.data, stage_cmds.len);
 	zc_buf_free(&stage_cmds);
 	free(dt.items);
+	oaf_uniq_free(&uniq_doms);
+	oaf_uniq_free(&uniq_sigs);
 	zc_oaf_catalog_free(&cat);
 	if (stats_out)
 		*stats_out = st;

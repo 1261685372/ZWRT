@@ -17,6 +17,10 @@ OAF_FLAG_NONE = 0
 
 MAX_DICT_BYTES = 95
 MAX_SIG_PREDS = 4
+MAX_DOMAINS = 1536
+MAX_SIGS = 512
+MAX_RECORDS = 16384
+MAX_PAYLOAD_BYTES = 262144
 
 TARGET_MAP = {
     "q0": 0,
@@ -241,9 +245,49 @@ def normalize_dict_spec(
     return "|".join(kept), neg_cnt, trunc_cnt
 
 
+def valid_domain_bytes(pat: str, max_len: int = 63) -> bool:
+    try:
+        raw = pat.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    if len(raw) < 2 or len(raw) > max_len:
+        return False
+    body = pat[2:] if pat.startswith("*.") else pat
+    if not body or body.startswith(".") or body.endswith(".") or ".." in body:
+        return False
+    non_wild_non_dot = 0
+    for ch in pat:
+        if ch == "*":
+            continue
+        if ch == ".":
+            continue
+        if ("a" <= ch <= "z") or ("0" <= ch <= "9") or ch in ("-", "_"):
+            non_wild_non_dot += 1
+        else:
+            return False
+    return non_wild_non_dot >= 2
+
+
+def valid_req_token(req: str, max_len: int = 31) -> bool:
+    try:
+        raw = req.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    if len(raw) < 1 or len(raw) > max_len:
+        return False
+    if req.startswith("@") or req == "-":
+        return False
+    for b in raw:
+        if b <= 0x20 or b > 0x7E or b == ord(";"):
+            return False
+    return True
+
+
 def normalize_domain_pattern(raw_host: str) -> str:
     h = raw_host.strip().lower()
     if not h:
+        return ""
+    if any(ch.isspace() for ch in h):
         return ""
     if "." not in h and "*" not in h:
         return f"*{h}*"
@@ -254,16 +298,22 @@ def normalize_sig_host(raw_host: str, max_bytes: int = 31) -> str:
     h = raw_host.strip().lower()
     if not h or h == "-":
         return ""
+    if any(ch.isspace() for ch in h):
+        raise ValueError(f"invalid sig host with whitespace '{raw_host}'")
     if h.startswith("*."):
         h = h[2:]
     elif h.startswith("."):
         h = h[1:]
     if not h:
-        return ""
+        raise ValueError(f"degenerate sig host '{raw_host}'")
     if "." not in h and "*" not in h:
         cand = f"*{h}*"
-        return cand if len(cand) <= max_bytes else h[:max_bytes]
-    return h[:max_bytes]
+        h = cand if len(cand) <= max_bytes else h[:max_bytes]
+    else:
+        h = h[:max_bytes]
+    if not valid_domain_bytes(h, max_bytes):
+        raise ValueError(f"invalid sig host '{raw_host}'")
+    return h
 
 
 def resolve_cat_and_label(raw_name: str, fallback_cat: int, tid: int) -> tuple[int, str]:
@@ -338,6 +388,8 @@ def compile_rules_ex(text: str) -> tuple[list[bytes], int, int, int, dict[str, i
             if m:
                 cat_key = m.group(1).strip().lower()
                 explicit = m.group(2)
+                if explicit and explicit.startswith("#"):
+                    explicit = None
                 if cat_key in ALIAS_TO_CAT:
                     cur_cat, def_t = ALIAS_TO_CAT[cat_key]
                     cur_target = explicit.lstrip("@").lower() if explicit else def_t
@@ -374,24 +426,31 @@ def compile_rules_ex(text: str) -> tuple[list[bytes], int, int, int, dict[str, i
                         continue
                     fields = (raw_fields + ["", "", "", "", "", ""])[:6]
                     p_raw, sp_raw, dp_raw, host_raw, req_raw, dict_raw = [f.strip() for f in fields]
+                    if req_raw == "-":
+                        req_raw = ""
+                    if req_raw and not valid_req_token(req_raw, 31):
+                        raise ValueError(f"line {lineno}: invalid req token '{req_raw}'")
                     proto_list = (
                         [6, 17]
                         if p_raw.lower() in ("tcp_udp", "tcp/udp")
                         else [PROTO_MAP.get(p_raw.lower() or "any", 0)]
                     )
+                    if host_raw == "-":
+                        host_raw = ""
                     hosts = [h.strip().lower() for h in host_raw.split(",") if h.strip()]
                     if hosts and not sp_raw and not dp_raw and not req_raw and not dict_raw:
                         for h in hosts:
                             pat = normalize_domain_pattern(h)
+                            if not valid_domain_bytes(pat, 63):
+                                raise ValueError(f"line {lineno}: invalid domain pattern '{h}'")
                             hb = pat.encode("ascii")
-                            if 2 <= len(hb) <= 63:
-                                rec = struct.pack("<BBBHB", 1, tgt, cat_id, aid, len(hb)) + hb
-                                if pat in seen_domains:
-                                    rule_records[seen_domains[pat]] = rec
-                                else:
-                                    seen_domains[pat] = len(rule_records)
-                                    rule_records.append(rec)
-                                    domain_cnt += 1
+                            rec = struct.pack("<BBBHB", 1, tgt, cat_id, aid, len(hb)) + hb
+                            if pat in seen_domains:
+                                rule_records[seen_domains[pat]] = rec
+                            else:
+                                seen_domains[pat] = len(rule_records)
+                                rule_records.append(rec)
+                                domain_cnt += 1
                         continue
 
                     dict_norm, neg_c, tr_c = normalize_dict_spec(dict_raw, lineno)
@@ -451,13 +510,13 @@ def compile_rules_ex(text: str) -> tuple[list[bytes], int, int, int, dict[str, i
             if len(parts) < 3:
                 raise ValueError(f"line {lineno}: invalid domain rule '{raw_line}'")
             pat = normalize_domain_pattern(parts[1])
+            if not valid_domain_bytes(pat, 63):
+                raise ValueError(f"line {lineno}: invalid domain pattern '{parts[1]}'")
             tgt = clean_target(parts[2])
             raw_lbl = " ".join(parts[3:]).strip() if len(parts) > 3 else (inline_label or pat.strip("*."))
             cat_id, cn_label = resolve_cat_and_label(raw_lbl, cur_cat, tgt)
             aid = register_app(None, cat_id, cn_label)
             pat_b = pat.encode("ascii")
-            if len(pat_b) < 2 or len(pat_b) > 63:
-                raise ValueError(f"line {lineno}: domain length out of range '{pat}'")
             rec = struct.pack("<BBBHB", 1, tgt, cat_id, aid, len(pat_b)) + pat_b
             if pat in seen_domains:
                 rule_records[seen_domains[pat]] = rec
@@ -482,6 +541,8 @@ def compile_rules_ex(text: str) -> tuple[list[bytes], int, int, int, dict[str, i
             diag["truncated_preds"] += tr_c
             tgt = clean_target(parts[6])
             req_s = "" if len(parts) < 8 or parts[7] == "-" else parts[7]
+            if req_s and not valid_req_token(req_s, 31):
+                raise ValueError(f"line {lineno}: invalid req token '{req_s}'")
             host_s = "" if len(parts) < 9 or parts[8] == "-" else normalize_sig_host(parts[8], 31)
             if dict_raw and not dict_s and sp_list == [(0, 0)] and dp_list == [(0, 0)] and not req_s and not host_s:
                 continue
@@ -531,6 +592,11 @@ def compile_rules_ex(text: str) -> tuple[list[bytes], int, int, int, dict[str, i
 
         raise ValueError(f"line {lineno}: unrecognized rule syntax '{raw_line}'")
 
+    if domain_cnt > MAX_DOMAINS:
+        raise ValueError(f"domain count {domain_cnt} exceeds MAX_DOMAINS ({MAX_DOMAINS})")
+    if sig_cnt > MAX_SIGS:
+        raise ValueError(f"signature count {sig_cnt} exceeds MAX_SIGS ({MAX_SIGS})")
+
     # Prepend kind=3 App Metadata records so single-pass streaming readers have full labels upfront
     meta_records: list[bytes] = []
     for aid in sorted(app_meta):
@@ -538,7 +604,10 @@ def compile_rules_ex(text: str) -> tuple[list[bytes], int, int, int, dict[str, i
         lb = truncate_utf8(cn_label, 47)
         meta_records.append(struct.pack("<BBHB", 3, cat_id, aid, len(lb)) + lb)
 
-    return meta_records + rule_records, domain_cnt, sig_cnt, len(meta_records), diag
+    all_records = meta_records + rule_records
+    if len(all_records) > MAX_RECORDS:
+        raise ValueError(f"record count {len(all_records)} exceeds MAX_RECORDS ({MAX_RECORDS})")
+    return all_records, domain_cnt, sig_cnt, len(meta_records), diag
 
 
 def compile_rules(text: str) -> tuple[list[bytes], int, int, int]:
@@ -547,7 +616,11 @@ def compile_rules(text: str) -> tuple[list[bytes], int, int, int]:
 
 
 def build_db(records: list[bytes]) -> bytes:
+    if len(records) > MAX_RECORDS:
+        raise ValueError(f"record count {len(records)} exceeds MAX_RECORDS ({MAX_RECORDS})")
     payload = b"".join(records)
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        raise ValueError(f"payload size {len(payload)} exceeds MAX_PAYLOAD_BYTES ({MAX_PAYLOAD_BYTES})")
     crc = zlib.crc32(payload) & 0xFFFFFFFF
     header = struct.pack(
         "<4sHHQIII",

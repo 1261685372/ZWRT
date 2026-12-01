@@ -426,6 +426,7 @@ const char *zc_root_prefix(void);
 const char *zc_rel_path(const char *abs_path, char *buf, size_t buf_sz);
 
 int zc_npu_ctl_open(bool writable);
+void zc_npu_ctl_close(int fd);
 int zc_npu_ctl_ioctl(int fd, unsigned long req, void *arg);
 int zc_npu_ctl_call(unsigned long req, void *arg, bool writable);
 int zc_npu_sqm_cmd(const char *cmd_text, size_t cmd_len);
@@ -488,6 +489,7 @@ struct zc_oaf_load_stats {
 
 const char *zc_oaf_cat_name(uint8_t cat_id);
 int zc_oaf_catalog_load_tmpfs(struct zc_oaf_catalog *cat);
+void zc_oaf_catalog_save_tmpfs(const struct zc_oaf_catalog *cat);
 void zc_oaf_catalog_free(struct zc_oaf_catalog *cat);
 void zc_oaf_resolve_label(const struct zc_oaf_catalog *cat,
 			  uint16_t app_id, uint8_t fallback_cat,
@@ -500,11 +502,12 @@ int zc_oaf_build_sqm_cmds(const char *db_path, bool enable_builtin,
 			  const char *custom_path, bool enable_custom,
 			  struct zc_buf *cmd_out,
 			  struct zc_buf *dnsmasq_out,
-			  struct zc_oaf_load_stats *stats_out);
+			  struct zc_oaf_load_stats *stats_out,
+			  struct zc_oaf_catalog *cat_out);
 
 /* Low-wear UBIFS daily behavior history (.zbh sparse binary + tmpfs delta base) */
 #define SQM_HIST_DIR_PATH		"/etc/sqm-npu/history"
-#define SQM_HIST_LOCK_PATH		"/etc/sqm-npu/history/.zbh.lock"
+#define SQM_HIST_LOCK_PATH		"/var/run/sqm-npu-hist.lock"
 #define SQM_HIST_BASE_PATH		"/var/run/sqm-npu-hist.base"
 #define SQM_HIST_FLAG_PATH		"/var/run/sqm-npu-hist.flag"
 #define SQM_HIST_MAX_MACS		128U
@@ -579,6 +582,7 @@ int sqm_hist_clear_range(uint32_t start_ymd, uint32_t end_ymd,
 			 bool *includes_today_out);
 int sqm_hist_clear_today_mac(const uint8_t mac[6]);
 int sqm_hist_lock_acquire(void);
+int sqm_hist_lock_acquire_shared(void);
 void sqm_hist_lock_release(int tok);
 
 /* Multi-call applet entry points */

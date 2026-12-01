@@ -3,7 +3,8 @@
 		"description": "Control ZX279133/ZX279132 NPU DPU SQM v5, low-wear daily MAC behavior telemetry, Chinese OAF rule override, and scheduled MAC policies",
 		"read": {
 			"cgi-io": [
-				"exec"
+				"exec",
+				"download"
 			],
 			"ubus": {
 				"file": [

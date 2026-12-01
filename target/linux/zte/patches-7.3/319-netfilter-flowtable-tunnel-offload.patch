@@ -1712,7 +1712,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  		const struct ip_options *opt;
  
  		opt = &(IPCB(skb)->opt);
-@@ -97,7 +109,7 @@
+@@ -97,11 +109,11 @@
  	u8 l4proto, admit_min, pkts;
  	int ret;
  
@@ -1721,13 +1721,26 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  		goto out;
  
  	ct = nf_ct_get(pkt->skb, &ctinfo);
-@@ -152,9 +164,19 @@
- 	}
+-	if (!ct)
++	if (!ct || ctinfo == IP_CT_UNTRACKED || nf_ct_is_template(ct))
+ 		goto out;
  
- 	dir = CTINFO2DIR(ctinfo);
--	if (!nf_flow_sqm_observe(nft_net(pkt), pkt->skb, ct, dir,
--				 nft_in(pkt), nft_out(pkt), nft_thoff(pkt)))
--		goto out;
+ 	if (unlikely(test_bit(IPS_OFFLOAD_BIT, &ct->status)))
+@@ -117,8 +129,6 @@
+ 			goto out;
+ 		break;
+ 	case IPPROTO_UDP:
+-		if (!test_bit(IPS_SEEN_REPLY_BIT, &ct->status))
+-			goto out;
+ 		break;
+ #ifdef CONFIG_NF_CT_PROTO_GRE
+ 	case IPPROTO_GRE: {
+@@ -136,6 +146,24 @@
+ 	default:
+ 		goto out;
+ 	}
++
++	dir = CTINFO2DIR(ctinfo);
 +	{
 +		bool obs_ok = nf_flow_sqm_observe(nft_net(pkt), pkt->skb, ct, dir,
 +						  nft_in(pkt), nft_out(pkt),
@@ -1741,10 +1754,25 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
 +		if (!obs_ok)
 +			goto out;
 +	}
++
++	if (l4proto == IPPROTO_UDP && !test_bit(IPS_SEEN_REPLY_BIT, &ct->status))
++		goto out;
+ 
+ 	if (nf_ct_ext_exist(ct, NF_CT_EXT_HELPER) ||
+ 	    ct->status & (IPS_SEQ_ADJUST | IPS_NAT_CLASH))
+@@ -150,11 +178,6 @@
+ 		pkts++;
+ 		WRITE_ONCE(ct->ft_admit_pkts, pkts);
+ 	}
+-
+-	dir = CTINFO2DIR(ctinfo);
+-	if (!nf_flow_sqm_observe(nft_net(pkt), pkt->skb, ct, dir,
+-				 nft_in(pkt), nft_out(pkt), nft_thoff(pkt)))
+-		goto out;
  
  	if (l4proto == IPPROTO_UDP && READ_ONCE(skip_ctrl_udp) &&
  	    unlikely(nft_flow_offload_is_ctrl_udp(ct)))
-@@ -312,10 +334,16 @@
+@@ -312,10 +335,16 @@
  {
  	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
  

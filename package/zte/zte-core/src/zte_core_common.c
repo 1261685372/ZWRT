@@ -245,13 +245,24 @@ int zc_npu_ctl_open(bool writable)
 	return fd < 0 ? -errno : fd;
 }
 
+void zc_npu_ctl_close(int fd)
+{
+	if (!g_mock_ioctl && fd >= 0)
+		close(fd);
+}
+
 int zc_npu_ctl_ioctl(int fd, unsigned long req, void *arg)
 {
+	int r;
+
 	if (g_mock_ioctl)
 		return g_mock_ioctl(req, arg);
 	if (fd < 0)
 		return -EBADF;
-	if (ioctl(fd, req, arg) < 0)
+	do {
+		r = ioctl(fd, req, arg);
+	} while (r < 0 && errno == EINTR);
+	if (r < 0)
 		return -errno;
 	return 0;
 }
@@ -265,7 +276,7 @@ int zc_npu_ctl_call(unsigned long req, void *arg, bool writable)
 	if (fd < 0)
 		return fd;
 	int rc = zc_npu_ctl_ioctl(fd, req, arg);
-	close(fd);
+	zc_npu_ctl_close(fd);
 	return rc;
 }
 
@@ -277,6 +288,20 @@ int zc_npu_sqm_cmd(const char *cmd_text, size_t cmd_len)
 		cmd_len = strlen(cmd_text);
 	if (cmd_len == 0)
 		return 0;
+
+	/* Pre-validate that no single command line exceeds the 48 KiB ioctl chunk ceiling */
+	{
+		size_t line_start = 0;
+		for (size_t i = 0; i < cmd_len; i++) {
+			if (cmd_text[i] == '\n') {
+				if ((i - line_start + 1U) > 49152U)
+					return -E2BIG;
+				line_start = i + 1U;
+			}
+		}
+		if ((cmd_len - line_start) > 49152U)
+			return -E2BIG;
+	}
 
 	/* Chunk multi-line command batches if > 48 KiB so each ioctl stays <= 64 KiB */
 	int fd = zc_npu_ctl_open(true);
@@ -313,8 +338,7 @@ int zc_npu_sqm_cmd(const char *cmd_text, size_t cmd_len)
 		pos += chunk;
 	}
 
-	if (!g_mock_ioctl && fd >= 0)
-		close(fd);
+	zc_npu_ctl_close(fd);
 	return rc;
 }
 
@@ -402,10 +426,21 @@ int zc_uci_load(const char *path, struct zc_uci_doc *doc)
 			if (!stype)
 				continue;
 			struct zc_uci_sec *sec = calloc(1, sizeof(*sec));
-			if (!sec)
-				break;
+			if (!sec) {
+				fclose(fp);
+				zc_uci_free(doc);
+				return -ENOMEM;
+			}
 			sec->type = strdup(stype);
 			sec->name = strdup(sname ? sname : "");
+			if (!sec->type || !sec->name) {
+				free(sec->type);
+				free(sec->name);
+				free(sec);
+				fclose(fp);
+				zc_uci_free(doc);
+				return -ENOMEM;
+			}
 			*sec_tail = sec;
 			sec_tail = &sec->next;
 			cur_sec = sec;
@@ -422,8 +457,14 @@ int zc_uci_load(const char *path, struct zc_uci_doc *doc)
 			if (!is_list) {
 				for (struct zc_uci_opt *it = cur_sec->opts; it; it = it->next) {
 					if (!it->is_list && !strcmp(it->key, okey)) {
+						char *nv = strdup(oval);
+						if (!nv) {
+							fclose(fp);
+							zc_uci_free(doc);
+							return -ENOMEM;
+						}
 						free(it->val);
-						it->val = strdup(oval);
+						it->val = nv;
 						okey = NULL;
 						break;
 					}
@@ -433,10 +474,21 @@ int zc_uci_load(const char *path, struct zc_uci_doc *doc)
 			}
 
 			struct zc_uci_opt *opt = calloc(1, sizeof(*opt));
-			if (!opt)
-				break;
+			if (!opt) {
+				fclose(fp);
+				zc_uci_free(doc);
+				return -ENOMEM;
+			}
 			opt->key = strdup(okey);
 			opt->val = strdup(oval);
+			if (!opt->key || !opt->val) {
+				free(opt->key);
+				free(opt->val);
+				free(opt);
+				fclose(fp);
+				zc_uci_free(doc);
+				return -ENOMEM;
+			}
 			opt->is_list = is_list;
 			struct zc_uci_opt **ot = &cur_sec->opts;
 			while (*ot)
@@ -520,12 +572,14 @@ uint32_t zc_uci_get_u32(const struct zc_uci_sec *sec, const char *key,
 {
 	const char *v = zc_uci_get(sec, key, NULL);
 	char *end = NULL;
-	unsigned long n;
+	unsigned long long n;
 
-	if (!v || !*v)
+	if (!v || *v < '0' || *v > '9')
 		return defval;
-	n = strtoul(v, &end, 10);
-	if (!end || *end != '\0')
+	errno = 0;
+	n = strtoull(v, &end, 10);
+	if (errno == ERANGE || !end || end == v || *end != '\0' ||
+	    n > (unsigned long long)UINT32_MAX)
 		return defval;
 	return (uint32_t)n;
 }
@@ -558,13 +612,18 @@ int zc_exec_pipe_stdin(char *const argv[], const char *input, size_t input_len)
 	}
 	if (pid == 0) {
 		close(pfd[1]);
-		(void)dup2(pfd[0], STDIN_FILENO);
-		close(pfd[0]);
+		if (pfd[0] != STDIN_FILENO) {
+			(void)dup2(pfd[0], STDIN_FILENO);
+			close(pfd[0]);
+		}
 		int nullfd = open("/dev/null", O_WRONLY);
 		if (nullfd >= 0) {
-			(void)dup2(nullfd, STDOUT_FILENO);
-			(void)dup2(nullfd, STDERR_FILENO);
-			close(nullfd);
+			if (nullfd != STDOUT_FILENO)
+				(void)dup2(nullfd, STDOUT_FILENO);
+			if (nullfd != STDERR_FILENO)
+				(void)dup2(nullfd, STDERR_FILENO);
+			if (nullfd != STDOUT_FILENO && nullfd != STDERR_FILENO)
+				close(nullfd);
 		}
 		execvp(argv[0], argv);
 		_exit(127);
@@ -585,7 +644,11 @@ int zc_exec_pipe_stdin(char *const argv[], const char *input, size_t input_len)
 	close(pfd[1]);
 
 	int st = 0;
-	if (waitpid(pid, &st, 0) < 0)
+	pid_t wr;
+	do {
+		wr = waitpid(pid, &st, 0);
+	} while (wr < 0 && errno == EINTR);
+	if (wr < 0)
 		return -errno;
 	return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -EIO;
 }
@@ -605,12 +668,16 @@ int zc_exec_capture(char *const argv[], struct zc_buf *out)
 	}
 	if (pid == 0) {
 		close(pfd[0]);
-		(void)dup2(pfd[1], STDOUT_FILENO);
-		close(pfd[1]);
+		if (pfd[1] != STDOUT_FILENO) {
+			(void)dup2(pfd[1], STDOUT_FILENO);
+			close(pfd[1]);
+		}
 		int nullfd = open("/dev/null", O_WRONLY);
 		if (nullfd >= 0) {
-			(void)dup2(nullfd, STDERR_FILENO);
-			close(nullfd);
+			if (nullfd != STDERR_FILENO) {
+				(void)dup2(nullfd, STDERR_FILENO);
+				close(nullfd);
+			}
 		}
 		execvp(argv[0], argv);
 		_exit(127);
@@ -632,7 +699,11 @@ int zc_exec_capture(char *const argv[], struct zc_buf *out)
 	close(pfd[0]);
 
 	int st = 0;
-	if (waitpid(pid, &st, 0) < 0)
+	pid_t wr;
+	do {
+		wr = waitpid(pid, &st, 0);
+	} while (wr < 0 && errno == EINTR);
+	if (wr < 0)
 		return -errno;
 	return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -EIO;
 }
@@ -646,6 +717,10 @@ int zc_uci_run_batch(const char * const *cmds, size_t count)
 	for (size_t i = 0; i < count; i++) {
 		if (cmds[i] && *cmds[i])
 			zc_buf_printf(&sb, "%s\n", cmds[i]);
+	}
+	if (sb.oom) {
+		zc_buf_free(&sb);
+		return -ENOMEM;
 	}
 	int rc = zc_exec_pipe_stdin(argv, sb.data, sb.len);
 	zc_buf_free(&sb);
