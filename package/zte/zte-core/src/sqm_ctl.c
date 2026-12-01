@@ -9,6 +9,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -927,6 +929,21 @@ static size_t load_ipv6_neigh(struct arp_entry *out, size_t cap)
 	return n;
 }
 
+static double parse_finite_double(const char *s, double fallback, bool non_neg)
+{
+	char *end = NULL;
+	double v;
+
+	if (!s || !*s)
+		return fallback;
+	v = strtod(s, &end);
+	if (end == s || !isfinite(v))
+		return fallback;
+	if (non_neg && v < 0.0)
+		return 0.0;
+	return v;
+}
+
 static bool resolve_mac_or_ip(const char *arg, uint8_t mac_out[6],
 			      char ip_out[64])
 {
@@ -934,6 +951,9 @@ static bool resolve_mac_or_ip(const char *arg, uint8_t mac_out[6],
 	size_t narp;
 
 	ip_out[0] = '\0';
+	if (!arg || !*arg)
+		return false;
+
 	if (parse_mac_str(arg, mac_out)) {
 		narp = load_arp_table(arps, 256);
 		for (size_t i = 0; i < narp; i++) {
@@ -942,7 +962,55 @@ static bool resolve_mac_or_ip(const char *arg, uint8_t mac_out[6],
 				break;
 			}
 		}
+		if (!ip_out[0]) {
+			size_t n6 = load_ipv6_neigh(arps, 256);
+			for (size_t i = 0; i < n6; i++) {
+				if (memcmp(arps[i].mac, mac_out, 6) == 0) {
+					snprintf(ip_out, 64, "%s", arps[i].ip);
+					break;
+				}
+			}
+		}
 		return true;
+	}
+
+	if (strchr(arg, ':') != NULL) {
+		struct in6_addr target6, cur6;
+		char canon[64];
+
+		if (inet_pton(AF_INET6, arg, &target6) != 1)
+			return false;
+		if (!inet_ntop(AF_INET6, &target6, canon, sizeof(canon)))
+			snprintf(canon, sizeof(canon), "%s", arg);
+
+		size_t n6 = load_ipv6_neigh(arps, 256);
+		for (size_t i = 0; i < n6; i++) {
+			if (inet_pton(AF_INET6, arps[i].ip, &cur6) == 1 &&
+			    memcmp(&cur6, &target6, sizeof(target6)) == 0) {
+				memcpy(mac_out, arps[i].mac, 6);
+				snprintf(ip_out, 64, "%s", canon);
+				return true;
+			}
+		}
+
+		struct zc_uci_doc doc6;
+		if (zc_uci_load(SQM_UCI_PATH, &doc6) == 0) {
+			for (const struct zc_uci_sec *s = doc6.secs; s; s = s->next) {
+				if (strcmp(s->type, "host_limit") != 0)
+					continue;
+				const char *sip = zc_uci_get(s, "ip", "");
+				const char *smac = zc_uci_get(s, "mac", "");
+				if (sip[0] && inet_pton(AF_INET6, sip, &cur6) == 1 &&
+				    memcmp(&cur6, &target6, sizeof(target6)) == 0 &&
+				    parse_mac_str(smac, mac_out)) {
+					snprintf(ip_out, 64, "%s", canon);
+					zc_uci_free(&doc6);
+					return true;
+				}
+			}
+			zc_uci_free(&doc6);
+		}
+		return false;
 	}
 
 	narp = load_arp_table(arps, 256);
@@ -2365,11 +2433,11 @@ static int cmd_status_json(void)
 					else if (!strcmp(tok, "dl_kbps"))
 						ar_dl = (uint32_t)strtoul(eq, NULL, 10);
 					else if (!strcmp(tok, "rtt_ms"))
-						ar_rtt = strtod(eq, NULL);
+						ar_rtt = parse_finite_double(eq, 0.0, true);
 					else if (!strcmp(tok, "base_ms"))
-						ar_base = strtod(eq, NULL);
+						ar_base = parse_finite_double(eq, 0.0, true);
 					else if (!strcmp(tok, "delta_ms"))
-						ar_delta = strtod(eq, NULL);
+						ar_delta = parse_finite_double(eq, 0.0, false);
 					else if (!strcmp(tok, "ul_qlen"))
 						ar_uq = (uint32_t)strtoul(eq, NULL, 10);
 					else if (!strcmp(tok, "dl_qlen"))
@@ -3320,6 +3388,100 @@ static bool is_private_lan_addr(bool is_v6, const uint8_t a[16])
 	return (a[0] & 0xfeU) == 0xfcU || (a[0] == 0xfeU && (a[1] & 0xc0U) == 0x80U);
 }
 
+struct lan_v6_prefix {
+	uint8_t addr[16];
+	uint8_t plen;
+};
+
+static bool ipv6_prefix_match(const uint8_t a[16], const uint8_t pfx[16],
+			      uint8_t plen)
+{
+	if (plen > 128U)
+		return false;
+	uint8_t full = plen / 8U;
+	uint8_t rem = plen % 8U;
+	if (full > 0U && memcmp(a, pfx, full) != 0)
+		return false;
+	if (rem > 0U) {
+		uint8_t mask = (uint8_t)(0xffU << (8U - rem));
+		if ((a[full] & mask) != (pfx[full] & mask))
+			return false;
+	}
+	return true;
+}
+
+static uint8_t netmask_v6_plen(const uint8_t m[16])
+{
+	uint8_t plen = 0U;
+	for (int i = 0; i < 16; i++) {
+		uint8_t b = m[i];
+		if (b == 0xffU) {
+			plen += 8U;
+		} else {
+			while (b & 0x80U) {
+				plen++;
+				b <<= 1;
+			}
+			break;
+		}
+	}
+	return plen;
+}
+
+static size_t collect_lan_v6_prefixes(struct lan_v6_prefix *out, size_t cap)
+{
+	if (!out || cap == 0U || zc_root_prefix()[0])
+		return 0U;
+	struct ifaddrs *ifas = NULL;
+	if (getifaddrs(&ifas) != 0 || !ifas)
+		return 0U;
+
+	size_t n = 0U;
+	for (struct ifaddrs *ifa = ifas; ifa && n < cap; ifa = ifa->ifa_next) {
+		if (!ifa->ifa_name || !ifa->ifa_addr || !ifa->ifa_netmask)
+			continue;
+		if (ifa->ifa_addr->sa_family != AF_INET6)
+			continue;
+		if (strncmp(ifa->ifa_name, "br-lan", 6) != 0 &&
+		    strncmp(ifa->ifa_name, "lan", 3) != 0)
+			continue;
+		const struct sockaddr_in6 *sa =
+			(const struct sockaddr_in6 *)ifa->ifa_addr;
+		const struct sockaddr_in6 *nm =
+			(const struct sockaddr_in6 *)ifa->ifa_netmask;
+		if (IN6_IS_ADDR_UNSPECIFIED(&sa->sin6_addr) ||
+		    IN6_IS_ADDR_LOOPBACK(&sa->sin6_addr) ||
+		    IN6_IS_ADDR_LINKLOCAL(&sa->sin6_addr) ||
+		    IN6_IS_ADDR_MULTICAST(&sa->sin6_addr))
+			continue;
+		uint8_t plen = netmask_v6_plen(nm->sin6_addr.s6_addr);
+		if (plen == 0U || plen >= 128U)
+			continue;
+		memcpy(out[n].addr, sa->sin6_addr.s6_addr, 16);
+		out[n].plen = plen;
+		n++;
+	}
+	freeifaddrs(ifas);
+	return n;
+}
+
+static bool is_lan_v6_addr(const uint8_t a[16],
+			   const uint8_t (*neigh6)[16], size_t n_neigh6,
+			   const struct lan_v6_prefix *pfxs, size_t n_pfxs)
+{
+	if (is_private_lan_addr(true, a))
+		return true;
+	for (size_t i = 0; i < n_neigh6; i++) {
+		if (memcmp(a, neigh6[i], 16) == 0)
+			return true;
+	}
+	for (size_t i = 0; i < n_pfxs; i++) {
+		if (ipv6_prefix_match(a, pfxs[i].addr, pfxs[i].plen))
+			return true;
+	}
+	return false;
+}
+
 static void decode_sqm_ct_mark(uint32_t mark, uint8_t *q_out, const char **orig_out)
 {
 	if ((mark & 0xfffffff8U) == 0x53514d00U) {
@@ -3502,6 +3664,22 @@ static int cmd_connections_json(void)
 	size_t n_conns = 0;
 	uint32_t total_ct = 0;
 
+	uint8_t neigh6_bin[256][16];
+	size_t n_neigh6 = 0U;
+	{
+		struct arp_entry *n6_raw = calloc(256, sizeof(*n6_raw));
+		if (n6_raw) {
+			size_t raw_cnt = load_ipv6_neigh(n6_raw, 256);
+			for (size_t i = 0; i < raw_cnt && n_neigh6 < 256U; i++) {
+				if (inet_pton(AF_INET6, n6_raw[i].ip, neigh6_bin[n_neigh6]) == 1)
+					n_neigh6++;
+			}
+			free(n6_raw);
+		}
+	}
+	struct lan_v6_prefix lan_v6_pfxs[16];
+	size_t n_lan_v6_pfxs = collect_lan_v6_prefixes(lan_v6_pfxs, 16);
+
 	char ct_rel[384];
 	FILE *cf = fopen(zc_rel_path("/proc/net/nf_conntrack", ct_rel, sizeof(ct_rel)), "r");
 	if (cf && conns) {
@@ -3587,8 +3765,16 @@ static int cmd_connections_json(void)
 			ci->sport = (uint16_t)o_sp;
 			ci->dport = (uint16_t)o_dp;
 
-			bool orig_lan = is_private_lan_addr(is_v6, oa_s) ||
-					(!is_private_lan_addr(is_v6, ra_s) && o_sp >= 1024U);
+			const uint8_t *dst_a = r_src[0] ? ra_s : oa_d;
+			bool src_lan = is_v6 ?
+				is_lan_v6_addr(oa_s, (const uint8_t (*)[16])neigh6_bin,
+					       n_neigh6, lan_v6_pfxs, n_lan_v6_pfxs) :
+				is_private_lan_addr(false, oa_s);
+			bool dst_lan = is_v6 ?
+				is_lan_v6_addr(dst_a, (const uint8_t (*)[16])neigh6_bin,
+					       n_neigh6, lan_v6_pfxs, n_lan_v6_pfxs) :
+				is_private_lan_addr(false, dst_a);
+			bool orig_lan = src_lan ? true : (dst_lan ? false : (o_sp >= 1024U));
 			if (orig_lan) {
 				snprintf(ci->lan_ip, sizeof(ci->lan_ip), "%s", o_src);
 				ci->lan_port = (uint16_t)o_sp;
@@ -5126,6 +5312,8 @@ static int cmd_set_weights(int argc, char **argv)
 {
 	uint32_t w[8];
 	bool strict = false;
+	bool has_strict = (argc == 11);
+	bool have_uci_strict = false;
 
 	if (argc < 10 || argc > 11) {
 		fprintf(stderr, "Usage: sqm-npu-ctl set-weights W0..W7 [0|1]\n");
@@ -5137,13 +5325,23 @@ static int cmd_set_weights(int argc, char **argv)
 			return 2;
 		}
 	}
-	if (argc == 11) {
+	if (has_strict) {
 		uint32_t sv = 0U;
 		if (!zc_parse_u32_strict(argv[10], 0U, 1U, &sv)) {
 			fprintf(stderr, "sqm-npu-ctl: invalid strict flag '%s'\n", argv[10]);
 			return 2;
 		}
 		strict = (sv != 0U);
+	} else {
+		struct zc_uci_doc doc;
+		if (zc_uci_load(SQM_UCI_PATH, &doc) == 0) {
+			const struct zc_uci_sec *wan = zc_uci_find_named(&doc, "sqm", "wan");
+			if (wan && zc_uci_get(wan, "strict_q0", NULL) != NULL) {
+				strict = zc_uci_get_bool(wan, "strict_q0", false);
+				have_uci_strict = true;
+			}
+			zc_uci_free(&doc);
+		}
 	}
 
 	if (!zc_root_prefix()[0] && access("/sbin/uci", X_OK) == 0) {
@@ -5151,13 +5349,20 @@ static int cmd_set_weights(int argc, char **argv)
 		int nw = snprintf(w_cmd, sizeof(w_cmd),
 				  "set sqm-npu.wan.wan_weights='%u %u %u %u %u %u %u %u'",
 				  w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
-		int ns = snprintf(s_cmd, sizeof(s_cmd),
-				  "set sqm-npu.wan.strict_q0='%u'", strict ? 1U : 0U);
-		if (nw < 0 || (size_t)nw >= sizeof(w_cmd) ||
-		    ns < 0 || (size_t)ns >= sizeof(s_cmd))
+		if (nw < 0 || (size_t)nw >= sizeof(w_cmd))
 			return 1;
-		const char *cmds[] = { w_cmd, s_cmd, "commit sqm-npu" };
-		(void)zc_uci_run_batch(cmds, 3);
+		if (has_strict) {
+			int ns = snprintf(s_cmd, sizeof(s_cmd),
+					  "set sqm-npu.wan.strict_q0='%u'",
+					  strict ? 1U : 0U);
+			if (ns < 0 || (size_t)ns >= sizeof(s_cmd))
+				return 1;
+			const char *cmds[] = { w_cmd, s_cmd, "commit sqm-npu" };
+			(void)zc_uci_run_batch(cmds, 3);
+		} else {
+			const char *cmds[] = { w_cmd, "commit sqm-npu" };
+			(void)zc_uci_run_batch(cmds, 2);
+		}
 	}
 
 	struct zte_npu_qos_status *qst = calloc(1, sizeof(*qst));
@@ -5173,7 +5378,10 @@ static int cmd_set_weights(int argc, char **argv)
 			int ni = snprintf(op.ifname, sizeof(op.ifname), "%s", qst->scheds[i].ifname);
 			if (ni <= 0 || (size_t)ni >= sizeof(op.ifname))
 				continue;
-			op.strict_queue = strict ? 0U : 8U;
+			if (has_strict || have_uci_strict)
+				op.strict_queue = strict ? 0U : 8U;
+			else
+				op.strict_queue = qst->scheds[i].strict_queue;
 			memcpy(op.weights, w, sizeof(w));
 			(void)zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
 		}

@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/icmp6.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -691,12 +692,56 @@ static void autorate_idle_recover_step(int ctl_fd,
 #define SOCK_CLOEXEC 0
 #endif
 
-static int open_icmp_socket(bool *is_raw)
+struct reflector_addr {
+	int family; /* AF_INET or AF_INET6 */
+	union {
+		struct in_addr v4;
+		struct in6_addr v6;
+	} u;
+};
+
+static int parse_reflector_list(const char *arg, struct reflector_addr *out,
+				int max_cnt, bool *has_v4, bool *has_v6)
+{
+	char rbuf[256], *save = NULL, *tok;
+	int cnt = 0;
+
+	if (has_v4)
+		*has_v4 = false;
+	if (has_v6)
+		*has_v6 = false;
+	if (!arg || !*arg || !out || max_cnt <= 0)
+		return 0;
+
+	snprintf(rbuf, sizeof(rbuf), "%s", arg);
+	for (tok = strtok_r(rbuf, " ,\t\r\n;", &save);
+	     tok && cnt < max_cnt;
+	     tok = strtok_r(NULL, " ,\t\r\n;", &save)) {
+		struct reflector_addr ra;
+
+		memset(&ra, 0, sizeof(ra));
+		if (inet_pton(AF_INET, tok, &ra.u.v4) == 1) {
+			ra.family = AF_INET;
+			out[cnt++] = ra;
+			if (has_v4)
+				*has_v4 = true;
+		} else if (inet_pton(AF_INET6, tok, &ra.u.v6) == 1) {
+			ra.family = AF_INET6;
+			out[cnt++] = ra;
+			if (has_v6)
+				*has_v6 = true;
+		}
+	}
+	return cnt;
+}
+
+static int open_icmp_socket(int family, bool *is_raw)
 {
 	struct timeval tv = { .tv_sec = 0, .tv_usec = 800000 };
+	int proto = (family == AF_INET6) ? IPPROTO_ICMPV6 : IPPROTO_ICMP;
 	int fd;
 
-	fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_ICMP);
+	fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC, proto);
 	if (fd >= 0) {
 		*is_raw = false;
 		if (SOCK_CLOEXEC == 0)
@@ -704,50 +749,82 @@ static int open_icmp_socket(bool *is_raw)
 		(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		return fd;
 	}
-	fd = socket(AF_INET, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_ICMP);
+	fd = socket(family, SOCK_RAW | SOCK_CLOEXEC, proto);
 	if (fd >= 0) {
 		*is_raw = true;
 		if (SOCK_CLOEXEC == 0)
 			(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 		(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#ifdef ICMP6_FILTER
+		if (family == AF_INET6) {
+			struct icmp6_filter filt;
+
+			ICMP6_FILTER_SETBLOCKALL(&filt);
+			ICMP6_FILTER_SETPASS(ICMP6_ECHO_REPLY, &filt);
+			(void)setsockopt(fd, IPPROTO_ICMPV6, ICMP6_FILTER,
+					 &filt, sizeof(filt));
+		}
+#endif
 		return fd;
 	}
 	return -1;
 }
 
 static uint32_t
-probe_icmp_rtt_us(int fd, bool is_raw, struct in_addr dst,
+probe_icmp_rtt_us(int fd4, bool raw4, int fd6, bool raw6,
+		  const struct reflector_addr *dst,
 		  uint16_t ident, uint16_t seq)
 {
-	struct sockaddr_in addr;
+	bool is_v6;
+	int fd;
+	bool is_raw;
+	struct sockaddr_storage addr;
+	socklen_t addr_len;
 	struct icmp_echo_pkt req;
 	struct pollfd pfd;
 	uint64_t t0, deadline;
 
+	if (!dst)
+		return 0;
+	is_v6 = (dst->family == AF_INET6);
+	fd = is_v6 ? fd6 : fd4;
+	is_raw = is_v6 ? raw6 : raw4;
 	if (fd < 0)
 		return 0;
 
 	memset(&addr, 0, sizeof(addr));
-	addr.sin_family = AF_INET;
-	addr.sin_addr = dst;
+	if (is_v6) {
+		struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&addr;
+
+		a6->sin6_family = AF_INET6;
+		a6->sin6_addr = dst->u.v6;
+		addr_len = sizeof(*a6);
+	} else {
+		struct sockaddr_in *a4 = (struct sockaddr_in *)&addr;
+
+		a4->sin_family = AF_INET;
+		a4->sin_addr = dst->u.v4;
+		addr_len = sizeof(*a4);
+	}
 
 	memset(&req, 0, sizeof(req));
-	req.type = 8;
+	req.type = is_v6 ? 128U : 8U;
 	req.code = 0;
 	req.id = htons(ident);
 	req.seq = htons(seq);
 	t0 = monotonic_ns();
 	req.sent_ns = t0;
-	req.csum = icmp_checksum(&req, sizeof(req));
+	/* Kernel fills ICMPv6 checksum (with IPv6 pseudo-header) automatically */
+	req.csum = is_v6 ? 0U : icmp_checksum(&req, sizeof(req));
 
 	if (sendto(fd, &req, sizeof(req), 0,
-		   (struct sockaddr *)&addr, sizeof(addr)) < 0)
+		   (struct sockaddr *)&addr, addr_len) < 0)
 		return 0;
 
 	deadline = t0 + 750000000ULL;
 	while (!g_stop) {
 		uint8_t rbuf[160];
-		struct sockaddr_in from;
+		struct sockaddr_storage from;
 		socklen_t flen = sizeof(from);
 		uint64_t now = monotonic_ns();
 		int timeout_ms;
@@ -770,17 +847,29 @@ probe_icmp_rtt_us(int fd, bool is_raw, struct in_addr dst,
 			     (struct sockaddr *)&from, &flen);
 		if (n <= 0)
 			break;
-		if (from.sin_addr.s_addr != dst.s_addr)
-			continue;
+		if (is_v6) {
+			const struct sockaddr_in6 *f6 = (const struct sockaddr_in6 *)&from;
 
-		if (is_raw) {
-			if (n < 28)
+			if (from.ss_family != AF_INET6 ||
+			    memcmp(&f6->sin6_addr, &dst->u.v6, sizeof(dst->u.v6)) != 0)
 				continue;
-			off = (size_t)(rbuf[0] & 0x0fU) * 4U;
+			/* IPPROTO_ICMPV6 raw/dgram recvfrom never includes IPv6 header */
+			off = 0;
+		} else {
+			const struct sockaddr_in *f4 = (const struct sockaddr_in *)&from;
+
+			if (from.ss_family != AF_INET ||
+			    f4->sin_addr.s_addr != dst->u.v4.s_addr)
+				continue;
+			if (is_raw) {
+				if (n < 28)
+					continue;
+				off = (size_t)(rbuf[0] & 0x0fU) * 4U;
+			}
 		}
 		if ((size_t)n < off + 8U)
 			continue;
-		if (rbuf[off] != 0)
+		if (rbuf[off] != (is_v6 ? 129U : 0U))
 			continue;
 		if (!is_raw) {
 			uint16_t rseq;
@@ -922,38 +1011,23 @@ int main(int argc, char **argv)
 	if (q0_pct > 100U)
 		q0_pct = 100U;
 
-	struct in_addr reflectors[MAX_REFLECTORS];
+	struct reflector_addr reflectors[MAX_REFLECTORS];
 	int refl_cnt = 0, refl_idx = 0;
+	bool has_v4_refl = false, has_v6_refl = false;
 	struct port_set wan_ports, lan_ports;
-	int ctl_fd = -1, seddr_fd = -1, icmp_fd = -1;
-	bool icmp_raw = false;
+	int ctl_fd = -1, seddr_fd = -1, icmp4_fd = -1, icmp6_fd = -1;
+	bool icmp4_raw = false, icmp6_raw = false;
 	const volatile struct zte_seddr_sqm_telemetry *seddr_map = NULL;
 
 	if (base_up == 0 && base_down == 0)
 		return 0;
 
-	{
-		char rbuf[256], *save = NULL, *tok;
-
-		snprintf(rbuf, sizeof(rbuf), "%s", refl_arg);
-		for (tok = strtok_r(rbuf, " ,\t", &save);
-		     tok && refl_cnt < MAX_REFLECTORS;
-		     tok = strtok_r(NULL, " ,\t", &save)) {
-			if (inet_pton(AF_INET, tok, &reflectors[refl_cnt]) == 1)
-				refl_cnt++;
-		}
-	}
+	refl_cnt = parse_reflector_list(refl_arg, reflectors, MAX_REFLECTORS,
+					&has_v4_refl, &has_v6_refl);
 	if (refl_cnt == 0) {
-		static const char * const fallback_refls[] = {
-			"223.5.5.5", "119.29.29.29", "114.114.114.114"
-		};
-
-		for (size_t i = 0;
-		     i < sizeof(fallback_refls) / sizeof(fallback_refls[0]) &&
-		     refl_cnt < MAX_REFLECTORS; i++) {
-			if (inet_pton(AF_INET, fallback_refls[i], &reflectors[refl_cnt]) == 1)
-				refl_cnt++;
-		}
+		refl_cnt = parse_reflector_list("223.5.5.5 119.29.29.29 114.114.114.114",
+						reflectors, MAX_REFLECTORS,
+						&has_v4_refl, &has_v6_refl);
 	}
 	if (refl_cnt == 0)
 		return 0;
@@ -970,7 +1044,10 @@ int main(int argc, char **argv)
 			seddr_map = (const volatile struct zte_seddr_sqm_telemetry *)m;
 	}
 
-	icmp_fd = open_icmp_socket(&icmp_raw);
+	if (has_v4_refl)
+		icmp4_fd = open_icmp_socket(AF_INET, &icmp4_raw);
+	if (has_v6_refl)
+		icmp6_fd = open_icmp_socket(AF_INET6, &icmp6_raw);
 	uint64_t last_sock_retry_ns = monotonic_ns();
 
 	uint32_t min_up = (uint32_t)(((uint64_t)base_up * (uint64_t)min_pct) / 100ULL);
@@ -1001,13 +1078,17 @@ int main(int argc, char **argv)
 		maybe_flush_mac_history(&hs, false);
 
 		uint64_t now_ns = monotonic_ns();
-		if ((icmp_fd < 0 || ctl_fd < 0) &&
+		if (((has_v4_refl && icmp4_fd < 0) ||
+		     (has_v6_refl && icmp6_fd < 0) ||
+		     ctl_fd < 0) &&
 		    (now_ns - last_sock_retry_ns) >= 5000000000ULL) {
 			last_sock_retry_ns = now_ns;
 			if (ctl_fd < 0)
 				ctl_fd = open(NPU_CTL_DEV_PATH, O_RDWR | O_CLOEXEC);
-			if (icmp_fd < 0)
-				icmp_fd = open_icmp_socket(&icmp_raw);
+			if (has_v4_refl && icmp4_fd < 0)
+				icmp4_fd = open_icmp_socket(AF_INET, &icmp4_raw);
+			if (has_v6_refl && icmp6_fd < 0)
+				icmp6_fd = open_icmp_socket(AF_INET6, &icmp6_raw);
 		}
 
 		uint64_t dt_ns = 1000000000ULL;
@@ -1054,14 +1135,15 @@ int main(int argc, char **argv)
 			 * congested RTT as baseline.
 			 */
 			uint32_t idle_rtt = 0;
-			if (icmp_fd >= 0 &&
+			if ((icmp4_fd >= 0 || icmp6_fd >= 0) &&
 			    (refl_base_rtt_us[refl_idx] == 0 ||
 			     (now_ns - last_idle_probe_ns) >= 20000000000ULL)) {
 				int cur_idx = refl_idx;
 
 				refl_idx = (refl_idx + 1) % refl_cnt;
-				idle_rtt = probe_icmp_rtt_us(icmp_fd, icmp_raw,
-							     reflectors[cur_idx],
+				idle_rtt = probe_icmp_rtt_us(icmp4_fd, icmp4_raw,
+							     icmp6_fd, icmp6_raw,
+							     &reflectors[cur_idx],
 							     icmp_ident, icmp_seq++);
 				last_idle_probe_ns = now_ns;
 				if (idle_rtt > 0) {
@@ -1092,8 +1174,9 @@ int main(int argc, char **argv)
 		}
 
 		int cur_idx = refl_idx;
-		uint32_t rtt_us = probe_icmp_rtt_us(icmp_fd, icmp_raw,
-						    reflectors[cur_idx],
+		uint32_t rtt_us = probe_icmp_rtt_us(icmp4_fd, icmp4_raw,
+						    icmp6_fd, icmp6_raw,
+						    &reflectors[cur_idx],
 						    icmp_ident, icmp_seq++);
 		refl_idx = (refl_idx + 1) % refl_cnt;
 
@@ -1245,8 +1328,10 @@ int main(int argc, char **argv)
 		close(seddr_fd);
 	if (ctl_fd >= 0)
 		close(ctl_fd);
-	if (icmp_fd >= 0)
-		close(icmp_fd);
+	if (icmp4_fd >= 0)
+		close(icmp4_fd);
+	if (icmp6_fd >= 0)
+		close(icmp6_fd);
 	close_port_set(&wan_ports);
 	close_port_set(&lan_ports);
 	unlink(STATE_OUT_PATH);
