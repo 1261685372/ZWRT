@@ -24,8 +24,10 @@
 #define MAC_GUARD_FLAG_PATH	"/var/run/sqm-npu-mac-guard.enable"
 #define MAC_GUARD_STATE_PATH	"/var/run/sqm-npu-mac-pol.state"
 #define CONN_PREV_PATH		"/tmp/sqm-npu-conn.prev"
-#define DNSMASQ_SET_PATH	"/tmp/dnsmasq.d/sqm-npu-sets.conf"
+#define DNSMASQ_SET_FILE	"sqm-npu-sets.conf"
+#define DNSMASQ_SET_PATH	"/tmp/dnsmasq.d/" DNSMASQ_SET_FILE
 #define DHCP_LEASES_PATH	"/tmp/dhcp.leases"
+#define DHCP_UCI_PATH		"/etc/config/dhcp"
 #define SQM_UCI_PATH		"/etc/config/sqm-npu"
 
 extern void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out);
@@ -435,7 +437,7 @@ static bool zc_format_dscp(const char *s, char *out, size_t out_sz)
 {
 	static const char * const k_dscp_names[] = {
 		"cs0", "cs1", "cs2", "cs3", "cs4", "cs5", "cs6", "cs7",
-		"be", "ef", "va", "le",
+		"be", "ef", "va", "le", "lephb",
 		"af11", "af12", "af13", "af21", "af22", "af23",
 		"af31", "af32", "af33", "af41", "af42", "af43"
 	};
@@ -484,6 +486,9 @@ static bool zc_format_dscp(const char *s, char *out, size_t out_sz)
 	} else {
 		for (size_t i = 0; i < sizeof(k_dscp_names) / sizeof(k_dscp_names[0]); i++) {
 			if (strcmp(tok, k_dscp_names[i]) == 0) {
+				/* nftables 1.1.x names RFC 8622 DSCP 0x01 "lephb", not "le". */
+				if (strcmp(tok, "le") == 0)
+					snprintf(tok, sizeof(tok), "lephb");
 				ok = true;
 				break;
 			}
@@ -550,6 +555,219 @@ struct lease_entry {
 	char ip[64];
 	char hostname[64];
 };
+
+struct dhcp_static_host {
+	uint8_t mac[6];
+	bool has_mac;
+	bool conflict;
+	char ip[64];
+	char name[64];
+};
+
+static void utf8_copy_safe(char *dst, size_t dst_sz, const char *src)
+{
+	if (!dst || dst_sz == 0)
+		return;
+	if (!src || !*src) {
+		dst[0] = '\0';
+		return;
+	}
+	size_t max_len = dst_sz - 1U;
+	size_t slen = strlen(src);
+	if (slen <= max_len) {
+		memcpy(dst, src, slen + 1U);
+		return;
+	}
+	/* Trim back to a valid UTF-8 character boundary so multi-byte CJK names never split. */
+	size_t cut = max_len;
+	while (cut > 0 && ((unsigned char)src[cut] & 0xc0U) == 0x80U)
+		cut--;
+	if (cut > 0) {
+		unsigned char lead = (unsigned char)src[cut];
+		size_t need = 1U;
+		if ((lead & 0xe0U) == 0xc0U)
+			need = 2U;
+		else if ((lead & 0xf0U) == 0xe0U)
+			need = 3U;
+		else if ((lead & 0xf8U) == 0xf0U)
+			need = 4U;
+		if (cut + need <= max_len)
+			cut += need;
+	}
+	memcpy(dst, src, cut);
+	dst[cut] = '\0';
+}
+
+static size_t load_dhcp_static_hosts(struct dhcp_static_host *out, size_t cap)
+{
+	struct zc_uci_doc ddoc;
+	size_t n = 0;
+
+	if (!out || cap == 0)
+		return 0;
+	if (zc_uci_load(DHCP_UCI_PATH, &ddoc) != 0)
+		return 0;
+
+	for (const struct zc_uci_sec *s = ddoc.secs; s; s = s->next) {
+		if (strcmp(s->type, "host") != 0)
+			continue;
+		if (strcmp(zc_uci_get(s, "enable", "1"), "0") == 0)
+			continue;
+		const char *raw_nm = zc_uci_get(s, "name", "");
+		if (!raw_nm)
+			continue;
+		while (*raw_nm && isspace((unsigned char)*raw_nm))
+			raw_nm++;
+		size_t nlen = strlen(raw_nm);
+		while (nlen > 0 && isspace((unsigned char)raw_nm[nlen - 1U]))
+			nlen--;
+		if (nlen == 0)
+			continue;
+
+		char clean_nm[64];
+		char tmp_nm[256];
+		if (nlen >= sizeof(tmp_nm))
+			nlen = sizeof(tmp_nm) - 1U;
+		memcpy(tmp_nm, raw_nm, nlen);
+		tmp_nm[nlen] = '\0';
+		utf8_copy_safe(clean_nm, sizeof(clean_nm), tmp_nm);
+		if (!clean_nm[0])
+			continue;
+
+		const char *raw_ip = zc_uci_get(s, "ip", "");
+		char clean_ip[64] = "";
+		struct in_addr v4;
+		if (raw_ip && *raw_ip && strcmp(raw_ip, "ignore") != 0 &&
+		    inet_pton(AF_INET, raw_ip, &v4) == 1)
+			snprintf(clean_ip, sizeof(clean_ip), "%s", raw_ip);
+
+		bool added_any_mac = false;
+		for (const struct zc_uci_opt *o = s->opts; o; o = o->next) {
+			if (!o->key || strcmp(o->key, "mac") != 0 || !o->val || !*o->val)
+				continue;
+			char mbuf[256], *msave = NULL;
+			snprintf(mbuf, sizeof(mbuf), "%s", o->val);
+			for (char *mt = strtok_r(mbuf, " \t,;", &msave);
+			     mt; mt = strtok_r(NULL, " \t,;", &msave)) {
+				uint8_t mac[6];
+				if (strchr(mt, '*') != NULL || !parse_mac_str(mt, mac))
+					continue;
+				added_any_mac = true;
+				size_t existing = n;
+				for (size_t k = 0; k < n; k++) {
+					if (out[k].has_mac &&
+					    memcmp(out[k].mac, mac, 6) == 0) {
+						existing = k;
+						break;
+					}
+				}
+				if (existing < n) {
+					if (strcmp(out[existing].name, clean_nm) != 0)
+						out[existing].conflict = true;
+					if (!out[existing].ip[0] && clean_ip[0])
+						snprintf(out[existing].ip,
+							 sizeof(out[existing].ip),
+							 "%s", clean_ip);
+				} else if (n < cap) {
+					memset(&out[n], 0, sizeof(out[n]));
+					memcpy(out[n].mac, mac, 6);
+					out[n].has_mac = true;
+					snprintf(out[n].ip, sizeof(out[n].ip),
+						 "%s", clean_ip);
+					snprintf(out[n].name, sizeof(out[n].name),
+						 "%s", clean_nm);
+					n++;
+				}
+			}
+		}
+
+		if (!added_any_mac && clean_ip[0] && n < cap) {
+			size_t existing = n;
+			for (size_t k = 0; k < n; k++) {
+				if (!out[k].has_mac &&
+				    strcmp(out[k].ip, clean_ip) == 0) {
+					existing = k;
+					break;
+				}
+			}
+			if (existing < n) {
+				if (strcmp(out[existing].name, clean_nm) != 0)
+					out[existing].conflict = true;
+			} else {
+				memset(&out[n], 0, sizeof(out[n]));
+				out[n].has_mac = false;
+				snprintf(out[n].ip, sizeof(out[n].ip), "%s", clean_ip);
+				snprintf(out[n].name, sizeof(out[n].name), "%s", clean_nm);
+				n++;
+			}
+		}
+	}
+
+	zc_uci_free(&ddoc);
+	return n;
+}
+
+static void resolve_client_hostname(const uint8_t mac[6],
+				    const char *ip_hint,
+				    const struct dhcp_static_host *dhosts,
+				    size_t ndhost,
+				    const struct lease_entry *leases,
+				    size_t nlease,
+				    const struct zc_uci_doc *sqm_doc,
+				    const char *fallback_host,
+				    char *out, size_t out_sz)
+{
+	if (!out || out_sz == 0)
+		return;
+	out[0] = '\0';
+
+	/* 1. Highest priority: /etc/config/dhcp static lease remark/name (Issue #12) */
+	for (size_t d = 0; d < ndhost; d++) {
+		if (dhosts[d].has_mac && !dhosts[d].conflict &&
+		    memcmp(dhosts[d].mac, mac, 6) == 0 && dhosts[d].name[0]) {
+			utf8_copy_safe(out, out_sz, dhosts[d].name);
+			return;
+		}
+	}
+	if (ip_hint && *ip_hint) {
+		for (size_t d = 0; d < ndhost; d++) {
+			if (!dhosts[d].has_mac && !dhosts[d].conflict &&
+			    strcmp(dhosts[d].ip, ip_hint) == 0 && dhosts[d].name[0]) {
+				utf8_copy_safe(out, out_sz, dhosts[d].name);
+				return;
+			}
+		}
+	}
+
+	/* 2. Active DHCP lease hostname (/tmp/dhcp.leases) */
+	for (size_t l = 0; l < nlease; l++) {
+		if (memcmp(leases[l].mac, mac, 6) == 0 && leases[l].hostname[0]) {
+			utf8_copy_safe(out, out_sz, leases[l].hostname);
+			return;
+		}
+	}
+
+	/* 3. SQM mac_policy custom remark (skip policies with empty name) */
+	if (sqm_doc) {
+		char mac_s[20];
+		format_mac_str(mac, mac_s);
+		for (const struct zc_uci_sec *s = sqm_doc->secs; s; s = s->next) {
+			if (strcmp(s->type, "mac_policy") != 0)
+				continue;
+			if (!strcasecmp(zc_uci_get(s, "mac", ""), mac_s)) {
+				const char *nm = zc_uci_get(s, "name", "");
+				if (nm && *nm) {
+					utf8_copy_safe(out, out_sz, nm);
+					return;
+				}
+			}
+		}
+	}
+
+	/* 4. Historical cached hostname */
+	if (fallback_host && *fallback_host)
+		utf8_copy_safe(out, out_sz, fallback_host);
+}
 
 static size_t load_arp_table(struct arp_entry *out, size_t cap)
 {
@@ -2249,6 +2467,8 @@ static int cmd_status_json(void)
 
 /* --- Per-MAC Client Behavior, Low-Wear Daily History & Time-Policy Snapshot (0x09) --- */
 struct hist_host_ctx {
+	const struct dhcp_static_host *dhosts;
+	size_t ndhost;
 	const struct lease_entry *leases;
 	size_t nlease;
 	const struct zc_uci_doc *doc;
@@ -2258,7 +2478,6 @@ static void hist_lookup_hostname(const uint8_t mac[6], char *out,
 				 size_t out_sz, void *vctx)
 {
 	const struct hist_host_ctx *ctx = (const struct hist_host_ctx *)vctx;
-	char mac_s[20];
 
 	if (!out || out_sz == 0)
 		return;
@@ -2266,28 +2485,9 @@ static void hist_lookup_hostname(const uint8_t mac[6], char *out,
 	if (!ctx)
 		return;
 
-	for (size_t l = 0; l < ctx->nlease; l++) {
-		if (memcmp(ctx->leases[l].mac, mac, 6) == 0 &&
-		    ctx->leases[l].hostname[0]) {
-			snprintf(out, out_sz, "%.*s", (int)(out_sz - 1U),
-				 ctx->leases[l].hostname);
-			return;
-		}
-	}
-	if (ctx->doc) {
-		format_mac_str(mac, mac_s);
-		for (const struct zc_uci_sec *s = ctx->doc->secs; s; s = s->next) {
-			if (strcmp(s->type, "mac_policy") != 0)
-				continue;
-			if (!strcasecmp(zc_uci_get(s, "mac", ""), mac_s)) {
-				const char *nm = zc_uci_get(s, "name", "");
-				if (nm && *nm)
-					snprintf(out, out_sz, "%.*s",
-						 (int)(out_sz - 1U), nm);
-				return;
-			}
-		}
-	}
+	resolve_client_hostname(mac, NULL, ctx->dhosts, ctx->ndhost,
+				ctx->leases, ctx->nlease, ctx->doc, NULL,
+				out, out_sz);
 }
 
 static const char *mac_pol_state_str(uint8_t s)
@@ -2318,9 +2518,11 @@ static int cmd_hist_flush(bool force, bool emit_json)
 	struct zte_npu_sqm_mac_snap_req mreq;
 	struct zte_npu_sqm_mac_rec *macs = calloc(SQM_HIST_MAX_MACS, sizeof(*macs));
 	struct lease_entry *leases = calloc(128, sizeof(*leases));
-	if (!macs || !leases) {
+	struct dhcp_static_host *dhosts = calloc(256, sizeof(*dhosts));
+	if (!macs || !leases || !dhosts) {
 		free(macs);
 		free(leases);
+		free(dhosts);
 		return 1;
 	}
 
@@ -2338,7 +2540,10 @@ static int cmd_hist_flush(bool force, bool emit_json)
 	struct zc_uci_doc doc;
 	bool have_uci = (zc_uci_load(SQM_UCI_PATH, &doc) == 0);
 	size_t nlease = load_dhcp_leases(leases, 128);
+	size_t ndhost = load_dhcp_static_hosts(dhosts, 256);
 	struct hist_host_ctx hctx = {
+		.dhosts = dhosts,
+		.ndhost = ndhost,
 		.leases = leases,
 		.nlease = nlease,
 		.doc = have_uci ? &doc : NULL,
@@ -2354,6 +2559,7 @@ static int cmd_hist_flush(bool force, bool emit_json)
 
 	if (have_uci)
 		zc_uci_free(&doc);
+	free(dhosts);
 	free(leases);
 	free(macs);
 	return rc == 0 ? 0 : 1;
@@ -2573,11 +2779,12 @@ static int cmd_mac_snap_json(int argc, char **argv)
 	struct sqm_hist_meta *hmeta = calloc(1, sizeof(*hmeta));
 	struct lease_entry *leases = calloc(128, sizeof(*leases));
 	struct arp_entry *arps = calloc(128, sizeof(*arps));
+	struct dhcp_static_host *dhosts = calloc(256, sizeof(*dhosts));
 
 	if (!macs || !rules || !audits || !fsnap || !fcaps ||
-	    !htbl || !hmeta || !leases || !arps) {
+	    !htbl || !hmeta || !leases || !arps || !dhosts) {
 		free(macs); free(rules); free(audits); free(fsnap); free(fcaps);
-		free(htbl); free(hmeta); free(leases); free(arps);
+		free(htbl); free(hmeta); free(leases); free(arps); free(dhosts);
 		return 1;
 	}
 
@@ -2616,6 +2823,7 @@ static int cmd_mac_snap_json(int argc, char **argv)
 
 	size_t nlease = load_dhcp_leases(leases, 128);
 	size_t narp = load_arp_table(arps, 128);
+	size_t ndhost = load_dhcp_static_hosts(dhosts, 256);
 
 	struct zc_buf jb;
 	zc_buf_init(&jb, 16384);
@@ -2650,8 +2858,6 @@ static int cmd_mac_snap_json(int argc, char **argv)
 			if (memcmp(leases[l].mac, mr->mac, 6) == 0) {
 				if (!ip_s[0])
 					snprintf(ip_s, sizeof(ip_s), "%s", leases[l].ip);
-				if (leases[l].hostname[0])
-					snprintf(host_s, sizeof(host_s), "%s", leases[l].hostname);
 				break;
 			}
 		}
@@ -2663,20 +2869,19 @@ static int cmd_mac_snap_json(int argc, char **argv)
 				}
 			}
 		}
-		if (have_uci && !host_s[0]) {
-			for (const struct zc_uci_sec *s = doc.secs; s; s = s->next) {
-				if (strcmp(s->type, "mac_policy") != 0)
-					continue;
-				if (!strcasecmp(zc_uci_get(s, "mac", ""), mac_s)) {
-					const char *nm = zc_uci_get(s, "name", "");
-					if (nm && *nm)
-						snprintf(host_s, sizeof(host_s), "%s", nm);
+		if (!ip_s[0]) {
+			for (size_t d = 0; d < ndhost; d++) {
+				if (dhosts[d].has_mac && memcmp(dhosts[d].mac, mr->mac, 6) == 0 &&
+				    dhosts[d].ip[0]) {
+					snprintf(ip_s, sizeof(ip_s), "%s", dhosts[d].ip);
 					break;
 				}
 			}
 		}
-		if (!host_s[0] && mr->hostname[0])
-			snprintf(host_s, sizeof(host_s), "%s", mr->hostname);
+		resolve_client_hostname(mr->mac, ip_s, dhosts, ndhost,
+					leases, nlease,
+					have_uci ? &doc : NULL, mr->hostname,
+					host_s, sizeof(host_s));
 
 		if (i > 0)
 			zc_buf_puts(&jb, ",");
@@ -2815,12 +3020,10 @@ static int cmd_mac_snap_json(int argc, char **argv)
 		bool acust = false;
 
 		format_mac_str(ar->mac, mac_s);
-		for (size_t l = 0; l < nlease; l++) {
-			if (memcmp(leases[l].mac, ar->mac, 6) == 0 && leases[l].hostname[0]) {
-				snprintf(host_s, sizeof(host_s), "%s", leases[l].hostname);
-				break;
-			}
-		}
+		resolve_client_hostname(ar->mac, NULL, dhosts, ndhost,
+					leases, nlease,
+					have_uci ? &doc : NULL, NULL,
+					host_s, sizeof(host_s));
 		if (ar->app_id > 0U)
 			zc_oaf_resolve_label(&app_cat, ar->app_id, acid, NULL,
 					     &acid, &acust, app_n, sizeof(app_n),
@@ -2905,6 +3108,7 @@ static int cmd_mac_snap_json(int argc, char **argv)
 	free(hmeta);
 	free(leases);
 	free(arps);
+	free(dhosts);
 	return 0;
 }
 
@@ -3463,37 +3667,102 @@ static int cmd_connections_json(void)
 }
 
 /* --- Policy / OAF / nftables Pipe Engine --- */
-static void sync_dnsmasq_sets(bool enable_dns, const struct zc_buf *dnsmasq_rules)
+static size_t collect_dnsmasq_confdirs(char dirs[][256], size_t cap)
 {
-	char rel[384], dir_rel[384];
-	const char *target = zc_rel_path(DNSMASQ_SET_PATH, rel, sizeof(rel));
+	size_t n = 0;
+	char tmp_rel[384];
 
-	if (!enable_dns || !dnsmasq_rules || dnsmasq_rules->len == 0) {
-		if (unlink(target) == 0 && !zc_root_prefix()[0] &&
-		    access("/etc/init.d/dnsmasq", X_OK) == 0) {
-			char *av[] = { "/etc/init.d/dnsmasq", "reload", NULL };
-			struct zc_buf dummy;
-			zc_buf_init(&dummy, 128);
-			(void)zc_exec_capture(av, &dummy);
-			zc_buf_free(&dummy);
+	/* 1. Scan active /tmp/dnsmasq*.d directories created by OpenWrt dnsmasq.init */
+	DIR *dp = opendir(zc_rel_path("/tmp", tmp_rel, sizeof(tmp_rel)));
+	if (dp) {
+		struct dirent *de;
+		while ((de = readdir(dp)) != NULL && n < cap) {
+			const char *nm = de->d_name;
+			size_t len = strlen(nm);
+			if (len < 9U || strncmp(nm, "dnsmasq", 7U) != 0 ||
+			    strcmp(nm + len - 2U, ".d") != 0)
+				continue;
+			char full[256], full_rel[384];
+			int fn = snprintf(full, sizeof(full), "/tmp/%s", nm);
+			if (fn <= 0 || (size_t)fn >= sizeof(full))
+				continue;
+			struct stat st;
+			if (stat(zc_rel_path(full, full_rel, sizeof(full_rel)), &st) != 0 ||
+			    !S_ISDIR(st.st_mode))
+				continue;
+			bool dup = false;
+			for (size_t i = 0; i < n; i++) {
+				if (strcmp(dirs[i], full) == 0) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup)
+				snprintf(dirs[n++], 256, "%s", full);
 		}
-		return;
+		closedir(dp);
 	}
 
-	if (!zc_root_prefix()[0] && access("/usr/sbin/dnsmasq", X_OK) == 0) {
-		char *vav[] = { "/usr/sbin/dnsmasq", "-v", NULL };
-		struct zc_buf vb;
-		zc_buf_init(&vb, 512);
-		(void)zc_exec_capture(vav, &vb);
-		bool has_nftset = (vb.data && strstr(vb.data, " nftset") != NULL);
-		zc_buf_free(&vb);
-		if (!has_nftset) {
-			(void)unlink(target);
-			return;
+	/* 2. Also include any explicit confdir from /etc/config/dhcp dnsmasq sections */
+	struct zc_uci_doc ddoc;
+	if (zc_uci_load(DHCP_UCI_PATH, &ddoc) == 0) {
+		for (const struct zc_uci_sec *s = ddoc.secs; s && n < cap; s = s->next) {
+			if (strcmp(s->type, "dnsmasq") != 0)
+				continue;
+			const char *cd = zc_uci_get(s, "confdir", "");
+			if (!cd || cd[0] != '/' || strstr(cd, "..") != NULL)
+				continue;
+			char clean[256];
+			const char *comma = strchr(cd, ',');
+			size_t clen = comma ? (size_t)(comma - cd) : strlen(cd);
+			while (clen > 1U && cd[clen - 1U] == '/')
+				clen--;
+			if (clen == 0U || clen >= sizeof(clean))
+				continue;
+			memcpy(clean, cd, clen);
+			clean[clen] = '\0';
+			bool dup = false;
+			for (size_t i = 0; i < n; i++) {
+				if (strcmp(dirs[i], clean) == 0) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup)
+				snprintf(dirs[n++], 256, "%s", clean);
 		}
+		zc_uci_free(&ddoc);
 	}
 
-	(void)mkdir(zc_rel_path("/tmp/dnsmasq.d", dir_rel, sizeof(dir_rel)), 0755);
+	if (n == 0 && cap > 0)
+		snprintf(dirs[n++], 256, "/tmp/dnsmasq.d");
+	return n;
+}
+
+static void restart_dnsmasq_if_live(void)
+{
+	if (!zc_root_prefix()[0] && access("/etc/init.d/dnsmasq", X_OK) == 0) {
+		/*
+		 * dnsmasq SIGHUP (init reload) does NOT re-parse --conf-dir
+		 * nftset= rules; a restart is required only when files changed.
+		 */
+		char *av[] = { "/etc/init.d/dnsmasq", "restart", NULL };
+		struct zc_buf dummy;
+		zc_buf_init(&dummy, 128);
+		(void)zc_exec_capture(av, &dummy);
+		zc_buf_free(&dummy);
+	}
+}
+
+static bool write_dnsmasq_set_file(const char *dir, const struct zc_buf *dnsmasq_rules)
+{
+	char abs_p[320], rel[384], dir_rel[384];
+	int pn = snprintf(abs_p, sizeof(abs_p), "%s/%s", dir, DNSMASQ_SET_FILE);
+	if (pn <= 0 || (size_t)pn >= sizeof(abs_p))
+		return false;
+
+	const char *target = zc_rel_path(abs_p, rel, sizeof(rel));
+	(void)mkdir(zc_rel_path(dir, dir_rel, sizeof(dir_rel)), 0755);
 
 	FILE *ef = fopen(target, "rb");
 	if (ef) {
@@ -3506,7 +3775,7 @@ static void sync_dnsmasq_sets(bool enable_dns, const struct zc_buf *dnsmasq_rule
 			    memcmp(old, dnsmasq_rules->data, (size_t)sz) == 0) {
 				free(old);
 				fclose(ef);
-				return;
+				return false;
 			}
 			free(old);
 		}
@@ -3516,24 +3785,68 @@ static void sync_dnsmasq_sets(bool enable_dns, const struct zc_buf *dnsmasq_rule
 	char tmp_p[432];
 	int tn = snprintf(tmp_p, sizeof(tmp_p), "%s.tmp.%d", target, (int)getpid());
 	if (tn <= 0 || (size_t)tn >= sizeof(tmp_p))
-		return;
+		return false;
 	FILE *wf = fopen(tmp_p, "wb");
 	if (!wf)
-		return;
+		return false;
 	size_t nw = dnsmasq_rules->len > 0 ?
 		    fwrite(dnsmasq_rules->data, 1, dnsmasq_rules->len, wf) : 0U;
 	if (fclose(wf) != 0 || nw != dnsmasq_rules->len || rename(tmp_p, target) != 0) {
 		(void)unlink(tmp_p);
+		return false;
+	}
+	return true;
+}
+
+static void sync_dnsmasq_sets(bool enable_dns, const struct zc_buf *dnsmasq_rules)
+{
+	char dirs[8][256];
+	size_t ndirs = collect_dnsmasq_confdirs(dirs, 8);
+	bool changed = false;
+
+	if (!enable_dns || !dnsmasq_rules || dnsmasq_rules->len == 0) {
+		char rel[384], abs_p[320];
+		for (size_t i = 0; i < ndirs; i++) {
+			int pn = snprintf(abs_p, sizeof(abs_p), "%s/%s",
+					  dirs[i], DNSMASQ_SET_FILE);
+			if (pn > 0 && (size_t)pn < sizeof(abs_p) &&
+			    unlink(zc_rel_path(abs_p, rel, sizeof(rel))) == 0)
+				changed = true;
+		}
+		if (unlink(zc_rel_path(DNSMASQ_SET_PATH, rel, sizeof(rel))) == 0)
+			changed = true;
+		if (changed)
+			restart_dnsmasq_if_live();
 		return;
 	}
 
-	if (!zc_root_prefix()[0] && access("/etc/init.d/dnsmasq", X_OK) == 0) {
-		char *av[] = { "/etc/init.d/dnsmasq", "reload", NULL };
-		struct zc_buf dummy;
-		zc_buf_init(&dummy, 128);
-		(void)zc_exec_capture(av, &dummy);
-		zc_buf_free(&dummy);
+	if (!zc_root_prefix()[0] && access("/usr/sbin/dnsmasq", X_OK) == 0) {
+		char *vav[] = { "/usr/sbin/dnsmasq", "-v", NULL };
+		struct zc_buf vb;
+		zc_buf_init(&vb, 512);
+		(void)zc_exec_capture(vav, &vb);
+		bool has_nftset = (vb.data && strstr(vb.data, " nftset") != NULL);
+		zc_buf_free(&vb);
+		if (!has_nftset) {
+			char rel[384], abs_p[320];
+			for (size_t i = 0; i < ndirs; i++) {
+				int pn = snprintf(abs_p, sizeof(abs_p), "%s/%s",
+						  dirs[i], DNSMASQ_SET_FILE);
+				if (pn > 0 && (size_t)pn < sizeof(abs_p))
+					(void)unlink(zc_rel_path(abs_p, rel, sizeof(rel)));
+			}
+			(void)unlink(zc_rel_path(DNSMASQ_SET_PATH, rel, sizeof(rel)));
+			return;
+		}
 	}
+
+	for (size_t i = 0; i < ndirs; i++) {
+		if (write_dnsmasq_set_file(dirs[i], dnsmasq_rules))
+			changed = true;
+	}
+
+	if (changed)
+		restart_dnsmasq_if_live();
 }
 
 static int cmd_oaf_reload(void)
@@ -3586,20 +3899,23 @@ static int cmd_oaf_reload(void)
 	return rc == 0 ? 0 : 1;
 }
 
-static void append_nft_port_match(struct zc_buf *nb, const char *dir_kw,
-				  const char *expr)
+static bool append_nft_port_match(struct zc_buf *nb, const char *proto,
+				  const char *dir_kw, const char *expr)
 {
 	char norm[160];
 	bool neg = false, multi = false;
 
-	if (!expr || !*expr)
-		return;
+	if (!proto || !*proto || !expr || !*expr)
+		return false;
 	if (!zc_format_port_spec(expr, norm, sizeof(norm), &neg, &multi))
-		return;
+		return false;
 	if (multi)
-		zc_buf_printf(nb, " %s %s{ %s }", dir_kw, neg ? "!= " : "", norm);
+		zc_buf_printf(nb, " %s %s %s{ %s }", proto, dir_kw,
+			      neg ? "!= " : "", norm);
 	else
-		zc_buf_printf(nb, " %s %s%s", dir_kw, neg ? "!= " : "", norm);
+		zc_buf_printf(nb, " %s %s %s%s", proto, dir_kw,
+			      neg ? "!= " : "", norm);
+	return true;
 }
 
 static void append_nft_addr_match(struct zc_buf *nb, bool is_v6,
@@ -3808,9 +4124,10 @@ static void build_nft_table(const struct zc_uci_doc *doc,
 				if (*norm_dscp)
 					zc_buf_printf(nb, " %s dscp %s", is_v6 ? "ip6" : "ip", norm_dscp);
 				if (protos[pi]) {
-					zc_buf_printf(nb, " %s", protos[pi]);
-					append_nft_port_match(nb, "sport", sp);
-					append_nft_port_match(nb, "dport", dp);
+					bool has_sp = append_nft_port_match(nb, protos[pi], "sport", sp);
+					bool has_dp = append_nft_port_match(nb, protos[pi], "dport", dp);
+					if (!has_sp && !has_dp)
+						zc_buf_printf(nb, " meta l4proto %s", protos[pi]);
 				}
 				zc_buf_printf(nb,
 					      " counter ct mark set 0x%08x comment \"SQM_RULE:%s\"\n",
@@ -4489,7 +4806,7 @@ static int cmd_apply_policy(bool notify_procd)
 			strncat(lan_csv, lan_ports[i], sizeof(lan_csv) - strlen(lan_csv) - 1U);
 		}
 		const char *raw_refl = zc_uci_get(wan, "autorate_reflectors",
-						  "1.1.1.1 223.5.5.5 119.29.29.29");
+						  "223.5.5.5 119.29.29.29 114.114.114.114");
 		char refl_work[256], refl_clean[256] = "";
 		snprintf(refl_work, sizeof(refl_work), "%s", raw_refl ? raw_refl : "");
 		char *rsave = NULL;
@@ -4511,18 +4828,18 @@ static int cmd_apply_policy(bool notify_procd)
 		}
 		if (rcnt == 0U)
 			snprintf(refl_clean, sizeof(refl_clean),
-				 "1.1.1.1 223.5.5.5 119.29.29.29");
+				 "223.5.5.5 119.29.29.29 114.114.114.114");
 
 		uint32_t min_pct = zc_uci_get_u32(wan, "autorate_min_pct", 35U);
-		uint32_t max_pct = zc_uci_get_u32(wan, "autorate_max_pct", 100U);
+		uint32_t max_pct = zc_uci_get_u32(wan, "autorate_max_pct", 105U);
 		if (min_pct < 10U)
 			min_pct = 10U;
 		if (min_pct > 100U)
 			min_pct = 100U;
 		if (max_pct < 10U)
 			max_pct = 10U;
-		if (max_pct > 100U)
-			max_pct = 100U;
+		if (max_pct > 120U)
+			max_pct = 120U;
 		if (min_pct > max_pct)
 			min_pct = max_pct;
 

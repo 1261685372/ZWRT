@@ -1017,7 +1017,7 @@ return view.extend({
 			}, [
 				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;gap:6px;' }, [
 					E('strong', { 'style': 'font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' },
-						c.hostname || c.ip || c.mac),
+						[c.hostname || c.ip || c.mac]),
 					renderPolicyBadge(c)
 				]),
 				E('div', { 'style': 'font-size:11.5px;color:#64748b;margin-top:3px;display:flex;justify-content:space-between;' }, [
@@ -1085,7 +1085,7 @@ return view.extend({
 						E('div', { 'class': 'zsqm-sec-hd' }, [
 							E('div', {}, [
 								E('div', { 'class': 'zsqm-sec-title' },
-									(activeClient.hostname || activeClient.ip || activeClient.mac) + ' — 应用流量与活跃时长画像'),
+									[(activeClient.hostname || activeClient.ip || activeClient.mac) + ' — 应用流量与活跃时长画像']),
 								E('div', { 'class': 'zsqm-muted' },
 									activeClient.mac === 'ALL'
 										? ('区间 ' + rangeLabel + ' · 点击任意大类或饼图扇区可查看该类下各应用使用时长、流量与一键限速/管控')
@@ -1399,14 +1399,14 @@ return view.extend({
 		if (initMac !== 'any') {
 			seenMac[initMac] = true;
 			scopeSel.appendChild(E('option', { 'value': initMac, 'selected': '' },
-				'仅限指定终端：' + (opts.hostname ? (opts.hostname + ' · ') : '') + initMac));
+				['仅限指定终端：' + (opts.hostname ? (opts.hostname + ' · ') : '') + initMac]));
 		}
 		clients.forEach(function(cl) {
 			var m = String(cl.mac || '').toLowerCase();
 			if (!m || seenMac[m]) return;
 			seenMac[m] = true;
 			scopeSel.appendChild(E('option', { 'value': m },
-				'仅限终端：' + (cl.hostname || cl.ip || m) + ' (' + m + ')'));
+				['仅限终端：' + (cl.hostname || cl.ip || m) + ' (' + m + ')']));
 		});
 
 		var findExistingLim = function(tVal, mVal) {
@@ -1612,7 +1612,7 @@ return view.extend({
 		ui.showModal(cname + ' — 分类下各应用使用时长与流量明细', [
 			E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 12px;border-radius:10px;background:#f8fafc;border:1px solid #e2e8f0;margin-bottom:12px;' }, [
 				E('div', { 'style': 'font-size:12.5px;color:#334155;' }, [
-					E('strong', {}, scopeTitle),
+					E('strong', {}, [scopeTitle]),
 					' · 识别应用 ', E('strong', {}, String(apps.length)), ' 款',
 					' · 累计使用时长 ', E('strong', { 'style': 'color:#0f766e;' }, fmtDuration(totalCatSec)),
 					' · 累计流量 ', E('strong', {}, fmtBytes(totalCatBytes))
@@ -1759,7 +1759,7 @@ return view.extend({
 			return E('option', {
 				'value': c.mac,
 				'selected': (cur.mac && String(cur.mac).toLowerCase() === String(c.mac).toLowerCase()) ? '' : null
-			}, (c.hostname || c.ip || '终端') + ' (' + c.mac + ')');
+			}, [(c.hostname || c.ip || '终端') + ' (' + c.mac + ')']);
 		})));
 
 		var initModeVal = cur.mode;
@@ -2165,7 +2165,7 @@ return view.extend({
 						'click': function() {
 							self.openMacPolicyModal(cl.mac, cl.hostname || cl.ip);
 						}
-					}, (cl.hostname || cl.ip || cl.mac) + (topApp ? (' · 活跃:' + topApp) : ''));
+					}, [(cl.hostname || cl.ip || cl.mac) + (topApp ? (' · 活跃:' + topApp) : '')]);
 				}))) : '',
 
 				macKeys.length ? E('div', { 'class': 'zsqm-ctl-grid' }, macKeys.map(function(m) {
@@ -2175,7 +2175,7 @@ return view.extend({
 						E('div', { 'style': 'display:flex;justify-content:space-between;align-items:flex-start;gap:8px;' }, [
 							E('div', {}, [
 								E('div', { 'style': 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' }, [
-									E('strong', { 'style': 'font-size:14px;color:#0f172a;' }, grp.title),
+									E('strong', { 'style': 'font-size:14px;color:#0f172a;' }, [grp.title]),
 									cl ? E('span', { 'class': 'zsqm-tag', 'style': 'background:#dcfce7;color:#15803d;' }, '在线') : E('span', { 'class': 'zsqm-tag', 'style': 'background:#f1f5f9;color:#64748b;' }, '离线/待命'),
 									(cl && cl.is_pcdn) ? E('span', { 'class': 'zsqm-badge zsqm-b-blk' }, 'PCDN 异常高上传') : '',
 									(cl && cl.quota_hit) ? E('span', { 'class': 'zsqm-badge zsqm-b-low' }, '配额已触发') : ''
@@ -2321,7 +2321,7 @@ return view.extend({
 						return E('tr', {}, [
 							E('td', {}, E('strong', {}, cleanAppLabel(al.label || al.app_name))),
 							E('td', {}, al.mac
-								? ((cl && cl.hostname ? (cl.hostname + ' · ') : '') + al.mac)
+								? [((cl && cl.hostname ? (cl.hostname + ' · ') : '') + al.mac)]
 								: E('span', { 'class': 'zsqm-badge zsqm-b-vip' }, '全网终端共享')),
 							E('td', {}, '↑ ' + fmtKbps(al.up_kbps) + ' · ↓ ' + fmtKbps(al.down_kbps)),
 							E('td', { 'class': 'zsqm-muted' }, (al.flows || 0) + ' 条 ZCAM/DDR 流'),
@@ -2378,7 +2378,7 @@ return view.extend({
 						return E('tr', {}, [
 							E('td', { 'class': 'zsqm-muted', 'style': 'white-space:nowrap;' }, fmtDuration(a.age_sec || 0) + '前'),
 							E('td', {}, E('span', { 'class': 'zsqm-tag', 'style': 'background:' + meta.bg + ';color:' + meta.fg + ';' }, meta.text)),
-							E('td', {}, (a.hostname ? (a.hostname + ' ') : '') + '(' + (a.mac || '-') + ')'),
+							E('td', {}, [(a.hostname ? (a.hostname + ' ') : '') + '(' + (a.mac || '-') + ')']),
 							E('td', {}, cleanAppLabel((a.cat_name || '其他') + (a.app_name ? (' · ' + a.app_name) : ''))),
 							E('td', { 'class': 'zsqm-muted' }, detail)
 						]);
@@ -2559,7 +2559,7 @@ return view.extend({
 				if (ev.target.value) targetIn.value = ev.target.value;
 			}
 		}, [E('option', { 'value': '' }, '— 从当前在线终端快捷选择 —')].concat((ms.clients || []).map(function(c) {
-			return E('option', { 'value': c.mac }, (c.hostname || c.ip || '终端') + ' (' + c.mac + ')');
+			return E('option', { 'value': c.mac }, [(c.hostname || c.ip || '终端') + ' (' + c.mac + ')']);
 		})));
 		var upIn = E('input', { 'class': 'cbi-input-text', 'type': 'number', 'min': '0', 'value': String(prefillUp !== undefined ? prefillUp : 0) });
 		var downIn = E('input', { 'class': 'cbi-input-text', 'type': 'number', 'min': '0', 'value': String(prefillDown !== undefined ? prefillDown : 50000) });

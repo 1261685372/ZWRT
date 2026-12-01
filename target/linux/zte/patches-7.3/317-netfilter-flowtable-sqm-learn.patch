@@ -1082,7 +1082,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
  
 --- /dev/null
 +++ b/net/netfilter/nf_flow_table_sqm.c
-@@ -0,0 +1,8135 @@
+@@ -0,0 +1,8172 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * NPU-SQM v5: 1000-slot PPU SRAM L3/L4/L7 DPI integration (D-07 + D-11),
@@ -2049,8 +2049,26 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +			best_ev = qhit ? NF_SQM_AUDIT_QUOTA_HIT :
 +					 NF_SQM_AUDIT_APP_LIMIT;
 +			if (nf_sqm_rule_has_l7_filter(r)) {
-+				best_ca = app_id;
-+				best_cc = app_id ? 0U : cat_id;
++				bool matched_app = false;
++
++				if (app_id > 0U) {
++					unsigned int k;
++
++					for (k = 0; k < NF_SQM_RULE_APPS_MAX &&
++						    r->app_ids[k]; k++) {
++						if (r->app_ids[k] == app_id) {
++							matched_app = true;
++							break;
++						}
++					}
++				}
++				if (matched_app) {
++					best_ca = app_id;
++					best_cc = 0U;
++				} else {
++					best_ca = 0U;
++					best_cc = cat_id;
++				}
 +			}
 +		} else if ((r->action == NF_SQM_MAC_POL_VIP ||
 +			    r->action == NF_SQM_MAC_POL_QUEUE) &&
@@ -3908,6 +3926,21 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +				return; /* Respect explicit user flow-cap */
 +			if (c->up_rate_bytes_ps != up_bps ||
 +			    c->down_rate_bytes_ps != dn_bps) {
++				u32 old_dirs = nf_sqm_cap_dirs(c->up_rate_bytes_ps,
++							       c->down_rate_bytes_ps);
++
++				if (new_dirs > old_dirs &&
++				    sqm->cap_hw_dirs_used + (new_dirs - old_dirs) >
++				    nf_sqm_hw_cap_limit()) {
++					c->last_active = now;
++					return;
++				}
++				if (sqm->cap_hw_dirs_used >= old_dirs)
++					sqm->cap_hw_dirs_used =
++						sqm->cap_hw_dirs_used - old_dirs +
++						new_dirs;
++				else
++					sqm->cap_hw_dirs_used = new_dirs;
 +				c->up_rate_bytes_ps = up_bps;
 +				c->down_rate_bytes_ps = dn_bps;
 +				c->gen = nf_sqm_next_cap_seq_locked(sqm, NULL);
@@ -3974,6 +4007,21 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +				return;
 +			if (c->up_rate_bytes_ps != up_bps ||
 +			    c->down_rate_bytes_ps != dn_bps) {
++				u32 old_dirs = nf_sqm_cap_dirs(c->up_rate_bytes_ps,
++							       c->down_rate_bytes_ps);
++
++				if (new_dirs > old_dirs &&
++				    sqm->cap_hw_dirs_used + (new_dirs - old_dirs) >
++				    nf_sqm_hw_cap_limit()) {
++					c->last_active = now;
++					return;
++				}
++				if (sqm->cap_hw_dirs_used >= old_dirs)
++					sqm->cap_hw_dirs_used =
++						sqm->cap_hw_dirs_used - old_dirs +
++						new_dirs;
++				else
++					sqm->cap_hw_dirs_used = new_dirs;
 +				c->up_rate_bytes_ps = up_bps;
 +				c->down_rate_bytes_ps = dn_bps;
 +				c->gen = nf_sqm_next_cap_seq_locked(sqm, NULL);
@@ -4090,12 +4138,12 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +static void nf_sqm_flow_sync_cap(struct net *net, struct nf_sqm_net *sqm,
 +				 struct flow_offload *flow)
 +{
-+	bool orig_is_wan, swapped = false, clear_stale = false;
++	bool orig_is_wan, swapped = false;
 +	struct nf_sqm_addr lan_ip, peer_ip;
 +	u16 lan_port = 0, peer_port = 0;
-+	u16 old_cookie = 0, new_cookie = 0, prev_cookie = 0;
-+	u16 old_id = 0, new_id = 0, prev_id = 0;
-+	u16 flow_app = 0, tag_app = 0, tag_mgen = 0, cap_app = 0;
++	u16 new_cookie = 0, prev_cookie = 0;
++	u16 new_id = 0, prev_id = 0;
++	u16 flow_app = 0, tag_app = 0, tag_mgen = 0, mac_gen = 0, cap_app = 0;
 +	u8 family = 0, l4proto = 0, mac_slot = 0, mac_pol = NF_SQM_MAC_POL_NONE;
 +	u8 flow_cat = 0, tag_cat = 0, tag_mslot = 0, cap_cat = 0;
 +	const u8 *mac_ptr = NULL;
@@ -4127,9 +4175,8 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		flow->sqm_mac_slot = tag_mslot;
 +		flow->sqm_mac_gen = tag_mgen;
 +	}
-+	old_id = flow->sqm_cap_id;
-+	old_cookie = flow->sqm_cap_cookie;
 +	mac_slot = flow->sqm_mac_slot;
++	mac_gen = flow->sqm_mac_gen;
 +	flow_cat = flow->sqm_cat_id;
 +	flow_app = flow->sqm_app_id;
 +	spin_unlock_bh(&flow->hw_lock);
@@ -4140,9 +4187,12 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +				    &lan_ip, &lan_port,
 +				    &peer_ip, &peer_port, &l4proto);
 +
++	/*
++	 * Lock order: sqm->lock -> flow->hw_lock (matches flow_deactivate) so
++	 * cap slot swapping and bound_flows accounting stay strictly atomic.
++	 */
 +	spin_lock_bh(&sqm->lock);
-+	if (mac_slot > 0 && mac_slot <= NF_SQM_MAX_MACS &&
-+	    sqm->macs_pool[mac_slot - 1U].used) {
++	if (nf_sqm_mac_slot_valid_locked(sqm, mac_slot, mac_gen)) {
 +		mac_ptr = sqm->macs_pool[mac_slot - 1U].mac;
 +		mac_pol = nf_sqm_mac_eval_l7_locked(
 +			sqm, mac_ptr, flow_cat, flow_app,
@@ -4162,56 +4212,40 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +					      &peer_ip, peer_port,
 +					      mac_ptr, flow_cat, flow_app,
 +					      mac_pol, now, &new_cookie);
-+	spin_unlock_bh(&sqm->lock);
-+
-+	if (new_id == old_id && new_cookie == old_cookie)
-+		return;
 +
 +	spin_lock_bh(&flow->hw_lock);
 +	if (flow->sqm_bound) {
 +		prev_id = flow->sqm_cap_id;
 +		prev_cookie = flow->sqm_cap_cookie;
-+		WRITE_ONCE(flow->sqm_cap_id, new_id);
-+		WRITE_ONCE(flow->sqm_cap_cookie, new_cookie);
-+		swapped = true;
++		if (prev_id != new_id || prev_cookie != new_cookie) {
++			WRITE_ONCE(flow->sqm_cap_id, new_id);
++			WRITE_ONCE(flow->sqm_cap_cookie, new_cookie);
++			swapped = true;
++		}
 +	}
 +	spin_unlock_bh(&flow->hw_lock);
 +
-+	if (!swapped)
-+		return;
++	if (swapped) {
++		if (prev_id > 0 && prev_id <= NF_SQM_MAX_FLOW_CAPS) {
++			struct nf_sqm_flow_cap *oc = &sqm->flow_caps[prev_id - 1];
 +
-+	spin_lock_bh(&sqm->lock);
-+	if (prev_id > 0 && prev_id <= NF_SQM_MAX_FLOW_CAPS) {
-+		struct nf_sqm_flow_cap *oc = &sqm->flow_caps[prev_id - 1];
-+
-+		if (oc->used && oc->cookie == prev_cookie) {
-+			if (oc->bound_flows > 0)
-+				oc->bound_flows--;
-+			oc->last_active = now;
++			if (oc->used && oc->cookie == prev_cookie) {
++				if (oc->bound_flows > 0)
++					oc->bound_flows--;
++				oc->last_active = now;
++			}
 +		}
-+	}
-+	if (new_id > 0 && new_id <= NF_SQM_MAX_FLOW_CAPS) {
-+		struct nf_sqm_flow_cap *nc = &sqm->flow_caps[new_id - 1];
++		if (new_id > 0 && new_id <= NF_SQM_MAX_FLOW_CAPS) {
++			struct nf_sqm_flow_cap *nc = &sqm->flow_caps[new_id - 1];
 +
-+		if (nc->used && nc->cookie == new_cookie) {
-+			if (nc->bound_flows < U32_MAX)
-+				nc->bound_flows++;
-+			nc->last_active = now;
-+		} else {
-+			clear_stale = true;
++			if (nc->used && nc->cookie == new_cookie) {
++				if (nc->bound_flows < U32_MAX)
++					nc->bound_flows++;
++				nc->last_active = now;
++			}
 +		}
 +	}
 +	spin_unlock_bh(&sqm->lock);
-+
-+	if (unlikely(clear_stale)) {
-+		spin_lock_bh(&flow->hw_lock);
-+		if (flow->sqm_cap_id == new_id &&
-+		    flow->sqm_cap_cookie == new_cookie) {
-+			WRITE_ONCE(flow->sqm_cap_id, 0);
-+			WRITE_ONCE(flow->sqm_cap_cookie, 0);
-+		}
-+		spin_unlock_bh(&flow->hw_lock);
-+	}
 +}
 +
 +static void nf_sqm_apply_mac_pol_mark(u8 mac_pol, u8 *q, u8 *flags, u16 *meta)
@@ -5397,7 +5431,8 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	spin_unlock_bh(&sqm->lock);
 +
 +	if (l7_pol == NF_SQM_MAC_POL_LOW &&
-+	    nf_sqm_decode_mark(raw_mark, &q, &flags, &pkts, &meta) && q != 7U) {
++	    nf_sqm_decode_mark(raw_mark, &q, &flags, &pkts, &meta) &&
++	    (flags & NF_SQM_F_FINAL) && q != 7U) {
 +		WRITE_ONCE(ct->mark,
 +			   nf_sqm_encode_final_mark(
 +				   7U, (flags & ~(NF_SQM_F_EXEMPT | NF_SQM_F_PINNED)) |
@@ -5405,6 +5440,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	} else if ((l7_pol == NF_SQM_MAC_POL_VIP ||
 +		    l7_pol == NF_SQM_MAC_POL_QUEUE) &&
 +		   nf_sqm_decode_mark(raw_mark, &q, &flags, &pkts, &meta) &&
++		   (flags & NF_SQM_F_FINAL) &&
 +		   q != (target_q & 7U)) {
 +		WRITE_ONCE(ct->mark,
 +			   nf_sqm_encode_final_mark(
@@ -5706,6 +5742,8 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	if (!sqm)
 +		return;
 +
++	/* Lock order: sqm->lock -> flow->hw_lock (matches nf_sqm_flow_sync_cap). */
++	spin_lock_bh(&sqm->lock);
 +	spin_lock_bh(&flow->hw_lock);
 +	if (flow->sqm_bound) {
 +		flow->sqm_bound = false;
@@ -5723,22 +5761,22 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	}
 +	spin_unlock_bh(&flow->hw_lock);
 +
-+	if (was_bound) {
-+		nf_sqm_flush_flow_mac_pend(net, sqm, flow, q & 7);
-+		atomic_dec(&sqm->qstats[q & 7].flows);
-+	}
-+	if (had_probe)
-+		atomic_dec(&sqm->active_probes);
 +	if (cap_id > 0 && cap_id <= NF_SQM_MAX_FLOW_CAPS) {
-+		spin_lock_bh(&sqm->lock);
 +		if (sqm->flow_caps[cap_id - 1].used &&
 +		    sqm->flow_caps[cap_id - 1].cookie == cap_cookie) {
 +			if (sqm->flow_caps[cap_id - 1].bound_flows > 0)
 +				sqm->flow_caps[cap_id - 1].bound_flows--;
 +			sqm->flow_caps[cap_id - 1].last_active = jiffies;
 +		}
-+		spin_unlock_bh(&sqm->lock);
 +	}
++	spin_unlock_bh(&sqm->lock);
++
++	if (was_bound) {
++		nf_sqm_flush_flow_mac_pend(net, sqm, flow, q & 7);
++		atomic_dec(&sqm->qstats[q & 7].flows);
++	}
++	if (had_probe)
++		atomic_dec(&sqm->active_probes);
 +}
 +
 +/*
@@ -6180,7 +6218,6 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +				    app_id == NF_SQM_APP_QUIC_WEB ||
 +				    app_id == NF_SQM_APP_HTTPS_WEB ||
 +				    app_id == NF_SQM_APP_HTTP_WEB);
-+		unsigned long now = jiffies;
 +
 +		spin_lock_bh(&sqm->lock);
 +		if (nf_sqm_mac_slot_valid_locked(sqm, mac_slot,

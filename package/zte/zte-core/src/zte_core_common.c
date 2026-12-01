@@ -333,17 +333,27 @@ static char *uci_next_tok(char **cursor)
 	}
 
 	if (*p == '\'' || *p == '"') {
-		char quote = *p++;
-		char *start = p;
-		char *w = p;
+		char *start = p + 1;
+		char *w = start;
 
-		while (*p && *p != quote) {
-			if (quote == '"' && *p == '\\' && p[1])
+		while (*p && !isspace((unsigned char)*p) && *p != '#') {
+			if (*p == '\'' || *p == '"') {
+				char quote = *p++;
+
+				while (*p && *p != quote) {
+					if (quote == '"' && *p == '\\' && p[1])
+						p++;
+					*w++ = *p++;
+				}
+				if (*p == quote)
+					p++;
+			} else if (*p == '\\' && p[1]) {
 				p++;
-			*w++ = *p++;
+				*w++ = *p++;
+			} else {
+				*w++ = *p++;
+			}
 		}
-		if (*p == quote)
-			p++;
 		*w = '\0';
 		*cursor = p;
 		return start;
