@@ -1478,3 +1478,9 @@ msgstr "子接口 %s 已被自定义三层接口 %s 占用。"
 
 msgid "Cannot bridge PON subinterface(s) currently occupied by custom L3 interface(s): %s. Remove or reassign them in Network → Interfaces first."
 msgstr "无法桥接已被自定义三层接口占用的光口子接口：%s。请先前往“网络 → 接口”移除或调整相关接口。"
+
+msgid "EPON Short Model (c7/0001)"
+msgstr "EPON 短型号（c7/0001）"
+
+msgid "Optional 4-byte ONU_Model reported in CTC Extended OAM c7/0001 (e.g. 769E for TEWA-769E). Blank uses the first 4 bytes of Equipment ID; CTC 3.0 always reports full Equipment ID in Extended_Model."
+msgstr "可选：CTC 扩展 OAM c7/0001 上报的 4 字节短型号（如 TEWA-769E 对应的 769E）。留空默认取 Equipment ID 前 4 字节；CTC 3.0 同时在 16 字节 Extended_Model 字段上报完整 Equipment ID。"

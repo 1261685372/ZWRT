@@ -347,6 +347,12 @@ return view.extend({
 		o.validate = validHex6;
 		o.rmempty = true;
 
+		o = s.taboption('identity', form.Value, 'onu_model', _('EPON Short Model (c7/0001)'),
+			_('Optional 4-byte ONU_Model reported in CTC Extended OAM c7/0001 (e.g. 769E for TEWA-769E). Blank uses the first 4 bytes of Equipment ID; CTC 3.0 always reports full Equipment ID in Extended_Model.'));
+		o.datatype = 'maxlength(4)';
+		o.placeholder = '769E';
+		o.rmempty = true;
+
 		/* Tab 4: Security & Channel */
 		o = s.taboption('advanced', form.Flag, 'disable_enhanced_security', _('Disable Enhanced Security (ME 332)'),
 			_('Only enable for legacy OLTs that fail OMCI Enhanced Security Control handshake.'));

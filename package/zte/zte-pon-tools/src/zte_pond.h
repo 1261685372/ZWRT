@@ -276,6 +276,7 @@ struct zte_uci_cfg {
 	bool omci_ik_mode_set;
 	char vendor_id[8];
 	char equipment_id[24];
+	char onu_model[8];
 	char hw_ver[16];
 	char sw_ver_a[16];
 	char sw_ver_b[16];

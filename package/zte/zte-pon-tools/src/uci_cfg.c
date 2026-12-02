@@ -1713,6 +1713,9 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 	} else if (!strcmp(key, "equipment_id") && *val &&
 		   (!only_if_empty || !cfg->equipment_id[0])) {
 		snprintf(cfg->equipment_id, sizeof(cfg->equipment_id), "%s", val);
+	} else if ((!strcmp(key, "onu_model") || !strcmp(key, "short_model")) &&
+		   *val && (!only_if_empty || !cfg->onu_model[0])) {
+		snprintf(cfg->onu_model, sizeof(cfg->onu_model), "%s", val);
 	} else if (!strcmp(key, "hardware_version") && *val &&
 		   (!only_if_empty || !cfg->hw_ver[0])) {
 		snprintf(cfg->hw_ver, sizeof(cfg->hw_ver), "%s", val);
