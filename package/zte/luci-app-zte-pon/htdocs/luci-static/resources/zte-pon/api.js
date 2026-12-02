@@ -3,8 +3,8 @@
 'require fs';
 'require ui';
 
-var CSS_ID = 'zpon-stylesheet-v3-r8';
-var CSS_HREF = L.resource('zte-pon/zte-pon.css') + '?v=3.0.0-8';
+var CSS_ID = 'zpon-stylesheet-v3-r10';
+var CSS_HREF = L.resource('zte-pon/zte-pon.css') + '?v=3.0.0-10';
 var BIND_REQ_PATH = '/tmp/.zte-pon-bind.req';
 
 function ensureCss() {
@@ -90,6 +90,8 @@ function defaultBindContext() {
 		iptv_installed: false,
 		dsa_reserved_vids: [59, 60, 61, 62],
 		max_l2_bridges: 4,
+		unmanaged_pon_bridge_count: 0,
+		firewall_wan_zone_exists: false,
 		br_lan_section: '',
 		br_lan_name: 'br-lan',
 		br_lan_vlan_filtering: false,
@@ -97,6 +99,7 @@ function defaultBindContext() {
 		pulled_ports: [],
 		managed_bridges: [],
 		lan_pool: [],
+		custom_l3_ifaces: [],
 		wan: {
 			exists: false,
 			auto: true,
@@ -104,7 +107,12 @@ function defaultBindContext() {
 			proto: '',
 			username: '',
 			has_password: false,
-			wan6_bound: false
+			ipv6: '',
+			wan6_exists: false,
+			wan6_bound: false,
+			firewall_zone: '',
+			in_firewall_wan: false,
+			wan6_in_firewall_wan: false
 		},
 		iptv: {
 			installed: false,

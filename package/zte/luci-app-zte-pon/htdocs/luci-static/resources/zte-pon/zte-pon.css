@@ -271,6 +271,7 @@ body.dark .zpon-modal,
 	color: var(--zpon-text);
 	font-size: 12.5px;
 	font-weight: 500;
+	text-decoration: none;
 	cursor: pointer;
 	transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
 	line-height: 1.4;
@@ -724,7 +725,7 @@ body.dark .zpon-modal,
 
 .zpon-modal {
 	max-width: 620px !important;
-	width: min(94vw, 620px) !important;
+	width: min(calc(100% - 1rem), 620px) !important;
 	background: var(--zpon-surface) !important;
 	color: var(--zpon-text) !important;
 	border: 1px solid var(--zpon-border-strong);
@@ -790,6 +791,18 @@ body.dark .zpon-modal,
 	background: var(--zpon-ok-soft);
 	border: 1px solid rgba(5, 150, 105, 0.32);
 	color: var(--zpon-ok);
+}
+
+.zpon-card-banner {
+	margin-bottom: 12px;
+}
+
+.zpon-banner-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	margin-top: 4px;
 }
 
 .zpon-form-grid {

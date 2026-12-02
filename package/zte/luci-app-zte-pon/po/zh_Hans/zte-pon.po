@@ -1403,3 +1403,78 @@ msgstr "组播 VLAN %d 与已勾选的单播桥接 VLAN 冲突，同一 VLAN 不
 
 msgid "Subinterface %s.%d is currently occupied by IPTV Service."
 msgstr "子接口 %s.%d 当前已被 IPTV 专网业务占用。"
+
+msgid "Existing network.wan device (%s). Re-saving will attach wan / wan6 to the firewall \"wan\" zone."
+msgstr "当前已有 network.wan 设备 (%s)，重新保存将自动把 wan / wan6 关联至防火墙 \"wan\" 区域。"
+
+msgid "Fix via Quick Bind WAN"
+msgstr "通过快速绑定 WAN 修复"
+
+msgid "Open Firewall Settings"
+msgstr "打开防火墙设置"
+
+msgid "Missing Firewall WAN Zone"
+msgstr "缺少防火墙 WAN 区域"
+
+msgid "No firewall \"wan\" zone was found for %s (%s). Configure a firewall wan zone to enable NAT/masquerade and inbound protection."
+msgstr "未找到可用于 %s (%s) 的防火墙 \"wan\" 区域。请配置防火墙 wan 区域以启用 NAT 伪装与入站安全防护。"
+
+msgid "Interface %s (%s) is not assigned to the firewall \"wan\" zone. LAN clients may lose Internet access (no NAT) or expose router ports."
+msgstr "接口 %s (%s) 尚未加入防火墙 \"wan\" 区域，可能导致局域网终端无法上网（缺少 NAT 转发）或暴露路由器端口。"
+
+msgid "Custom L3 Interface Without Firewall Zone"
+msgstr "自定义三层接口未关联防火墙区域"
+
+msgid "Detected custom PON L3 interface(s) with no firewall zone: %s. Assign them to the appropriate firewall zone (e.g. wan) to ensure NAT and firewall protection."
+msgstr "检测到未分配防火墙区域的自定义光口三层接口：%s。请为其指定对应防火墙区域（如 wan）以确保 NAT 转发与入站防护正常生效。"
+
+msgid "Open Network Interfaces"
+msgstr "打开网络接口设置"
+
+msgid "Custom L3 (%s · %s)"
+msgstr "自定义三层 (%s · %s)"
+
+msgid "No Firewall Zone"
+msgstr "无防火墙区域"
+
+msgid "Bind static wan6 (wan.ipv6=1)"
+msgstr "绑定静态 wan6（wan.ipv6=1）"
+
+msgid "PPPoE automatic IPv6 (dynamic wan_6)"
+msgstr "PPPoE 自动 IPv6（动态 wan_6）"
+
+msgid "Disable IPv6 (wan.ipv6=0)"
+msgstr "关闭 IPv6（wan.ipv6=0）"
+
+msgid "Custom L3 Interface Conflict:"
+msgstr "检测到自定义三层接口冲突："
+
+msgid "Interface %s is currently occupied by custom L3 interface(s): %s. Remove or reassign them in Network → Interfaces before binding WAN."
+msgstr "接口 %s 当前已被自定义三层接口 %s 占用。请先前往“网络 → 接口”移除或调整该接口后再绑定 WAN。"
+
+msgid "Binding static wan6 under PPPoE sets network.wan.ipv6='1' to negotiate IPv6CP without spawning a duplicate dynamic wan_6 (odhcp6c) client, while preserving custom firewall rules, mwan3, Prism, and NPU-SQM."
+msgstr "PPPoE 下绑定静态 wan6 会将 network.wan.ipv6 设为 '1'，仅协商 IPv6CP 而不再额外派生动态 wan_6 (odhcp6c) 避免冲突；同时无损保留自定义防火墙规则、mwan3、Prism 与 NPU-SQM。"
+
+msgid "Sets network.wan.ipv6='auto' and disables static wan6 (if bound to WAN) so netifd manages IPv6 solely via dynamic wan_6 without duplicate DHCPv6 clients."
+msgstr "将 network.wan.ipv6 设为 'auto' 并停用静态 wan6（若随 WAN 绑定），由 netifd 统一通过动态 wan_6 管理 IPv6，避免重复运行 DHCPv6 客户端。"
+
+msgid "Sets network.wan.ipv6='0' and disables static wan6 (if bound to WAN) to run WAN as IPv4-only."
+msgstr "将 network.wan.ipv6 设为 '0' 并停用静态 wan6（若随 WAN 绑定），使 WAN 仅以纯 IPv4 模式运行。"
+
+msgid "Lossless update: removes stale network.wan.ipv6 and updates network.wan / wan6 while preserving custom firewall rules, mwan3, Prism, and NPU-SQM."
+msgstr "无损修改：清理残留的 network.wan.ipv6 并更新 network.wan / wan6，完整保留自定义防火墙规则、mwan3、Prism 与 NPU-SQM。"
+
+msgid "IPTV Service is currently enabled and cannot use %s while occupied by custom L3 interface(s): %s."
+msgstr "IPTV 专网当前处于启用状态，接口 %s 已被自定义三层接口 %s 占用，无法直接保存。"
+
+msgid "IPTV Service is currently enabled and %s is occupied by custom L3 interface(s). Remove or reassign them in Network → Interfaces before saving."
+msgstr "IPTV 专网当前处于启用状态，且 %s 已被自定义三层接口占用。请先前往“网络 → 接口”移除或调整后再保存。"
+
+msgid "Subinterface(s) %s are currently occupied by custom L3 interface(s). Pre-filling UCI parameters will not drop traffic now, but resolve conflicts in Network → Interfaces before enabling IPTV."
+msgstr "子接口 %s 当前已被自定义三层接口占用。当前仅预填 UCI 参数不会断网，但在启用 IPTV 专网前请先前往“网络 → 接口”解除冲突。"
+
+msgid "Subinterface %s is occupied by custom L3 interface(s): %s."
+msgstr "子接口 %s 已被自定义三层接口 %s 占用。"
+
+msgid "Cannot bridge PON subinterface(s) currently occupied by custom L3 interface(s): %s. Remove or reassign them in Network → Interfaces first."
+msgstr "无法桥接已被自定义三层接口占用的光口子接口：%s。请先前往“网络 → 接口”移除或调整相关接口。"

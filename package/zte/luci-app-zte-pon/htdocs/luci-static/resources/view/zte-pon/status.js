@@ -211,6 +211,100 @@ function matchPonIptvVid(vid, role, isMc, ponDev, ctx) {
 	return false;
 }
 
+function isPonDevice(dev, ponDev) {
+	var d = String(dev || '');
+	var base = String(ponDev || 'pon');
+	return d === base || d.indexOf(base + '.') === 0;
+}
+
+function getWanIpv6Suffix(wan) {
+	if (!wan)
+		return '';
+	if (wan.wan6_bound)
+		return '+wan6';
+	var v6 = String(wan.ipv6 || '').trim();
+	if (wan.proto === 'pppoe' && (!v6 || v6 === 'auto'))
+		return '+wan_6';
+	return '';
+}
+
+function getWanFirewallIssue(ctx, ponDev) {
+	if (!ctx || !ctx.ok || !ctx.wan)
+		return null;
+	var wan = ctx.wan;
+	if (!wan.exists || !wan.auto || !isPonDevice(wan.device, ponDev))
+		return null;
+	var missingWan = !wan.in_firewall_wan;
+	var missingWan6 = !!(wan.wan6_bound && !wan.wan6_in_firewall_wan);
+	if (!missingWan && !missingWan6)
+		return null;
+	var ifaces = [];
+	if (missingWan)
+		ifaces.push('wan');
+	if (missingWan6)
+		ifaces.push('wan6');
+	return {
+		missingWan: missingWan,
+		missingWan6: missingWan6,
+		noWanZone: !ctx.firewall_wan_zone_exists,
+		ifaces: ifaces,
+		device: wan.device
+	};
+}
+
+function findCustomL3ForDev(dev, ctx) {
+	if (!dev || !ctx || !Array.isArray(ctx.custom_l3_ifaces))
+		return [];
+	return ctx.custom_l3_ifaces.filter(function(c) {
+		return c && c.device === dev;
+	});
+}
+
+function findUnzonedCustomL3(ctx) {
+	if (!ctx || !ctx.ok || !Array.isArray(ctx.custom_l3_ifaces))
+		return [];
+	return ctx.custom_l3_ifaces.filter(function(c) {
+		return c && c.name && !c.firewall_zone;
+	});
+}
+
+function formatCustomL3List(list) {
+	return (list || []).map(function(c) {
+		return c.name + ' (' + String(c.proto || 'l3').toUpperCase() + ')';
+	}).join(', ');
+}
+
+function resolveWanTargetForModal(wanDev, baseDev, flows) {
+	var devStr = String(wanDev || baseDev || 'pon');
+	var list = Array.isArray(flows) ? flows : [];
+	for (var i = 0; i < list.length; i++) {
+		if (api.flagOn(list[i].multicast))
+			continue;
+		var sp = resolveFlowSpec(list[i], baseDev);
+		if (sp.dev === devStr)
+			return { flow: list[i], spec: sp };
+	}
+	var vid = null;
+	if (devStr.indexOf(baseDev + '.') === 0) {
+		var tail = Number(devStr.slice(baseDev.length + 1));
+		if (isValidVidNum(tail))
+			vid = tail;
+	}
+	return {
+		flow: { gem_id: '-', multicast: 0 },
+		spec: {
+			vid: vid,
+			dev: devStr,
+			barePon: devStr === baseDev,
+			isTranslate: false,
+			uniVid: vid,
+			aniVid: vid,
+			ruleTag: vid !== null ? ('WAN → ' + devStr) : (_('Untagged → %s').format(baseDev)),
+			hint: _('Existing network.wan device (%s). Re-saving will attach wan / wan6 to the firewall "wan" zone.').format(devStr)
+		}
+	};
+}
+
 return view.extend({
 	statusData: null,
 	wanIfaces: null,
@@ -529,6 +623,65 @@ return view.extend({
 		return E('div', { 'class': 'zpon-grid-2' }, [physCard, protoCard]);
 	},
 
+	buildFirewallDiagBanners: function(st, flows) {
+		var self = this;
+		var ctx = this.bindContext || {};
+		var baseDev = this.getPonBaseDev(st);
+		var banners = [];
+		var wanFwIssue = getWanFirewallIssue(ctx, baseDev);
+
+		if (wanFwIssue) {
+			var actions = [];
+			if (!wanFwIssue.noWanZone) {
+				actions.push(E('button', {
+					'class': 'zpon-btn zpon-btn-xs zpon-btn-primary',
+					'type': 'button',
+					'click': function() {
+						var target = resolveWanTargetForModal(wanFwIssue.device, baseDev, flows);
+						self.openWanBindModal(target.flow, target.spec, flows || []);
+					}
+				}, _('Fix via Quick Bind WAN')));
+			}
+			actions.push(E('a', {
+				'class': 'zpon-btn zpon-btn-xs',
+				'href': L.url('admin/network/firewall')
+			}, _('Open Firewall Settings')));
+
+			banners.push(E('div', { 'class': 'zpon-modal-banner is-warn zpon-card-banner' }, [
+				E('strong', {}, _('Missing Firewall WAN Zone')),
+				E('span', {}, wanFwIssue.noWanZone
+					? _('No firewall "wan" zone was found for %s (%s). Configure a firewall wan zone to enable NAT/masquerade and inbound protection.').format(
+						wanFwIssue.ifaces.join(', '), wanFwIssue.device)
+					: _('Interface %s (%s) is not assigned to the firewall "wan" zone. LAN clients may lose Internet access (no NAT) or expose router ports.').format(
+						wanFwIssue.ifaces.join(', '), wanFwIssue.device)),
+				E('div', { 'class': 'zpon-banner-actions' }, actions)
+			]));
+		}
+
+		var unzonedCustom = findUnzonedCustomL3(ctx);
+		if (unzonedCustom.length) {
+			banners.push(E('div', { 'class': 'zpon-modal-banner is-warn zpon-card-banner' }, [
+				E('strong', {}, _('Custom L3 Interface Without Firewall Zone')),
+				E('span', {}, _('Detected custom PON L3 interface(s) with no firewall zone: %s. Assign them to the appropriate firewall zone (e.g. wan) to ensure NAT and firewall protection.').format(
+					unzonedCustom.map(function(c) {
+						return c.name + ' (' + c.device + ' · ' + String(c.proto || 'l3').toUpperCase() + ')';
+					}).join(', '))),
+				E('div', { 'class': 'zpon-banner-actions' }, [
+					E('a', {
+						'class': 'zpon-btn zpon-btn-xs',
+						'href': L.url('admin/network/firewall')
+					}, _('Open Firewall Settings')),
+					E('a', {
+						'class': 'zpon-btn zpon-btn-xs',
+						'href': L.url('admin/network/network')
+					}, _('Open Network Interfaces'))
+				])
+			]));
+		}
+
+		return banners;
+	},
+
 	buildNetdevsCard: function(st) {
 		var nets = st.netdevs || {};
 		var ponDev = this.getPonBaseDev(st);
@@ -545,6 +698,8 @@ return view.extend({
 
 		var ctx = this.bindContext || {};
 		var roleMap = {};
+		var warnMap = {};
+		var customL3Names = {};
 		function pushRole(dev, desc) {
 			if (!dev || !desc)
 				return;
@@ -553,16 +708,41 @@ return view.extend({
 			if (roleMap[dev].indexOf(desc) === -1)
 				roleMap[dev].push(desc);
 		}
+		function pushWarn(dev, msg) {
+			if (!dev || !msg)
+				return;
+			if (!warnMap[dev])
+				warnMap[dev] = [];
+			if (warnMap[dev].indexOf(msg) === -1)
+				warnMap[dev].push(msg);
+		}
+
+		(ctx.custom_l3_ifaces || []).forEach(function(c) {
+			if (c && c.name)
+				customL3Names[c.name] = true;
+		});
 
 		(this.wanIfaces || []).forEach(function(ifc) {
-			if (!ifc || !ifc.interface)
+			if (!ifc || !ifc.interface || customL3Names[ifc.interface])
 				return;
 			pushRole(String(ifc.device || ''), ifc.interface);
 			pushRole(String(ifc.l3_device || ''), ifc.interface);
 		});
 		if (ctx.wan && ctx.wan.exists && ctx.wan.auto && ctx.wan.device) {
-			pushRole(ctx.wan.device, 'wan' + (ctx.wan.wan6_bound ? '+wan6' : ''));
+			pushRole(ctx.wan.device, 'wan' + getWanIpv6Suffix(ctx.wan));
 		}
+		var wanFwIssue = getWanFirewallIssue(ctx, ponDev);
+		if (wanFwIssue)
+			pushWarn(wanFwIssue.device, _('Missing Firewall WAN Zone'));
+
+		(ctx.custom_l3_ifaces || []).forEach(function(c) {
+			if (!c || !c.name || !c.device)
+				return;
+			pushRole(c.device, _('Custom L3 (%s · %s)').format(c.name, String(c.proto || 'l3').toUpperCase()));
+			if (ctx.ok && !c.firewall_zone)
+				pushWarn(c.device, _('No Firewall Zone'));
+		});
+
 		if (ctx.iptv && ctx.iptv.installed) {
 			var iptvWan = String(ctx.iptv.wan_dev || '');
 			var iptvOnPon = (iptvWan === ponDev || iptvWan.indexOf(ponDev + '.') === 0);
@@ -585,6 +765,9 @@ return view.extend({
 				pushRole(b.mcast_dev, b.bridge + ' (mcast)');
 		});
 
+		var flows = (st.datapath && Array.isArray(st.datapath.candidates)) ? st.datapath.candidates : [];
+		var diagBanners = this.buildFirewallDiagBanners(st, flows);
+
 		var tableNode = rows.length ? E('div', { 'class': 'zpon-table-wrap' }, [
 			E('table', { 'class': 'zpon-table' }, [
 				E('thead', {}, [
@@ -602,9 +785,15 @@ return view.extend({
 					var up = nd.operstate === 'up' || nd.carrier === 1;
 					var extraRoles = roleMap[nd.name] || [];
 					var roleLabel = item.role + (extraRoles.length ? ' (' + extraRoles.join(' · ') + ')' : '');
+					var devWarns = warnMap[nd.name] || [];
+					var roleCell = devWarns.length
+						? E('div', { 'class': 'zpon-occ-badges' }, [
+							E('span', {}, roleLabel)
+						].concat(devWarns.map(function(w) { return api.pill('warn', w); })))
+						: roleLabel;
 					return E('tr', {}, [
 						E('td', { 'class': 'zpon-mono' }, E('strong', {}, nd.name)),
-						E('td', {}, roleLabel),
+						E('td', {}, roleCell),
 						E('td', {}, api.pill(up ? 'ok' : 'muted', String(nd.operstate || 'down').toUpperCase())),
 						E('td', {}, api.pill(nd.carrier === 1 ? 'ok' : 'warn', nd.carrier === 1 ? _('UP') : _('NO CARRIER'))),
 						E('td', { 'class': 'zpon-mono' }, api.fmtNum(nd.rx_packets) + ' / ' + api.fmtBytes(nd.rx_bytes)),
@@ -620,11 +809,12 @@ return view.extend({
 					E('h3', { 'class': 'zpon-card-title' }, _('PON Network Interfaces & VLAN Offload')),
 					E('div', { 'class': 'zpon-card-sub' }, _('Hardware NPU WAN offload automatically attaches to any %s.<VID> interface').format(baseName))
 				])
-			]),
+			])
+		].concat(diagBanners, [
 			tableNode,
 			E('div', { 'class': 'zpon-hint' },
 				_('Tip: In Network → Interfaces, you can bind WAN (PPPoE/DHCP) to %s.<VLAN_ID> with any VLAN ID (1–4094), or swap WAN/LAN freely across Ethernet and PON ports with hardware flow offloading enabled.').format(baseName))
-		]);
+		]));
 	},
 
 	getPonBaseDev: function(st) {
@@ -644,9 +834,29 @@ return view.extend({
 			var protoText = String(wan.proto || 'dhcp').toUpperCase();
 			badges.push({
 				tone: 'ok',
-				text: _('Bound WAN (%s)').format(protoText + (wan.wan6_bound ? '+wan6' : ''))
+				text: _('Bound WAN (%s)').format(protoText + getWanIpv6Suffix(wan))
 			});
+			var wanFwIssue = getWanFirewallIssue(ctx, ponDev);
+			if (wanFwIssue) {
+				badges.push({
+					tone: 'warn',
+					text: _('Missing Firewall WAN Zone')
+				});
+			}
 		}
+
+		findCustomL3ForDev(spec.dev, ctx).forEach(function(c) {
+			badges.push({
+				tone: 'info',
+				text: _('Custom L3 (%s · %s)').format(c.name, String(c.proto || 'l3').toUpperCase())
+			});
+			if (ctx.ok && !c.firewall_zone) {
+				badges.push({
+					tone: 'warn',
+					text: _('No Firewall Zone')
+				});
+			}
+		});
 
 		if (spec.vid !== null) {
 			if (matchPonIptvVid(spec.vid, 'unicast', isMc, ponDev, ctx)) {
@@ -834,6 +1044,8 @@ return view.extend({
 			])
 		]) : E('div', { 'class': 'zpon-empty' }, _('Waiting for OLT OMCI/OAM provisioning to push GEM/VLAN flows...'));
 
+		var diagBanners = this.buildFirewallDiagBanners(st, flows);
+
 		return E('section', { 'class': 'zpon-card' }, [
 			E('div', { 'class': 'zpon-card-header' }, [
 				E('div', {}, [
@@ -841,12 +1053,13 @@ return view.extend({
 					E('div', { 'class': 'zpon-card-sub' }, _('Active OLT-pushed datapath mappings (%d entries) · One-click WAN, IPTV & D-13 bridge binding').format(flows.length))
 				]),
 				oltVlans ? api.pill('info', _('OLT VLANs: %s').format(oltVlans)) : ''
-			]),
+			])
+		].concat(diagBanners, [
 			bodyNode,
 			flows.length ? E('div', { 'class': 'zpon-hint' },
 				_('VID Derivation Rule (420 Driver): PASS uses %s.<VID>; PUSH_ANI (e.g. multicast UNI=Untagged, ANI=1) uses %s.<ANI_VID>; TRANSLATE defaults to %s.<ANI_VID> for zero-rewrite hardware offload; dual-side Untagged binds bare %s for WAN.').format(baseDev, baseDev, baseDev, baseDev)
 			) : ''
-		]);
+		]));
 	},
 
 	buildL2BridgeCard: function(st) {
@@ -1026,14 +1239,33 @@ return view.extend({
 			!!(spec.vid !== null && iptv.enabled && iptvWanOnPon &&
 				(String(iptv.vlan_id || '') === String(spec.vid) || String(iptv.mcast_vlan || '') === String(spec.vid)));
 		var hasConflict = conflictBridges.length > 0 || conflictIptv;
+		var customL3Conflicts = findCustomL3ForDev(spec.dev, ctx);
+		var hasCustomL3Conflict = customL3Conflicts.length > 0;
+
+		var wanIpv6 = String(wan.ipv6 || '').trim();
+		var isDynamicWan6 = !!(wan.exists && wan.proto === 'pppoe' && !wan.wan6_bound && (!wanIpv6 || wanIpv6 === 'auto'));
+		var initPppoeIpv6 = isDynamicWan6
+			? 'auto'
+			: ((wan.wan6_bound || !wan.exists || (wan.proto === 'pppoe' && wanIpv6 === '1')) ? 'wan6' : 'off');
+		var initDhcpWan6 = wan.exists ? (!!wan.wan6_bound || isDynamicWan6) : true;
 
 		var draft = {
 			proto: (wan.proto === 'dhcp' || wan.proto === 'pppoe') ? wan.proto : 'pppoe',
 			username: wan.username || '',
 			password: '',
-			bindWan6: wan.exists ? !!wan.wan6_bound : true,
+			pppoeIpv6Mode: initPppoeIpv6,
+			bindWan6Dhcp: initDhcpWan6,
 			detachConflict: false
 		};
+
+		function getBindWan6Param() {
+			if (draft.proto === 'pppoe') {
+				if (draft.pppoeIpv6Mode === 'auto')
+					return 'auto';
+				return draft.pppoeIpv6Mode === 'wan6' ? '1' : '0';
+			}
+			return draft.bindWan6Dhcp ? '1' : '0';
+		}
 
 		var errBox = E('div', { 'class': 'zpon-modal-banner is-err', 'style': 'display:none;' });
 		var cliBox = E('pre', { 'class': 'zpon-cli-preview' });
@@ -1096,16 +1328,38 @@ return view.extend({
 				_('DHCP / IPoE Automatic Address'))
 		]);
 
-		var wan6Chk = E('input', {
-			'type': 'checkbox',
-			'checked': draft.bindWan6 ? 'checked' : null,
+		var pppoeIpv6Sel = E('select', {
+			'class': 'zpon-form-select',
 			'change': function(ev) {
 				if (submitting)
 					return;
-				draft.bindWan6 = !!ev.target.checked;
+				draft.pppoeIpv6Mode = ev.target.value;
+				evaluateState();
+			}
+		}, [
+			E('option', { 'value': 'wan6', 'selected': draft.pppoeIpv6Mode === 'wan6' ? 'selected' : null },
+				_('Bind static wan6 (wan.ipv6=1)')),
+			E('option', { 'value': 'auto', 'selected': draft.pppoeIpv6Mode === 'auto' ? 'selected' : null },
+				_('PPPoE automatic IPv6 (dynamic wan_6)')),
+			E('option', { 'value': 'off', 'selected': draft.pppoeIpv6Mode === 'off' ? 'selected' : null },
+				_('Disable IPv6 (wan.ipv6=0)'))
+		]);
+
+		var wan6Chk = E('input', {
+			'type': 'checkbox',
+			'checked': draft.bindWan6Dhcp ? 'checked' : null,
+			'change': function(ev) {
+				if (submitting)
+					return;
+				draft.bindWan6Dhcp = !!ev.target.checked;
 				evaluateState();
 			}
 		});
+		var dhcpWan6Wrap = E('label', { 'class': 'zpon-check-label' }, [
+			wan6Chk,
+			E('span', {}, _('Bind wan6 (DHCPv6 client on @wan)'))
+		]);
+		var ipv6HelpNode = E('div', { 'class': 'zpon-form-help' });
 
 		var cancelBtn = E('button', {
 			'class': 'zpon-btn',
@@ -1118,9 +1372,9 @@ return view.extend({
 
 		var submitBtn = E('button', {
 			'class': 'zpon-btn zpon-btn-primary',
-			'disabled': dsaBlocked ? 'disabled' : null,
+			'disabled': (dsaBlocked || hasCustomL3Conflict) ? 'disabled' : null,
 			'click': function() {
-				if (submitting || self.busy)
+				if (submitting || self.busy || hasCustomL3Conflict)
 					return;
 				errBox.style.display = 'none';
 				if (hasConflict && !draft.detachConflict) {
@@ -1151,7 +1405,7 @@ return view.extend({
 					proto: draft.proto,
 					username: draft.proto === 'pppoe' ? draft.username : '',
 					password: draft.proto === 'pppoe' ? draft.password : '',
-					bind_wan6: draft.bindWan6 ? 1 : 0,
+					bind_wan6: getBindWan6Param(),
 					detach_conflict: draft.detachConflict ? 1 : 0
 				}).then(function(res) {
 					submitting = false;
@@ -1206,6 +1460,18 @@ return view.extend({
 			]);
 		}
 
+		var customL3Banner = hasCustomL3Conflict ? E('div', { 'class': 'zpon-modal-banner is-err' }, [
+			E('strong', {}, _('Custom L3 Interface Conflict:')),
+			E('span', {}, _('Interface %s is currently occupied by custom L3 interface(s): %s. Remove or reassign them in Network → Interfaces before binding WAN.').format(
+				spec.dev, formatCustomL3List(customL3Conflicts))),
+			E('div', { 'class': 'zpon-banner-actions' }, [
+				E('a', {
+					'class': 'zpon-btn zpon-btn-xs',
+					'href': L.url('admin/network/network')
+				}, _('Open Network Interfaces'))
+			])
+		]) : '';
+
 		var translateBanner = spec.isTranslate ? E('div', { 'class': 'zpon-modal-banner is-warn' }, [
 			E('strong', {}, _('OLT VLAN Translation: UNI %d ↔ ANI %d').format(spec.uniVid, spec.aniVid)),
 			E('span', {}, _('Defaults to ANI VID (%s) so packets hit the 420 driver zero-rewrite hardware offload path.').format(spec.dev))
@@ -1214,7 +1480,7 @@ return view.extend({
 		function updatePreview() {
 			var lines = [
 				'zte-pon-mgr bind-wan',
-				'  dev=' + spec.dev + ' proto=' + draft.proto + ' bind_wan6=' + (draft.bindWan6 ? 1 : 0)
+				'  dev=' + spec.dev + ' proto=' + draft.proto + ' bind_wan6=' + getBindWan6Param()
 			];
 			if (draft.proto === 'pppoe') {
 				var pwDisp = draft.password ? '********' : (wan.has_password ? _('<keep existing>') : _('<required>'));
@@ -1226,16 +1492,31 @@ return view.extend({
 		}
 
 		function evaluateState() {
-			pppoeGroup.style.display = draft.proto === 'pppoe' ? '' : 'none';
+			var isPppoe = draft.proto === 'pppoe';
+			pppoeGroup.style.display = isPppoe ? '' : 'none';
+			pppoeIpv6Sel.style.display = isPppoe ? '' : 'none';
+			dhcpWan6Wrap.style.display = isPppoe ? 'none' : '';
+			if (isPppoe) {
+				if (draft.pppoeIpv6Mode === 'wan6') {
+					ipv6HelpNode.textContent = _('Binding static wan6 under PPPoE sets network.wan.ipv6=\'1\' to negotiate IPv6CP without spawning a duplicate dynamic wan_6 (odhcp6c) client, while preserving custom firewall rules, mwan3, Prism, and NPU-SQM.');
+				} else if (draft.pppoeIpv6Mode === 'auto') {
+					ipv6HelpNode.textContent = _('Sets network.wan.ipv6=\'auto\' and disables static wan6 (if bound to WAN) so netifd manages IPv6 solely via dynamic wan_6 without duplicate DHCPv6 clients.');
+				} else {
+					ipv6HelpNode.textContent = _('Sets network.wan.ipv6=\'0\' and disables static wan6 (if bound to WAN) to run WAN as IPv4-only.');
+				}
+			} else {
+				ipv6HelpNode.textContent = _('Lossless update: removes stale network.wan.ipv6 and updates network.wan / wan6 while preserving custom firewall rules, mwan3, Prism, and NPU-SQM.');
+			}
 			updatePreview();
 			protoSel.disabled = submitting;
 			userInp.disabled = submitting;
 			passInp.disabled = submitting;
+			pppoeIpv6Sel.disabled = submitting;
 			wan6Chk.disabled = submitting;
 			if (detachChk)
 				detachChk.disabled = submitting;
 			cancelBtn.disabled = submitting;
-			submitBtn.disabled = submitting || dsaBlocked;
+			submitBtn.disabled = submitting || dsaBlocked || hasCustomL3Conflict;
 		}
 		evaluateState();
 
@@ -1252,6 +1533,7 @@ return view.extend({
 					E('span', {}, spec.hint)
 				]),
 				translateBanner,
+				customL3Banner,
 				conflictBanner,
 				errBox,
 				E('div', { 'class': 'zpon-form-grid' }, [
@@ -1269,12 +1551,9 @@ return view.extend({
 					E('div', { 'class': 'zpon-form-row' }, [
 						E('label', { 'class': 'zpon-form-label' }, _('IPv6 Companion')),
 						E('div', { 'class': 'zpon-form-field' }, [
-							E('label', { 'class': 'zpon-check-label' }, [
-								wan6Chk,
-								E('span', {}, _('Bind wan6 (DHCPv6 client on @wan)'))
-							]),
-							E('div', { 'class': 'zpon-form-help' },
-								_('Lossless update: only updates network.wan / wan6 while preserving custom firewall rules, mwan3, Prism, and NPU-SQM.'))
+							pppoeIpv6Sel,
+							dhcpWan6Wrap,
+							ipv6HelpNode
 						])
 					])
 				]),
@@ -1320,6 +1599,7 @@ return view.extend({
 		var conflictBr = findManagedBridgesForVid(spec.vid, true, ctx);
 
 		var valBanner = E('div', { 'class': 'zpon-modal-banner is-err', 'style': 'display:none;' });
+		var customL3Banner = E('div', { 'class': 'zpon-modal-banner is-warn', 'style': 'display:none;' });
 		var errBox = E('div', { 'class': 'zpon-modal-banner is-err', 'style': 'display:none;' });
 		var cliBox = E('pre', { 'class': 'zpon-cli-preview' });
 		var targetInp = E('input', { 'class': 'zpon-form-input', 'type': 'text', 'readonly': 'readonly' });
@@ -1434,15 +1714,38 @@ return view.extend({
 			}
 		}, _('Cancel'));
 
+		function getCustomL3Conflicts() {
+			var devs = [spec.dev];
+			if (role === 'unicast' && draftMcast !== '' && /^[1-9]\d*$/.test(draftMcast) && isValidVidNum(Number(draftMcast))) {
+				var mcDev = baseDev + '.' + Number(draftMcast);
+				if (devs.indexOf(mcDev) === -1)
+					devs.push(mcDev);
+			}
+			var out = [];
+			devs.forEach(function(d) {
+				var found = findCustomL3ForDev(d, ctx);
+				if (found.length)
+					out.push({ dev: d, ifaces: found });
+			});
+			return out;
+		}
+
 		var submitBtn = E('button', {
 			'class': 'zpon-btn zpon-btn-primary',
 			'click': function() {
 				if (submitting || self.busy)
 					return;
 				var valErr = computeValidation();
+				var c3 = getCustomL3Conflicts();
 				errBox.style.display = 'none';
 				if (valErr) {
 					errBox.textContent = valErr;
+					errBox.style.display = '';
+					return;
+				}
+				if (iptv.enabled && c3.length) {
+					errBox.textContent = _('IPTV Service is currently enabled and cannot use %s while occupied by custom L3 interface(s): %s.').format(
+						c3[0].dev, formatCustomL3List(c3[0].ifaces));
 					errBox.style.display = '';
 					return;
 				}
@@ -1472,6 +1775,7 @@ return view.extend({
 
 					formContainer.style.display = 'none';
 					valBanner.style.display = 'none';
+					customL3Banner.style.display = 'none';
 					successContainer.style.display = 'flex';
 					var summaryParts = ["wan_dev='" + (res.wan_dev || baseDev) + "'"];
 					if (res.vlan_id)
@@ -1514,11 +1818,35 @@ return view.extend({
 
 		function evaluateState() {
 			var valErr = computeValidation();
+			var c3 = getCustomL3Conflicts();
+			var hardC3Block = !!(iptv.enabled && c3.length);
 			if (valErr) {
 				valBanner.textContent = valErr;
 				valBanner.style.display = '';
 			} else {
 				valBanner.style.display = 'none';
+			}
+
+			if (c3.length) {
+				var c3Summary = c3.map(function(item) {
+					return item.dev + ' → ' + formatCustomL3List(item.ifaces);
+				}).join('; ');
+				customL3Banner.className = 'zpon-modal-banner ' + (hardC3Block ? 'is-err' : 'is-warn');
+				dom.content(customL3Banner, [
+					E('strong', {}, _('Custom L3 Interface Conflict:')),
+					E('span', {}, hardC3Block
+						? _('IPTV Service is currently enabled and %s is occupied by custom L3 interface(s). Remove or reassign them in Network → Interfaces before saving.').format(c3Summary)
+						: _('Subinterface(s) %s are currently occupied by custom L3 interface(s). Pre-filling UCI parameters will not drop traffic now, but resolve conflicts in Network → Interfaces before enabling IPTV.').format(c3Summary)),
+					E('div', { 'class': 'zpon-banner-actions' }, [
+						E('a', {
+							'class': 'zpon-btn zpon-btn-xs',
+							'href': L.url('admin/network/network')
+						}, _('Open Network Interfaces'))
+					])
+				]);
+				customL3Banner.style.display = '';
+			} else {
+				customL3Banner.style.display = 'none';
 			}
 
 			if (role === 'multicast') {
@@ -1538,7 +1866,7 @@ return view.extend({
 			if (clearMcastBtn)
 				clearMcastBtn.disabled = submitting || draftMcast === '';
 			cancelBtn.disabled = submitting;
-			submitBtn.disabled = submitting || !!valErr;
+			submitBtn.disabled = submitting || !!valErr || hardC3Block;
 		}
 
 		dom.content(footContainer, [
@@ -1580,6 +1908,7 @@ return view.extend({
 					]),
 					translateBanner,
 					warnBanner,
+					customL3Banner,
 					valBanner,
 					errBox,
 					formContainer,
@@ -1621,7 +1950,7 @@ return view.extend({
 			if (unmanagedBridges.indexOf(s.bridge) === -1)
 				unmanagedBridges.push(s.bridge);
 		});
-		if (ctx.iptv && ctx.iptv.mode === 'bridge' &&
+		if (ctx.iptv && ctx.iptv.mode === 'ipoe_bridge' &&
 		    Array.isArray(ctx.iptv.active_pon_devs) && ctx.iptv.active_pon_devs.length > 0 &&
 		    !managedNames['br-iptv'] && unmanagedBridges.indexOf('br-iptv') === -1) {
 			unmanagedBridges.push('br-iptv');
@@ -1914,7 +2243,7 @@ return view.extend({
 				self.busy = true;
 				self.refreshSeq++;
 				submitBtn.textContent = _('Creating...');
-				evaluateState(false);
+				evaluateState(true);
 
 				var payload = {
 					mode: draft.mode,
@@ -1944,7 +2273,7 @@ return view.extend({
 					submitting = false;
 					self.busy = false;
 					submitBtn.textContent = _('Apply D-13 Bridge');
-					evaluateState(false);
+					evaluateState(true);
 					errBox.textContent = err && err.message ? err.message : String(err);
 					errBox.style.display = '';
 				});
@@ -2061,7 +2390,11 @@ return view.extend({
 				if (unionVids.indexOf(bv) === -1)
 					unionVids.push(bv);
 			});
-			var totalBridges = unionVids.length + unmanagedBridges.length;
+			var unmanagedCount = Math.max(
+				unmanagedBridges.length,
+				typeof ctx.unmanaged_pon_bridge_count === 'number' ? ctx.unmanaged_pon_bridge_count : 0
+			);
+			var totalBridges = unionVids.length + unmanagedCount;
 			var overMaxBridges = totalBridges > maxBridges;
 
 			var remainingBrLan = computeRemainingBrLan(draft.selectedPorts);
@@ -2096,6 +2429,14 @@ return view.extend({
 				});
 			}
 
+			var customL3Conflicts = [];
+			checkVids.forEach(function(v) {
+				var devName = baseDev + '.' + v;
+				var found = findCustomL3ForDev(devName, ctx);
+				if (found.length)
+					customL3Conflicts.push({ dev: devName, ifaces: found });
+			});
+
 			var wan = ctx.wan || {};
 			var wanConflictDev = '';
 			if (wan.exists && wan.auto && wan.device) {
@@ -2118,6 +2459,9 @@ return view.extend({
 				blockReason = _('Anti-lockout guard: br-lan must retain at least 1 physical management port.');
 			else if (portConflictErr)
 				blockReason = portConflictErr;
+			else if (customL3Conflicts.length)
+				blockReason = _('Subinterface %s is occupied by custom L3 interface(s): %s.').format(
+					customL3Conflicts[0].dev, formatCustomL3List(customL3Conflicts[0].ifaces));
 			else if (wanConflictDev && !draft.detachWan)
 				blockReason = _('%s is currently active on network.wan; check disable WAN above to switch to L2 bridge.').format(wanConflictDev);
 
@@ -2131,6 +2475,7 @@ return view.extend({
 				lockTriggered: lockTriggered,
 				vidError: vidError,
 				portConflictErr: portConflictErr,
+				customL3Conflicts: customL3Conflicts,
 				wanConflictDev: wanConflictDev,
 				canSubmit: !blockReason,
 				blockReason: blockReason
@@ -2261,6 +2606,21 @@ return view.extend({
 					E('span', {}, stCheck.vidError || stCheck.portConflictErr)
 				]));
 			}
+			if (stCheck.customL3Conflicts.length) {
+				var c3Summary = stCheck.customL3Conflicts.map(function(item) {
+					return item.dev + ' → ' + formatCustomL3List(item.ifaces);
+				}).join('; ');
+				banners.push(E('div', { 'class': 'zpon-modal-banner is-err' }, [
+					E('strong', {}, _('Custom L3 Interface Conflict:')),
+					E('span', {}, _('Cannot bridge PON subinterface(s) currently occupied by custom L3 interface(s): %s. Remove or reassign them in Network → Interfaces first.').format(c3Summary)),
+					E('div', { 'class': 'zpon-banner-actions' }, [
+						E('a', {
+							'class': 'zpon-btn zpon-btn-xs',
+							'href': L.url('admin/network/network')
+						}, _('Open Network Interfaces'))
+					])
+				]));
+			}
 			detachWanChk = null;
 			if (stCheck.wanConflictDev) {
 				detachWanChk = E('input', {
@@ -2302,8 +2662,6 @@ return view.extend({
 
 			modeSel.disabled = submitting;
 			lanVidInp.disabled = submitting;
-			if (!rebuildPorts && submitting)
-				renderPortsGrid();
 			cancelBtn.disabled = submitting;
 			submitBtn.disabled = submitting || !stCheck.canSubmit;
 		}

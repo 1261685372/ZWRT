@@ -281,7 +281,9 @@ sync_factory_defaults() {
 		uci set "pon.main.hardware_version=$(printf '%.14s' "$FACTORY_HW_VER")"
 		changed=1
 	fi
-	[ "$changed" -eq 1 ] && uci commit pon
+	if [ "$changed" -eq 1 ]; then
+		uci commit pon
+	fi
 }
 
 apply_pon() {
@@ -825,13 +827,12 @@ is_managed_bridge_section() {
 }
 
 find_unmanaged_bridge_using_dev() {
-	local want_dev="${1:-}" br_lan_name="${2:-}" line sec bname
+	local want_dev="${1:-}" skip_br="${2:-}" line sec bname
 	[ -n "$want_dev" ] || return 1
-	[ -n "$br_lan_name" ] || br_lan_name="$(get_br_lan_name)"
 	for line in $(list_all_uci_bridges); do
 		sec="${line%%|*}"
 		bname="${line#*|}"
-		[ "$bname" = "$br_lan_name" ] && continue
+		[ -n "$skip_br" ] && [ "$bname" = "$skip_br" ] && continue
 		[ "$bname" = "br-iptv" ] && continue
 		is_managed_bridge_section "$sec" && continue
 		if word_in_list "$(get_bridge_effective_ports "$sec" "$bname")" "$want_dev"; then
@@ -877,14 +878,126 @@ count_unmanaged_pon_bridges() {
 	printf '%d' "$cnt"
 }
 
+collect_firewall_zones() {
+	if [ ! -f /etc/config/firewall ]; then
+		printf '__WAN_ZONE__|0\n'
+		return 0
+	fi
+	uci -q show firewall 2>/dev/null | awk -F'[.=]' '
+		function flush() {
+			if (cur == "" || zname == "")
+				return
+			if (zname == "wan")
+				has_wan = 1
+			n = split(znets, arr, /[ \t]+/)
+			for (i = 1; i <= n; i++) {
+				if (arr[i] != "")
+					printf "IFACE|%s|%s\n", arr[i], zname
+			}
+		}
+		NF == 3 {
+			flush()
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/['\''"]/, "", v)
+			cur = (v == "zone") ? $2 : ""
+			zname = ""
+			znets = ""
+		}
+		cur != "" && $3 == "name" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/['\''"]/, "", v)
+			zname = v
+		}
+		cur != "" && $3 == "network" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/['\''"]/, "", v)
+			znets = (znets == "") ? v : (znets " " v)
+		}
+		END {
+			flush()
+			printf "__WAN_ZONE__|%d\n", has_wan + 0
+		}
+	' || printf '__WAN_ZONE__|0\n'
+}
+
+lookup_iface_fw_zone() {
+	local fw_map="${1:-}" want="${2:-}" tag k v first_zone="" in_wan=0
+	if [ -z "$want" ]; then
+		printf '|false\n'
+		return 0
+	fi
+	while IFS='|' read -r tag k v; do
+		[ "$tag" = "IFACE" ] || continue
+		[ "$k" = "$want" ] || continue
+		[ -n "$first_zone" ] || first_zone="$v"
+		if [ "$v" = "wan" ]; then
+			in_wan=1
+			first_zone="wan"
+		fi
+	done <<EOF
+$fw_map
+EOF
+	if [ "$in_wan" -eq 1 ]; then
+		printf '%s|true\n' "$first_zone"
+	else
+		printf '%s|false\n' "$first_zone"
+	fi
+}
+
+list_custom_pon_l3_ifaces() {
+	local pon_dev="${1:-}"
+	[ -n "$pon_dev" ] || pon_dev="$(get_pon_dev)"
+	uci -q show network 2>/dev/null | awk -F'[.=]' -v pon="$pon_dev" -v skip=" wan wan6 zte_iptv_wan zte_iptv_mcast " '
+		function flush() {
+			if (cur == "" || proto == "none" || !auto_on || dis_on)
+				return
+			if (index(skip, " " cur " ") > 0)
+				return
+			edev = (dev != "") ? dev : ifn
+			if (edev == pon || index(edev, pon ".") == 1)
+				printf "%s|%s|%s\n", cur, edev, proto
+		}
+		NF == 3 {
+			flush()
+			cur = ($3 == "interface") ? $2 : ""
+			proto = ""
+			dev = ""
+			ifn = ""
+			auto_on = 1
+			dis_on = 0
+		}
+		cur != "" && $3 == "proto" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			proto = v
+		}
+		cur != "" && $3 == "device" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			dev = v
+		}
+		cur != "" && $3 == "ifname" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			ifn = v
+		}
+		cur != "" && $3 == "auto" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			if (v == "0" || v == "false" || v == "no" || v == "off") auto_on = 0
+		}
+		cur != "" && $3 == "disabled" {
+			v = $0; sub(/^[^=]*=/, "", v); gsub(/^'\''|'\''$|^"|"$/, "", v)
+			if (v == "1" || v == "true" || v == "yes" || v == "on") dis_on = 1
+		}
+		END { flush() }
+	' || true
+}
+
 cmd_bind_context() {
 	local pon_dev iptv_inst="false" dsa_vids br_lan_name br_lan_sec br_lan_vf="false" br_lan_ports pulled_ports
-	local all_bridges line sec bname bports tok base
+	local all_bridges line sec bname bports tok base unmanaged_pon_br_cnt=0
+	local fw_map="" fw_wan_zone_exists="false" wan_fw_info="" wan_fw_zone="" wan_in_fw_wan="false"
+	local wan6_fw_info="" wan6_in_fw_wan="false"
+	local custom_l3_raw="" first_c=1 c_name="" c_dev="" c_proto="" c_fw_info="" c_fw_zone="" c_in_wan=""
 	local br_iptv_sec="" br_iptv_ports="" iptv_active_pon=""
 	local managed_secs m_vid m_name m_ports m_pon_dev m_mcast_dev m_mcast_vid m_mode m_lan_vid m_lan_ports m_lan_ifs
 	local lan_pool="" net_entry p present operstate carrier speed duplex
 	local p_bridge p_in_br_lan p_in_br_iptv p_in_managed p_other_br p_is_wan
-	local wan_exists="false" wan_auto="true" wan_dev="" wan_proto="" wan_user="" wan_has_pw="false" wan6_bound="false"
+	local wan_exists="false" wan_auto="true" wan_dev="" wan_proto="" wan_user="" wan_has_pw="false" wan_ipv6="" wan6_exists="false" wan6_bound="false"
 	local wan_raw_auto wan_raw_dis wan_pw wan6_type wan6_auto wan6_dis wan6_dev
 	local iptv_en="false" iptv_mode="" iptv_wan="" iptv_vid="" iptv_mvid="" iptv_pulled=""
 	local first_m=1 first_p=1 tok_vid tok_base m_first_t
@@ -899,6 +1012,12 @@ cmd_bind_context() {
 	pulled_ports="$(uci -q get pon.main._l2br_pulled_ports 2>/dev/null || true)"
 	managed_secs="$(list_managed_bridge_sections)"
 	all_bridges="$(list_all_uci_bridges)"
+	unmanaged_pon_br_cnt="$(count_unmanaged_pon_bridges "$pon_dev")"
+	fw_map="$(collect_firewall_zones)"
+	case "${NL}${fw_map}${NL}" in
+		*"${NL}__WAN_ZONE__|1${NL}"*) fw_wan_zone_exists="true" ;;
+	esac
+	custom_l3_raw="$(list_custom_pon_l3_ifaces "$pon_dev")"
 
 	# WAN summary (never exposes plaintext password)
 	if [ -n "$(uci -q get network.wan 2>/dev/null || true)" ]; then
@@ -916,9 +1035,14 @@ cmd_bind_context() {
 		wan_user="$(uci -q get network.wan.username 2>/dev/null || true)"
 		wan_pw="$(uci -q get network.wan.password 2>/dev/null || true)"
 		[ -n "$wan_pw" ] && wan_has_pw="true"
+		wan_ipv6="$(uci -q get network.wan.ipv6 2>/dev/null || true)"
+		wan_fw_info="$(lookup_iface_fw_zone "$fw_map" "wan")"
+		wan_fw_zone="${wan_fw_info%|*}"
+		wan_in_fw_wan="${wan_fw_info#*|}"
 	fi
 	wan6_type="$(uci -q get network.wan6 2>/dev/null || true)"
 	if [ -n "$wan6_type" ]; then
+		wan6_exists="true"
 		wan6_auto="$(uci -q get network.wan6.auto 2>/dev/null || true)"
 		wan6_dis="$(uci -q get network.wan6.disabled 2>/dev/null || true)"
 		wan6_dev="$(uci -q get network.wan6.device 2>/dev/null || true)"
@@ -927,6 +1051,8 @@ cmd_bind_context() {
 		   { [ "$wan6_dev" = "@wan" ] || { [ -n "$wan_dev" ] && [ "$wan6_dev" = "$wan_dev" ]; }; }; then
 			wan6_bound="true"
 		fi
+		wan6_fw_info="$(lookup_iface_fw_zone "$fw_map" "wan6")"
+		wan6_in_fw_wan="${wan6_fw_info#*|}"
 	fi
 
 	# IPTV summary
@@ -973,8 +1099,8 @@ cmd_bind_context() {
 	printf '{"ok":true,"pon_dev":"%s","iptv_installed":%s,"dsa_reserved_vids":' \
 		"$(json_escape "$pon_dev")" "$iptv_inst"
 	json_int_array "$dsa_vids"
-	printf ',"max_l2_bridges":%d,"br_lan_section":"%s","br_lan_name":"%s","br_lan_vlan_filtering":%s,"br_lan_ports":' \
-		"$MAX_L2_PON_BRIDGES" "$(json_escape "$br_lan_sec")" "$(json_escape "$br_lan_name")" "$br_lan_vf"
+	printf ',"max_l2_bridges":%d,"unmanaged_pon_bridge_count":%d,"firewall_wan_zone_exists":%s,"br_lan_section":"%s","br_lan_name":"%s","br_lan_vlan_filtering":%s,"br_lan_ports":' \
+		"$MAX_L2_PON_BRIDGES" "$unmanaged_pon_br_cnt" "$fw_wan_zone_exists" "$(json_escape "$br_lan_sec")" "$(json_escape "$br_lan_name")" "$br_lan_vf"
 	json_str_array "$br_lan_ports"
 	printf ',"pulled_ports":'
 	json_str_array "$pulled_ports"
@@ -1159,10 +1285,30 @@ cmd_bind_context() {
 	done
 	printf ']'
 
+	# custom_l3_ifaces[]
+	printf ',"custom_l3_ifaces":['
+	first_c=1
+	if [ -n "$custom_l3_raw" ]; then
+		while IFS='|' read -r c_name c_dev c_proto; do
+			[ -n "$c_name" ] || continue
+			c_fw_info="$(lookup_iface_fw_zone "$fw_map" "$c_name")"
+			c_fw_zone="${c_fw_info%|*}"
+			c_in_wan="${c_fw_info#*|}"
+			[ "$first_c" -eq 1 ] && first_c=0 || printf ','
+			printf '{"name":"%s","device":"%s","proto":"%s","firewall_zone":"%s","in_firewall_wan":%s}' \
+				"$(json_escape "$c_name")" "$(json_escape "$c_dev")" "$(json_escape "$c_proto")" \
+				"$(json_escape "$c_fw_zone")" "$c_in_wan"
+		done <<EOF
+$custom_l3_raw
+EOF
+	fi
+	printf ']'
+
 	# wan & iptv summaries
-	printf ',"wan":{"exists":%s,"auto":%s,"device":"%s","proto":"%s","username":"%s","has_password":%s,"wan6_bound":%s}' \
+	printf ',"wan":{"exists":%s,"auto":%s,"device":"%s","proto":"%s","username":"%s","has_password":%s,"ipv6":"%s","wan6_exists":%s,"wan6_bound":%s,"firewall_zone":"%s","in_firewall_wan":%s,"wan6_in_firewall_wan":%s}' \
 		"$wan_exists" "$wan_auto" "$(json_escape "$wan_dev")" "$(json_escape "$wan_proto")" \
-		"$(json_escape "$wan_user")" "$wan_has_pw" "$wan6_bound"
+		"$(json_escape "$wan_user")" "$wan_has_pw" "$(json_escape "$wan_ipv6")" \
+		"$wan6_exists" "$wan6_bound" "$(json_escape "$wan_fw_zone")" "$wan_in_fw_wan" "$wan6_in_fw_wan"
 	printf ',"iptv":{"installed":%s,"enabled":%s,"mode":"%s","wan_dev":"%s","vlan_id":"%s","mcast_vlan":"%s","br_iptv_ports":' \
 		"$iptv_inst" "$iptv_en" "$(json_escape "$iptv_mode")" "$(json_escape "$iptv_wan")" \
 		"$(json_escape "$iptv_vid")" "$(json_escape "$iptv_mvid")"
@@ -1567,6 +1713,7 @@ cmd_bind_wan() {
 	local managed_secs sec m_ports m_name conflict_br_secs="" conflict_br_names=""
 	local has_iptv_conflict=0 iptv_active_pon other_br other_l3
 	local conflict_desc="" csec cvid b wan6_bound_json="false" wan6_dev_cur wan6_auto_cur wan6_dis_cur
+	local wan6_exists=0 wan6_active=0 wan6_follows_wan=0
 
 	[ "$#" -eq 0 ] && CLEAN_BIND_REQ=1
 	acquire_mgr_lock
@@ -1619,6 +1766,11 @@ cmd_bind_wan() {
 		*) fail_bind "不支持的 WAN 接入协议: ${proto}（仅支持 pppoe 或 dhcp）" ;;
 	esac
 
+	case "$REQ_BIND_WAN6" in
+		''|1|true|yes|on|0|false|no|off|auto) ;;
+		*) fail_bind "不支持的 bind_wan6 参数值: ${REQ_BIND_WAN6}（仅支持 1/0/auto）" ;;
+	esac
+
 	cur_pw="$(uci -q get network.wan.password 2>/dev/null || true)"
 	if [ "$proto" = "pppoe" ]; then
 		if [ -z "$REQ_USERNAME" ]; then
@@ -1629,8 +1781,8 @@ cmd_bind_wan() {
 		fi
 	fi
 
-	# Reject unmanaged custom bridges or third-party L3 interfaces holding target_dev
-	other_br="$(find_unmanaged_bridge_using_dev "$target_dev" "$(get_br_lan_name)" || true)"
+	# Reject unmanaged custom bridges (including br-lan) or third-party L3 interfaces holding target_dev
+	other_br="$(find_unmanaged_bridge_using_dev "$target_dev" "" || true)"
 	if [ -n "$other_br" ]; then
 		fail_bind "接口 ${target_dev} 当前已被自定义网桥 (${other_br}) 占用，请先在网络接口中解除后再绑定 WAN"
 	fi
@@ -1704,6 +1856,25 @@ cmd_bind_wan() {
 	fi
 
 	old_wan_dev="$(uci -q get network.wan.device 2>/dev/null || uci -q get network.wan.ifname 2>/dev/null || true)"
+	wan6_exists=0
+	wan6_active=0
+	wan6_follows_wan=0
+	wan6_dev_cur=""
+	if [ "$(uci -q get network.wan6 2>/dev/null || true)" = "interface" ]; then
+		wan6_exists=1
+		wan6_dev_cur="$(uci -q get network.wan6.device 2>/dev/null || uci -q get network.wan6.ifname 2>/dev/null || true)"
+		wan6_auto_cur="$(uci -q get network.wan6.auto 2>/dev/null || true)"
+		wan6_dis_cur="$(uci -q get network.wan6.disabled 2>/dev/null || true)"
+		if uci_is_enabled "$wan6_auto_cur" 1 && ! uci_is_enabled "$wan6_dis_cur" 0; then
+			wan6_active=1
+		fi
+		if [ "$wan6_dev_cur" = "@wan" ] || \
+		   { [ -n "$old_wan_dev" ] && [ "$wan6_dev_cur" = "$old_wan_dev" ]; } || \
+		   [ "$wan6_dev_cur" = "$target_dev" ]; then
+			wan6_follows_wan=1
+		fi
+	fi
+
 	if [ "$(uci -q get network.wan 2>/dev/null || true)" != "interface" ]; then
 		uci set network.wan='interface'
 	fi
@@ -1718,51 +1889,76 @@ cmd_bind_wan() {
 		if [ -n "$REQ_PASSWORD" ]; then
 			uci set "network.wan.password=${REQ_PASSWORD}"
 		fi
-		if uci_is_enabled "${REQ_BIND_WAN6:-0}" 0; then
-			# Use ipv6='1' (not 'auto') so ppp.sh negotiates IPv6CP without spawning duplicate virtual wan_6 odhcp6c
-			uci set network.wan.ipv6='1'
-		elif [ -n "$REQ_BIND_WAN6" ] && ! uci_is_enabled "$REQ_BIND_WAN6" 0; then
-			uci set network.wan.ipv6='0'
-		fi
 	else
 		uci -q delete network.wan.username 2>/dev/null || true
 		uci -q delete network.wan.password 2>/dev/null || true
-		if uci_is_enabled "${REQ_BIND_WAN6:-0}" 0; then
-			uci -q delete network.wan.ipv6 2>/dev/null || true
-		fi
+		uci -q delete network.wan.ipv6 2>/dev/null || true
 	fi
 
-	if uci_is_enabled "${REQ_BIND_WAN6:-0}" 0; then
-		if [ "$(uci -q get network.wan6 2>/dev/null || true)" != "interface" ]; then
-			uci set network.wan6='interface'
-		fi
-		uci -q delete network.wan6.ifname 2>/dev/null || true
-		uci -q delete network.wan6.disabled 2>/dev/null || true
-		uci set network.wan6.proto='dhcpv6'
-		uci set network.wan6.device='@wan'
-		uci set network.wan6.auto='1'
-		wan6_bound_json="true"
-	elif [ -n "$REQ_BIND_WAN6" ] && ! uci_is_enabled "$REQ_BIND_WAN6" 0 && [ "$(uci -q get network.wan6 2>/dev/null || true)" = "interface" ]; then
-		wan6_dev_cur="$(uci -q get network.wan6.device 2>/dev/null || uci -q get network.wan6.ifname 2>/dev/null || true)"
-		if [ "$wan6_dev_cur" = "@wan" ] || { [ -n "$old_wan_dev" ] && [ "$wan6_dev_cur" = "$old_wan_dev" ]; } || [ "$wan6_dev_cur" = "$target_dev" ]; then
-			uci set network.wan6.auto='0'
-		fi
-	elif [ "$(uci -q get network.wan6 2>/dev/null || true)" = "interface" ]; then
-		wan6_dev_cur="$(uci -q get network.wan6.device 2>/dev/null || uci -q get network.wan6.ifname 2>/dev/null || true)"
-		wan6_auto_cur="$(uci -q get network.wan6.auto 2>/dev/null || true)"
-		wan6_dis_cur="$(uci -q get network.wan6.disabled 2>/dev/null || true)"
-		if uci_is_enabled "$wan6_auto_cur" 1 && ! uci_is_enabled "$wan6_dis_cur" 0 && \
-		   { [ "$wan6_dev_cur" = "@wan" ] || [ "$wan6_dev_cur" = "$target_dev" ]; }; then
+	case "$REQ_BIND_WAN6" in
+		1|true|yes|on)
+			if [ "$wan6_exists" -ne 1 ]; then
+				uci set network.wan6='interface'
+			fi
+			uci -q delete network.wan6.ifname 2>/dev/null || true
+			uci -q delete network.wan6.disabled 2>/dev/null || true
+			uci set network.wan6.proto='dhcpv6'
+			uci set network.wan6.device='@wan'
+			uci set network.wan6.auto='1'
 			wan6_bound_json="true"
-		fi
-	fi
+			if [ "$proto" = "pppoe" ]; then
+				# Use ipv6='1' (not 'auto') so ppp.sh negotiates IPv6CP without spawning duplicate virtual wan_6 odhcp6c
+				uci set network.wan.ipv6='1'
+			fi
+			;;
+		auto)
+			if [ "$proto" = "pppoe" ]; then
+				uci set network.wan.ipv6='auto'
+				if [ "$wan6_exists" -eq 1 ] && [ "$wan6_follows_wan" -eq 1 ]; then
+					uci set network.wan6.auto='0'
+				fi
+			else
+				if [ "$wan6_exists" -ne 1 ]; then
+					uci set network.wan6='interface'
+				fi
+				uci -q delete network.wan6.ifname 2>/dev/null || true
+				uci -q delete network.wan6.disabled 2>/dev/null || true
+				uci set network.wan6.proto='dhcpv6'
+				uci set network.wan6.device='@wan'
+				uci set network.wan6.auto='1'
+				wan6_bound_json="true"
+			fi
+			;;
+		0|false|no|off)
+			if [ "$wan6_exists" -eq 1 ] && [ "$wan6_follows_wan" -eq 1 ]; then
+				uci set network.wan6.auto='0'
+			fi
+			if [ "$proto" = "pppoe" ]; then
+				uci set network.wan.ipv6='0'
+			fi
+			;;
+		'')
+			if [ "$wan6_active" -eq 1 ] && [ "$wan6_follows_wan" -eq 1 ]; then
+				uci -q delete network.wan6.ifname 2>/dev/null || true
+				uci set network.wan6.device='@wan'
+				wan6_bound_json="true"
+				if [ "$proto" = "pppoe" ]; then
+					uci set network.wan.ipv6='1'
+				fi
+			fi
+			;;
+	esac
 
-	[ -n "$conflict_br_secs" ] && { uci -q commit pon 2>/dev/null || true; }
+	if [ -n "$conflict_br_secs" ]; then
+		uci -q commit pon 2>/dev/null || true
+	fi
 	uci commit network
 	UCI_TX_ACTIVE=0
 
 	ensure_firewall_wan_zone wan
-	[ "$wan6_bound_json" = "true" ] && ensure_firewall_wan_zone wan6
+	if [ "$wan6_bound_json" = "true" ]; then
+		ensure_firewall_wan_zone wan6
+	fi
 
 	ubus call network reload >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1 || true
 
@@ -1886,7 +2082,7 @@ cmd_bind_iptv() {
 					fail_bind "IPTV 专网当前处于启用状态，接口 ${cdev} 已被纯二层桥 (${m_name}) 占用，禁止混绑；请先解绑该网桥或停用 IPTV 专网"
 				fi
 			done
-			other_br="$(find_unmanaged_bridge_using_dev "$cdev" "$(get_br_lan_name)" || true)"
+			other_br="$(find_unmanaged_bridge_using_dev "$cdev" "" || true)"
 			if [ -n "$other_br" ]; then
 				fail_bind "IPTV 专网当前处于启用状态，接口 ${cdev} 已被自定义网桥 (${other_br}) 占用，请先解除冲突或停用 IPTV 专网"
 			fi
