@@ -5,11 +5,13 @@
 # and CPUFreq are enabled across all PON ONUs; experimental_sqm defaults to 0 so
 # untouched installs stay on verified flat single-queue Q0 wire-speed fastpath)
 #
-# "Add DTS & Run" workflow for new ZX279133 / ZX279132 PON ONUs:
+# "Add 2 Files & Run" drop-in workflow for new ZX279133 / ZX279132 PON ONUs:
 #   1. Add target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-<slug>.dts
 #      (#include "zx279133-xgpon-onu.dtsi") declaring only board-specific 2.5G
 #      PHY, optical BOSA GPIOs/pads, LEDs, and flash partition map.
-#   2. Add a `define Device/<vendor>_<model>` block below inheriting:
+#   2. Add a standalone profile under image/boards/community/<vendor>_<model>.mk
+#      (auto-included by image/Makefile with zero edits to Config.in or CI)
+#      inheriting:
 #        - `$(Device/zte-xgpon-onu-zxboot-ubi)` for stock `zxboot` `kernel1`
 #          pure-FIT slot (0x99999999 header, rootfs_size=0) + shared `linux,ubi`
 #          (`ubi0:rootfs` + `ubi0:rootfs_data` via sysupgrade-tar) boards like SG350H,

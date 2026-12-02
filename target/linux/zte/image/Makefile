@@ -74,5 +74,6 @@ endef
 
 include routers.mk
 include pon-onus.mk
+-include $(sort $(wildcard $(TOPDIR)/target/linux/zte/image/boards/*.mk $(TOPDIR)/target/linux/zte/image/boards/community/*.mk))
 
 $(eval $(call BuildImage))
