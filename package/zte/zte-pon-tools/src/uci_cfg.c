@@ -1254,68 +1254,76 @@ int zte_load_factory_info(struct zte_factory_info *out, bool force_refresh)
 
 	{
 		static const char * const part_names[] = {
-			"parameter tags", "parameter_tags", "tagparam"
+			"parameter tags", "parameter_tags", "tagparam", "wlan"
 		};
-		const char *matched_part = NULL;
+		char first_idx[32] = "";
+		bool any_part = false;
 		size_t pi;
 
 		for (pi = 0; pi < sizeof(part_names) / sizeof(part_names[0]); pi++) {
 			if (zte_find_mtd_dev(part_names[pi], dev_path,
 					     sizeof(dev_path), idx_name,
-					     sizeof(idx_name)) == 0) {
-				matched_part = part_names[pi];
+					     sizeof(idx_name)) != 0)
+				continue;
+
+			if (!any_part) {
+				any_part = true;
+				snprintf(first_idx, sizeof(first_idx), "%s", idx_name);
+				if (access("/tagparam/paramtag", R_OK) == 0)
+					ret = parse_paramtag_file("/tagparam/paramtag", out);
+			}
+
+#ifdef __linux__
+			/* PON ONUs store (/tagparam)/paramtag inside a read-only JFFS2 partition. */
+			if (ret != 0 && strncmp(idx_name, "mtd", 3) == 0 &&
+			    isdigit((unsigned char)idx_name[3])) {
+				int idx_num = atoi(idx_name + 3);
+				char blk_dev[64], mtd_src[64], mnt_dir[64], fpath[128];
+				struct stat sb;
+				bool mounted = false;
+
+				snprintf(blk_dev, sizeof(blk_dev), "/dev/mtdblock%d", idx_num);
+				if (stat(blk_dev, &sb) != 0)
+					(void)mknod(blk_dev, S_IFBLK | 0600, makedev(31, idx_num));
+
+				snprintf(mtd_src, sizeof(mtd_src), "mtd:%s", part_names[pi]);
+				snprintf(mnt_dir, sizeof(mnt_dir), "/tmp/zte-paramtag-%d", (int)getpid());
+				if (mkdir(mnt_dir, 0700) == 0) {
+					if (mount(blk_dev, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0 ||
+					    mount(mtd_src, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0 ||
+					    mount(idx_name, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0) {
+						mounted = true;
+					}
+					if (mounted) {
+						snprintf(fpath, sizeof(fpath), "%s/tagparam/paramtag", mnt_dir);
+						ret = parse_paramtag_file(fpath, out);
+						if (ret != 0) {
+							snprintf(fpath, sizeof(fpath), "%s/paramtag", mnt_dir);
+							ret = parse_paramtag_file(fpath, out);
+						}
+						(void)umount(mnt_dir);
+					}
+					(void)rmdir(mnt_dir);
+				}
+			}
+#endif
+			if (ret != 0)
+				ret = parse_paramtag_file(dev_path, out);
+			if (ret == 0) {
+				snprintf(out->param_part, sizeof(out->param_part), "%s", idx_name);
 				break;
 			}
 		}
-		if (!matched_part) {
+
+		if (!any_part) {
 			snprintf(out->param_part, sizeof(out->param_part), "missing");
 			read_sysinfo_model(out->model, sizeof(out->model));
 			read_fallback_hw_ver(out);
 			return -ENOENT;
 		}
-		snprintf(out->param_part, sizeof(out->param_part), "%s", idx_name);
-
-		if (access("/tagparam/paramtag", R_OK) == 0)
-			ret = parse_paramtag_file("/tagparam/paramtag", out);
-
-#ifdef __linux__
-		/* PON ONUs store (/tagparam)/paramtag inside a read-only JFFS2 partition. */
-		if (ret != 0 && strncmp(idx_name, "mtd", 3) == 0 &&
-		    isdigit((unsigned char)idx_name[3])) {
-			int idx_num = atoi(idx_name + 3);
-			char blk_dev[64], mtd_src[64], mnt_dir[64], fpath[128];
-			struct stat sb;
-			bool mounted = false;
-
-			snprintf(blk_dev, sizeof(blk_dev), "/dev/mtdblock%d", idx_num);
-			if (stat(blk_dev, &sb) != 0)
-				(void)mknod(blk_dev, S_IFBLK | 0600, makedev(31, idx_num));
-
-			snprintf(mtd_src, sizeof(mtd_src), "mtd:%s", matched_part);
-			snprintf(mnt_dir, sizeof(mnt_dir), "/tmp/zte-paramtag-%d", (int)getpid());
-			if (mkdir(mnt_dir, 0700) == 0) {
-				if (mount(blk_dev, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0 ||
-				    mount(mtd_src, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0 ||
-				    mount(idx_name, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0) {
-					mounted = true;
-				}
-				if (mounted) {
-					snprintf(fpath, sizeof(fpath), "%s/tagparam/paramtag", mnt_dir);
-					ret = parse_paramtag_file(fpath, out);
-					if (ret != 0) {
-						snprintf(fpath, sizeof(fpath), "%s/paramtag", mnt_dir);
-						ret = parse_paramtag_file(fpath, out);
-					}
-					(void)umount(mnt_dir);
-				}
-				(void)rmdir(mnt_dir);
-			}
-		}
-#endif
+		if (ret != 0)
+			snprintf(out->param_part, sizeof(out->param_part), "%s", first_idx);
 	}
-
-	if (ret != 0)
-		ret = parse_paramtag_file(dev_path, out);
 
 	if (!out->model[0])
 		read_sysinfo_model(out->model, sizeof(out->model));

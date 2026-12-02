@@ -405,7 +405,7 @@ static bool str_contains_ci(const char *hay, const char *needle)
 	return false;
 }
 
-static bool find_bin_calib_file(const char *dir, bool want_epon,
+static bool find_bin_calib_file(const char *dir, bool want_epon, bool exact_only,
 				char *out_path, size_t out_sz)
 {
 	static const char * const epon_cands[] = {
@@ -439,17 +439,19 @@ static bool find_bin_calib_file(const char *dir, bool want_epon,
 		    (fsz == 1028U || fsz == 1024U))
 			return true;
 	}
-	for (size_t i = 0; i < nsecond; i++) {
-		size_t fsz = 0;
-		if (file_exists_nonempty(dir, second[i], out_path, out_sz, &fsz) &&
-		    (fsz == 1028U || fsz == 1024U))
-			return true;
-	}
-	for (size_t i = 0; i < sizeof(generic_cands) / sizeof(generic_cands[0]); i++) {
-		size_t fsz = 0;
-		if (file_exists_nonempty(dir, generic_cands[i], out_path, out_sz, &fsz) &&
-		    (fsz == 1028U || fsz == 1024U))
-			return true;
+	if (!exact_only) {
+		for (size_t i = 0; i < nsecond; i++) {
+			size_t fsz = 0;
+			if (file_exists_nonempty(dir, second[i], out_path, out_sz, &fsz) &&
+			    (fsz == 1028U || fsz == 1024U))
+				return true;
+		}
+		for (size_t i = 0; i < sizeof(generic_cands) / sizeof(generic_cands[0]); i++) {
+			size_t fsz = 0;
+			if (file_exists_nonempty(dir, generic_cands[i], out_path, out_sz, &fsz) &&
+			    (fsz == 1028U || fsz == 1024U))
+				return true;
+		}
 	}
 
 	/* Scan top-level and `bob/` subdir for any 1028B/1024B *.bin (prefer mode tag) */
@@ -482,13 +484,14 @@ static bool find_bin_calib_file(const char *dir, bool want_epon,
 					closedir(d);
 					return true;
 				}
-				if (!fallback_path[0] && (size_t)fn < sizeof(fallback_path))
+				if (!exact_only && !fallback_path[0] &&
+				    (size_t)fn < sizeof(fallback_path))
 					memcpy(fallback_path, fp, (size_t)fn + 1U);
 			}
 		}
 		closedir(d);
 	}
-	if (fallback_path[0]) {
+	if (!exact_only && fallback_path[0]) {
 		snprintf(out_path, out_sz, "%s", fallback_path);
 		return true;
 	}
@@ -1156,8 +1159,18 @@ static bool find_gn_ascii_in_mounts(const struct calib_mount *mounts, size_t nmn
 static bool find_bin_in_mounts(const struct calib_mount *mounts, size_t nmnts,
 			       bool want_epon, struct calib_target *out)
 {
+	/* Pass 1: exact mode-matched *.bin across all mounts */
 	for (size_t m = 0; m < nmnts; m++) {
-		if (find_bin_calib_file(mounts[m].dir, want_epon,
+		if (find_bin_calib_file(mounts[m].dir, want_epon, true,
+					out->src_path, sizeof(out->src_path))) {
+			out->kind = CALIB_TARGET_BIN;
+			out->mnt_idx = (int)m;
+			return true;
+		}
+	}
+	/* Pass 2: cross-mode or generic *.bin fallback */
+	for (size_t m = 0; m < nmnts; m++) {
+		if (find_bin_calib_file(mounts[m].dir, want_epon, false,
 					out->src_path, sizeof(out->src_path))) {
 			out->kind = CALIB_TARGET_BIN;
 			out->mnt_idx = (int)m;
@@ -1231,12 +1244,13 @@ static void mount_all_calib_sources(struct calib_mount mounts[MAX_CALIB_MOUNTS],
 	}
 
 #ifdef __linux__
-	static const char * const groups[3][3] = {
+	static const char * const groups[4][3] = {
 		{ "GN25L95_datas",  "GN25L95-datas",  NULL },
 		{ "parameter tags", "parameter_tags", "tagparam" },
+		{ "wlan",           NULL,             NULL },
 		{ "usercfg",        NULL,             NULL },
 	};
-	for (size_t g = 0; g < 3 && nmnts < MAX_CALIB_MOUNTS; g++) {
+	for (size_t g = 0; g < 4 && nmnts < MAX_CALIB_MOUNTS; g++) {
 		char mtd_dev[64], pidx[32];
 		const char *matched_name = NULL;
 

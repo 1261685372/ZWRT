@@ -91,8 +91,37 @@ migrate_legacy_pon_uci() {
 	[ "$changed" -eq 1 ] && uci -q commit pon || true
 }
 
+ensure_bosa_calibration() {
+	local auto_cal cal_err cur_mode want_epon=0 cal_src=""
+
+	auto_cal="$(uci -q get pon.main.auto_calibrate || echo 1)"
+	[ "$auto_cal" = "1" ] && [ -x /usr/sbin/zte-pon-calibrate ] || return 0
+
+	if [ ! -s "$CALIB_STATE" ]; then
+		if ! cal_err="$(/usr/sbin/zte-pon-calibrate 2>&1 >/dev/null)"; then
+			logger -t zte-pon-calibrate -p daemon.err "${cal_err:-BOSA calibration failed}"
+		fi
+		return 0
+	fi
+
+	if grep -q '^calib_format=bin$' "$CALIB_STATE" 2>/dev/null; then
+		cur_mode="$(uci -q get pon.main.mode || echo xgpon)"
+		case "$cur_mode" in
+			epon|epon-1g|10gepon|10gepon_asym|10gepon_sym|xepon|0|1|4)
+				want_epon=1 ;;
+		esac
+		cal_src="$(sed -n 's/^calib_source=//p' "$CALIB_STATE" 2>/dev/null | head -n 1)"
+		if { [ "$want_epon" = "1" ] && printf '%s' "$cal_src" | grep -qi 'gpon'; } ||
+		   { [ "$want_epon" = "0" ] && printf '%s' "$cal_src" | grep -qi 'epon'; }; then
+			if ! cal_err="$(/usr/sbin/zte-pon-calibrate --force 2>&1 >/dev/null)"; then
+				logger -t zte-pon-calibrate -p daemon.err "${cal_err:-BOSA mode-switch recalibration failed}"
+			fi
+		fi
+	fi
+}
+
 start_service() {
-	local enabled auto_cal pon_dev
+	local enabled pon_dev
 
 	# Pure-Ethernet routers without PON DT node skip silently
 	has_pon_hardware || return 0
@@ -115,13 +144,7 @@ start_service() {
 		ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
 	fi
 
-	auto_cal="$(uci -q get pon.main.auto_calibrate || echo 1)"
-	if [ "$auto_cal" = "1" ] && [ -x /usr/sbin/zte-pon-calibrate ] && [ ! -s "$CALIB_STATE" ]; then
-		local cal_err
-		if ! cal_err="$(/usr/sbin/zte-pon-calibrate 2>&1 >/dev/null)"; then
-			logger -t zte-pon-calibrate -p daemon.err "${cal_err:-BOSA calibration failed}"
-		fi
-	fi
+	ensure_bosa_calibration
 
 	if [ -x /usr/sbin/zte-ponctl ]; then
 		/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
@@ -149,6 +172,7 @@ reload_service() {
 		[ -x /usr/sbin/zte-ponctl ] && /usr/sbin/zte-ponctl stop >/dev/null 2>&1 || true
 		return 0
 	fi
+	ensure_bosa_calibration
 	if [ -x /usr/sbin/zte-ponctl ]; then
 		/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
 	fi

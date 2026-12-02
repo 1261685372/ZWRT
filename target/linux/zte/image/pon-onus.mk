@@ -123,8 +123,8 @@ TARGET_DEVICES += zte_g7615
 # Vendor backup proves an RTL8226B-class 2.5G PHY at MDIO0 PHY1 and a
 # GN28L95 XG-PON BOSA, i.e. closer to F7005MV3 than to the SG350H design.
 # Upstream optical is a COMBO PON (XG-PON + GPON): vendor boot configures both
-# SerDes profiles then commits XG-PON. ZWRT has both profiles and defaults to
-# xgpon via zte-pon-tools (/etc/config/pon); switchable to gpon via UCI.
+# SerDes profiles then commits XG-PON. ZWRT defaults to xgpon via
+# zte-pon-tools (/etc/config/pon) and supports switching to gpon / 10gepon / epon.
 # This is an FTTR master: a second, downstream optical port lives inside the
 # ASIC as netdev "mini-olt" (PON1). ZWRT has no mini-OLT driver yet, so this
 # profile brings up the upstream ONU side only; do not claim FTTR parity.

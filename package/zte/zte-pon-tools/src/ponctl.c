@@ -2315,29 +2315,51 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r,
 						  0xffU, 3000U);
 
-		/* Idempotency guard: Page 0x02 reg 0x88 == 0x6a */
+		/*
+		 * Mode-aware idempotency guard: Page 0x02 reg 0x88 == 0x6a AND
+		 * burst-mode driver regs 0x8c..0x99 match the target GPON/EPON blob
+		 * (all GN28L95 GPON vs EPON factory pairs differ across 0x8c..0x99).
+		 */
 		if (!ret && !force &&
 		    gn28l96_select_page(fd, 0x02U, 5000U) == 0 &&
 		    i2c_reg_read(fd, 0x51U, 0x88U, &marker, 1U) == 0 &&
 		    marker == 0x6aU) {
-			if (gn28l96_select_page(fd, 0x06U, 5000U) == 0)
-				(void)i2c_reg_read(fd, 0x51U, 0xc0U,
-						   apd_head, sizeof(apd_head));
-			(void)gn28l96_select_page(fd, 0x02U, 5000U);
-			(void)i2c_reg_read(fd, 0x51U, 0x60U, a2_60, sizeof(a2_60));
-			close(fd);
-			fill_bin_calib_res(res_out, "GN28L95", true,
-					   gn28l95_count_a2_writes(),
-					   apd_head, a2_60);
-			printf("calib_status=already_calibrated\ncalib_bus=%d\n"
-			       "calib_chip=GN28L95\ncalib_crc32=0x%08x\ncalib_bytes=%u\n"
-			       "apd_lut_head=0x%02x 0x%02x 0x%02x 0x%02x\n"
-			       "calib_a2_60=0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x\n",
-			       bus, actual_crc, gn28l95_count_a2_writes(),
-			       apd_head[0], apd_head[1], apd_head[2], apd_head[3],
-			       a2_60[0], a2_60[1], a2_60[2], a2_60[3], a2_60[4],
-			       a2_60[5], a2_60[6], a2_60[7], a2_60[8], a2_60[9]);
-			return 0;
+			uint8_t mode_sig[14] = { 0 };
+			bool mode_matches = false;
+
+			if (i2c_reg_read(fd, 0x51U, 0x8cU, mode_sig,
+					 sizeof(mode_sig)) == 0) {
+				mode_matches = true;
+				for (r = 0x0c; r <= 0x19; r++) {
+					uint8_t m = gn28l95_table2_mask[r];
+
+					if (m && ((mode_sig[r - 0x0c] & m) !=
+						  (blob[0x200 + r] & m))) {
+						mode_matches = false;
+						break;
+					}
+				}
+			}
+			if (mode_matches) {
+				if (gn28l96_select_page(fd, 0x06U, 5000U) == 0)
+					(void)i2c_reg_read(fd, 0x51U, 0xc0U,
+							   apd_head, sizeof(apd_head));
+				(void)gn28l96_select_page(fd, 0x02U, 5000U);
+				(void)i2c_reg_read(fd, 0x51U, 0x60U, a2_60, sizeof(a2_60));
+				close(fd);
+				fill_bin_calib_res(res_out, "GN28L95", true,
+						   gn28l95_count_a2_writes(),
+						   apd_head, a2_60);
+				printf("calib_status=already_calibrated\ncalib_bus=%d\n"
+				       "calib_chip=GN28L95\ncalib_crc32=0x%08x\ncalib_bytes=%u\n"
+				       "apd_lut_head=0x%02x 0x%02x 0x%02x 0x%02x\n"
+				       "calib_a2_60=0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x\n",
+				       bus, actual_crc, gn28l95_count_a2_writes(),
+				       apd_head[0], apd_head[1], apd_head[2], apd_head[3],
+				       a2_60[0], a2_60[1], a2_60[2], a2_60[3], a2_60[4],
+				       a2_60[5], a2_60[6], a2_60[7], a2_60[8], a2_60[9]);
+				return 0;
+			}
 		}
 
 		/* 1. Optional A0h (0x50:0x00..0xff); skip NACK on EEPROM-less BOSA */
