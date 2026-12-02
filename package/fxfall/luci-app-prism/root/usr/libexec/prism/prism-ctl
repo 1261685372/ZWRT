@@ -18,6 +18,9 @@ FWMARK_HEX="0x162"
 FWMARK_MASK="0xffffffff"
 RT_TABLE="2022"
 RT_PREF="2022"
+TPROXY_FWMARK_HEX="0x163"
+TPROXY_RT_TABLE="2023"
+TPROXY_RT_PREF="2023"
 
 log_msg() {
 	logger -t prism "$*"
@@ -188,6 +191,12 @@ load_uci_cfg() {
 	config_get CFG_STORAGE config storage_dir "/etc/prism"
 	config_get CFG_RSVD_MEM config use_reserved_mem "1"
 	config_get CFG_NPU config npu_offload "1"
+	config_get CFG_DATAPLANE_MODE config dataplane_mode "tun"
+	case "$CFG_DATAPLANE_MODE" in
+		hybrid) ;;
+		*) CFG_DATAPLANE_MODE="tun" ;;
+	esac
+	config_get CFG_TPROXY_PORT config tproxy_port "7893"
 	config_get CFG_TUN_DEV config tun_device "prism0"
 	config_get CFG_TUN_STACK config tun_stack "system"
 	config_get CFG_TUN_MTU config tun_mtu "1500"
@@ -479,8 +488,11 @@ write_runtime_yaml_to() {
 	esac
 
 	local crules_file="$RUNTIME_DIR/custom_rules.frag.$$"
-	cat > "$out" <<EOF
-mixed-port: ${CFG_MIXED_PORT}
+	printf 'mixed-port: %s\n' "$CFG_MIXED_PORT" > "$out"
+	if [ "$CFG_DATAPLANE_MODE" = "hybrid" ]; then
+		printf 'tproxy-port: %s\n' "$CFG_TPROXY_PORT" >> "$out"
+	fi
+	cat >> "$out" <<EOF
 allow-lan: true
 bind-address: "*"
 mode: ${CFG_MODE}
@@ -825,13 +837,16 @@ ensure_fw4_include_links() {
 }
 
 write_fw4_include_files() {
+	local eff_mode="${1:-$CFG_DATAPLANE_MODE}"
 	mkdir -p "$RUNTIME_DIR"
 	ensure_fw4_include_links
 	local tmp_in="${RUNTIME_DIR}/fw4-input.nft.tmp.$$"
 	local tmp_fwd="${RUNTIME_DIR}/fw4-forward.nft.tmp.$$"
 	local tmp_out="${RUNTIME_DIR}/fw4-output.nft.tmp.$$"
-	printf 'iifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV" > "$tmp_in" && \
-		mv -f "$tmp_in" "${RUNTIME_DIR}/fw4-input.nft"
+	{
+		printf 'iifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
+		[ "$eff_mode" = "hybrid" ] && printf 'meta mark %s accept comment "prism_tun_accept"\n' "$TPROXY_FWMARK_HEX"
+	} > "$tmp_in" && mv -f "$tmp_in" "${RUNTIME_DIR}/fw4-input.nft"
 	{
 		printf 'iifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
 		printf 'oifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
@@ -841,6 +856,108 @@ write_fw4_include_files() {
 	printf 'oifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV" > "$tmp_out" && \
 		mv -f "$tmp_out" "${RUNTIME_DIR}/fw4-output.nft"
 	return 0
+}
+
+emit_prism_nft_file() {
+	local eff_mode="$1" out_file="$2"
+	{
+		printf 'table inet prism\ndelete table inet prism\n\ntable inet prism {\n'
+		printf '\tset local_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }\n\t}\n'
+		printf '\tset local_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { ::/128, ::1/128, fe80::/10, fd00::/8, ff00::/8 }\n\t}\n'
+
+		if [ -n "$lan_ips" ]; then
+			printf '\tset bypass_lan4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$lan_ips"
+		fi
+		if [ -n "$macs" ]; then
+			printf '\tset bypass_mac {\n\t\ttype ether_addr\n\t\telements = { %s }\n\t}\n' "$macs"
+		fi
+		if [ -n "$tcp_ports" ]; then
+			printf '\tset bypass_tcp_ports {\n\t\ttype inet_service\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$tcp_ports"
+		fi
+		if [ -n "$udp_ports" ]; then
+			printf '\tset bypass_udp_ports {\n\t\ttype inet_service\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$udp_ports"
+		fi
+
+		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ] && [ -s "$CFG_STORAGE/cn_ipv4.txt" ]; then
+			printf '\tset cn_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = {\n'
+			awk '!/^[ \t]*(#|$)/ { gsub(/\r/, ""); printf "%s%s", n++ ? ", " : "\t\t\t", $1; if (n % 10 == 0) printf "\n\t\t\t" }' "$CFG_STORAGE/cn_ipv4.txt"
+			printf '\n\t\t}\n\t}\n'
+		fi
+
+		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_IPV6" = "1" ] && [ "$CFG_MODE" != "global" ] && [ -s "$CFG_STORAGE/cn_ipv6.txt" ]; then
+			printf '\tset cn_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = {\n'
+			awk '!/^[ \t]*(#|$)/ { gsub(/\r/, ""); printf "%s%s", n++ ? ", " : "\t\t\t", $1; if (n % 8 == 0) printf "\n\t\t\t" }' "$CFG_STORAGE/cn_ipv6.txt"
+			printf '\n\t\t}\n\t}\n'
+		fi
+
+		printf '\tchain raw_prerouting {\n\t\ttype filter hook prerouting priority raw; policy accept;\n'
+		printf '\t\tiifname "%s" counter notrack\n\t}\n' "$CFG_TUN_DEV"
+		printf '\tchain raw_output {\n\t\ttype filter hook output priority raw; policy accept;\n'
+		printf '\t\toifname "%s" counter notrack\n\t}\n' "$CFG_TUN_DEV"
+
+		printf '\tchain prerouting {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n'
+		printf '\t\tiifname != { %s } return\n' "$lan_set"
+		printf '\t\tmeta mark %s return\n' "$CFG_ROUTING_MARK"
+		printf '\t\tfib daddr type { local, broadcast, multicast, anycast } return\n'
+		[ "$CFG_MODE" = "direct" ] && printf '\t\treturn\n'
+		[ -n "$macs" ] && printf '\t\tether saddr @bypass_mac return\n'
+		[ -n "$lan_ips" ] && printf '\t\tip saddr @bypass_lan4 return\n'
+		[ -n "$tcp_ports" ] && printf '\t\ttcp sport @bypass_tcp_ports return\n\t\ttcp dport @bypass_tcp_ports return\n'
+		[ -n "$udp_ports" ] && printf '\t\tudp sport @bypass_udp_ports return\n\t\tudp dport @bypass_udp_ports return\n'
+		if [ "$eff_mode" = "hybrid" ]; then
+			printf '\t\tmeta l4proto tcp socket transparent 1 meta mark set %s accept\n' "$TPROXY_FWMARK_HEX"
+			printf '\t\tip daddr %s meta l4proto tcp tproxy ip to :%s meta mark set %s accept\n' "${CFG_FAKE4:-198.18.0.0/15}" "$CFG_TPROXY_PORT" "$TPROXY_FWMARK_HEX"
+			printf '\t\tip daddr %s return\n' "${CFG_FAKE4:-198.18.0.0/15}"
+			if [ "$CFG_IPV6" = "1" ] && [ -n "$CFG_FAKE6" ]; then
+				printf '\t\tip6 daddr %s meta l4proto tcp tproxy ip6 to :%s meta mark set %s accept\n' "$CFG_FAKE6" "$CFG_TPROXY_PORT" "$TPROXY_FWMARK_HEX"
+				printf '\t\tip6 daddr %s return\n' "$CFG_FAKE6"
+			fi
+		else
+			printf '\t\tip daddr %s return\n' "${CFG_FAKE4:-198.18.0.0/15}"
+			if [ "$CFG_IPV6" = "1" ] && [ -n "$CFG_FAKE6" ]; then
+				printf '\t\tip6 daddr %s return\n' "$CFG_FAKE6"
+			fi
+		fi
+		printf '\t\tip daddr @local_v4 return\n'
+		printf '\t\tip6 daddr @local_v6 return\n'
+		if [ "$CFG_IPV6" != "1" ]; then
+			printf '\t\tmeta nfproto ipv6 return\n'
+		fi
+		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ]; then
+			[ -s "$CFG_STORAGE/cn_ipv4.txt" ] && printf '\t\tip daddr @cn_v4 return\n'
+			[ "$CFG_IPV6" = "1" ] && [ -s "$CFG_STORAGE/cn_ipv6.txt" ] && printf '\t\tip6 daddr @cn_v6 return\n'
+		fi
+		if [ "$eff_mode" = "hybrid" ]; then
+			printf '\t\tmeta nfproto ipv4 meta l4proto tcp tproxy ip to :%s meta mark set %s accept\n' "$CFG_TPROXY_PORT" "$TPROXY_FWMARK_HEX"
+			if [ "$CFG_IPV6" = "1" ]; then
+				printf '\t\tmeta nfproto ipv6 meta l4proto tcp tproxy ip6 to :%s meta mark set %s accept\n' "$CFG_TPROXY_PORT" "$TPROXY_FWMARK_HEX"
+			fi
+			printf '\t\tmeta l4proto { udp, icmp, ipv6-icmp } meta mark set %s\n' "$FWMARK_HEX"
+		else
+			printf '\t\tmeta l4proto { tcp, udp, icmp, ipv6-icmp } meta mark set %s\n' "$FWMARK_HEX"
+		fi
+		printf '\t}\n'
+
+		if [ "$CFG_DNS_HIJACK" = "1" ]; then
+			printf '\tchain dstnat {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n'
+			printf '\t\tiifname != { %s } return\n' "$lan_set"
+			[ -n "$macs" ] && printf '\t\tether saddr @bypass_mac return\n'
+			[ -n "$lan_ips" ] && printf '\t\tip saddr @bypass_lan4 return\n'
+			if [ "$CFG_IPV6" != "1" ]; then
+				printf '\t\tmeta nfproto != ipv4 return\n'
+			fi
+			printf '\t\tudp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
+			printf '\t\ttcp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
+			printf '\t}\n'
+		fi
+
+		printf '\tchain forward {\n\t\ttype filter hook forward priority filter - 5; policy accept;\n'
+		printf '\t\tiifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n' "$CFG_TUN_DEV"
+		printf '\t\tiifname "%s" accept\n' "$CFG_TUN_DEV"
+		printf '\t\toifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n' "$CFG_TUN_DEV"
+		printf '\t\toifname "%s" accept\n' "$CFG_TUN_DEV"
+		printf '\t}\n}\n'
+	} > "$out_file"
 }
 
 remove_fw4_include_files() {
@@ -928,104 +1045,39 @@ build_and_apply_firewall() {
 		lan_set="${lan_set:+$lan_set, }\"$d\""
 	done
 
-	{
-		printf 'table inet prism\ndelete table inet prism\n\ntable inet prism {\n'
-		printf '\tset local_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }\n\t}\n'
-		printf '\tset local_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { ::/128, ::1/128, fe80::/10, fd00::/8, ff00::/8 }\n\t}\n'
-
-		if [ -n "$lan_ips" ]; then
-			printf '\tset bypass_lan4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$lan_ips"
-		fi
-		if [ -n "$macs" ]; then
-			printf '\tset bypass_mac {\n\t\ttype ether_addr\n\t\telements = { %s }\n\t}\n' "$macs"
-		fi
-		if [ -n "$tcp_ports" ]; then
-			printf '\tset bypass_tcp_ports {\n\t\ttype inet_service\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$tcp_ports"
-		fi
-		if [ -n "$udp_ports" ]; then
-			printf '\tset bypass_udp_ports {\n\t\ttype inet_service\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$udp_ports"
-		fi
-
-		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ] && [ -s "$CFG_STORAGE/cn_ipv4.txt" ]; then
-			printf '\tset cn_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = {\n'
-			awk '!/^[ \t]*(#|$)/ { gsub(/\r/, ""); printf "%s%s", n++ ? ", " : "\t\t\t", $1; if (n % 10 == 0) printf "\n\t\t\t" }' "$CFG_STORAGE/cn_ipv4.txt"
-			printf '\n\t\t}\n\t}\n'
-		fi
-
-		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_IPV6" = "1" ] && [ "$CFG_MODE" != "global" ] && [ -s "$CFG_STORAGE/cn_ipv6.txt" ]; then
-			printf '\tset cn_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = {\n'
-			awk '!/^[ \t]*(#|$)/ { gsub(/\r/, ""); printf "%s%s", n++ ? ", " : "\t\t\t", $1; if (n % 8 == 0) printf "\n\t\t\t" }' "$CFG_STORAGE/cn_ipv6.txt"
-			printf '\n\t\t}\n\t}\n'
-		fi
-
-		printf '\tchain raw_prerouting {\n\t\ttype filter hook prerouting priority raw; policy accept;\n'
-		printf '\t\tiifname "%s" counter notrack\n\t}\n' "$CFG_TUN_DEV"
-		printf '\tchain raw_output {\n\t\ttype filter hook output priority raw; policy accept;\n'
-		printf '\t\toifname "%s" counter notrack\n\t}\n' "$CFG_TUN_DEV"
-
-		printf '\tchain prerouting {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n'
-		printf '\t\tiifname != { %s } return\n' "$lan_set"
-		printf '\t\tmeta mark %s return\n' "$CFG_ROUTING_MARK"
-		printf '\t\tfib daddr type { local, broadcast, multicast, anycast } return\n'
-		[ "$CFG_MODE" = "direct" ] && printf '\t\treturn\n'
-		[ -n "$macs" ] && printf '\t\tether saddr @bypass_mac return\n'
-		[ -n "$lan_ips" ] && printf '\t\tip saddr @bypass_lan4 return\n'
-		[ -n "$tcp_ports" ] && printf '\t\ttcp sport @bypass_tcp_ports return\n\t\ttcp dport @bypass_tcp_ports return\n'
-		[ -n "$udp_ports" ] && printf '\t\tudp sport @bypass_udp_ports return\n\t\tudp dport @bypass_udp_ports return\n'
-		printf '\t\tip daddr %s return\n' "${CFG_FAKE4:-198.18.0.0/15}"
-		if [ "$CFG_IPV6" = "1" ] && [ -n "$CFG_FAKE6" ]; then
-			printf '\t\tip6 daddr %s return\n' "$CFG_FAKE6"
-		fi
-		printf '\t\tip daddr @local_v4 return\n'
-		printf '\t\tip6 daddr @local_v6 return\n'
-		if [ "$CFG_IPV6" != "1" ]; then
-			printf '\t\tmeta nfproto ipv6 return\n'
-		fi
-		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ]; then
-			[ -s "$CFG_STORAGE/cn_ipv4.txt" ] && printf '\t\tip daddr @cn_v4 return\n'
-			[ "$CFG_IPV6" = "1" ] && [ -s "$CFG_STORAGE/cn_ipv6.txt" ] && printf '\t\tip6 daddr @cn_v6 return\n'
-		fi
-		printf '\t\tmeta l4proto { tcp, udp, icmp, ipv6-icmp } meta mark set %s\n' "$FWMARK_HEX"
-		printf '\t}\n'
-
-		if [ "$CFG_DNS_HIJACK" = "1" ]; then
-			printf '\tchain dstnat {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n'
-			printf '\t\tiifname != { %s } return\n' "$lan_set"
-			[ -n "$macs" ] && printf '\t\tether saddr @bypass_mac return\n'
-			[ -n "$lan_ips" ] && printf '\t\tip saddr @bypass_lan4 return\n'
-			if [ "$CFG_IPV6" != "1" ]; then
-				printf '\t\tmeta nfproto != ipv4 return\n'
-			fi
-			printf '\t\tudp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
-			printf '\t\ttcp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
-			printf '\t}\n'
-		fi
-
-		printf '\tchain forward {\n\t\ttype filter hook forward priority filter - 5; policy accept;\n'
-		printf '\t\tiifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n' "$CFG_TUN_DEV"
-		printf '\t\tiifname "%s" accept\n' "$CFG_TUN_DEV"
-		printf '\t\toifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n' "$CFG_TUN_DEV"
-		printf '\t\toifname "%s" accept\n' "$CFG_TUN_DEV"
-		printf '\t}\n}\n'
-	} > "$nft_file"
+	local eff_mode="$CFG_DATAPLANE_MODE"
+	emit_prism_nft_file "$eff_mode" "$nft_file"
 
 	local nft_err
 	if ! nft_err="$(nft -c -f "$nft_file" 2>&1)"; then
-		set_last_error "nftables check failed: $(printf '%s' "$nft_err" | head -n 3 | tr '\n' ' ')"
-		return 1
+		if [ "$eff_mode" = "hybrid" ]; then
+			log_msg "warn: hybrid TPROXY nftables check failed ($(printf '%s' "$nft_err" | head -n 1)), falling back to tun mode"
+			eff_mode="tun"
+			emit_prism_nft_file "$eff_mode" "$nft_file"
+			if ! nft_err="$(nft -c -f "$nft_file" 2>&1)"; then
+				set_last_error "nftables check failed: $(printf '%s' "$nft_err" | head -n 3 | tr '\n' ' ')"
+				return 1
+			fi
+		else
+			set_last_error "nftables check failed: $(printf '%s' "$nft_err" | head -n 3 | tr '\n' ' ')"
+			return 1
+		fi
 	fi
 	if ! nft_err="$(nft -f "$nft_file" 2>&1)"; then
 		set_last_error "nftables apply failed: $(printf '%s' "$nft_err" | head -n 3 | tr '\n' ' ')"
 		return 1
 	fi
 
-	write_fw4_include_files
+	write_fw4_include_files "$eff_mode"
 	cleanup_fw4_rules
 	if nft list chain inet fw4 input >/dev/null 2>&1; then
-		if ! nft_err="$(nft -f - 2>&1 <<EOF
-insert rule inet fw4 input iifname "${CFG_TUN_DEV}" accept comment "prism_tun_accept"
-EOF
-)"; then
+		local fw4_in_rules
+		fw4_in_rules="$(printf 'insert rule inet fw4 input iifname "%s" accept comment "prism_tun_accept"' "$CFG_TUN_DEV")"
+		if [ "$eff_mode" = "hybrid" ]; then
+			fw4_in_rules="${fw4_in_rules}
+$(printf 'insert rule inet fw4 input meta mark %s accept comment "prism_tun_accept"' "$TPROXY_FWMARK_HEX")"
+		fi
+		if ! nft_err="$(printf '%b\n' "$fw4_in_rules" | nft -f - 2>&1)"; then
 			set_last_error "fw4 input inject failed: $(printf '%s' "$nft_err" | head -n 2 | tr '\n' ' ')"
 			return 1
 		fi
@@ -1084,13 +1136,54 @@ EOF
 		ip -6 route flush table "$RT_TABLE" 2>/dev/null || true
 	fi
 
+	while ip rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
+	while ip -6 rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
+	if [ "$eff_mode" = "hybrid" ]; then
+		ip rule add fwmark "${TPROXY_FWMARK_HEX}/${FWMARK_MASK}" lookup "$TPROXY_RT_TABLE" pref "$TPROXY_RT_PREF"
+		ip route replace local 0.0.0.0/0 dev lo table "$TPROXY_RT_TABLE"
+		if [ "$CFG_IPV6" = "1" ]; then
+			ip -6 rule add fwmark "${TPROXY_FWMARK_HEX}/${FWMARK_MASK}" lookup "$TPROXY_RT_TABLE" pref "$TPROXY_RT_PREF"
+			ip -6 route replace local ::/0 dev lo table "$TPROXY_RT_TABLE" 2>/dev/null || true
+		else
+			ip -6 route flush table "$TPROXY_RT_TABLE" 2>/dev/null || true
+		fi
+	else
+		ip route flush table "$TPROXY_RT_TABLE" 2>/dev/null || true
+		ip -6 route flush table "$TPROXY_RT_TABLE" 2>/dev/null || true
+	fi
+
 	{
 		printf 'tun=%s\n' "$CFG_TUN_DEV"
 		printf 'fake4=%s\n' "${CFG_FAKE4:-198.18.0.0/15}"
 		printf 'fake6=%s\n' "${CFG_FAKE6:-}"
+		printf 'dataplane=%s\n' "$eff_mode"
 	} > "$APPLIED_STATE_FILE"
 
 	if [ "$CFG_NPU" = "1" ]; then
+		local eff_npu_ports="$npu_ports"
+		if [ "$eff_mode" = "hybrid" ]; then
+			# In hybrid mode, bypass all TCP from NPU direct-TUN so TCP flows hit
+			# nftables TPROXY -> Mihomo *net.TCPConn -> Linux splice(2) zero-copy,
+			# while UDP/QUIC Fake-IP continues using NPU direct-TUN.
+			local hp="tcp:1-65535" hcnt=1 htok IFS_OLD="$IFS"
+			IFS=','
+			for htok in $npu_ports; do
+				case "$htok" in
+					''|tcp:*) continue ;;
+					udp:*) ;;
+					*) htok="udp:$htok" ;;
+				esac
+				case ",$hp," in
+					*,"$htok",*) continue ;;
+				esac
+				if [ "$hcnt" -lt 16 ]; then
+					hp="${hp},${htok}"
+					hcnt=$((hcnt + 1))
+				fi
+			done
+			IFS="$IFS_OLD"
+			eff_npu_ports="$hp"
+		fi
 		local lan_arg="" npu_cmd=""
 		case "$primary_lan" in
 			''|*[!A-Za-z0-9._-]*) ;;
@@ -1098,18 +1191,20 @@ EOF
 		esac
 		npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=%s' \
 			"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "${CFG_FAKE6:-fc00::/18}" \
-			"${npu_ports:-none}" "${npu_ips:-none}")"
+			"${eff_npu_ports:-none}" "${npu_ips:-none}")"
 		if [ "${#npu_cmd}" -gt 500 ]; then
 			npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=none' \
 				"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "${CFG_FAKE6:-fc00::/18}" \
-				"${npu_ports:-none}")"
+				"${eff_npu_ports:-none}")"
 		fi
 		if [ "${#npu_cmd}" -gt 500 ]; then
-			npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=none bypass_ips=none' \
-				"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "${CFG_FAKE6:-fc00::/18}")"
+			local fb_ports="none"
+			[ "$eff_mode" = "hybrid" ] && fb_ports="tcp:1-65535"
+			npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=none' \
+				"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "${CFG_FAKE6:-fc00::/18}" "$fb_ports")"
 		fi
 		if npu_tun_write "$npu_cmd"; then
-			log_msg "NPU direct-TUN offload armed on $CFG_TUN_DEV"
+			log_msg "NPU direct-TUN offload armed on $CFG_TUN_DEV (mode=$eff_mode)"
 		else
 			log_msg "warn: failed to arm NPU direct-TUN offload on $CFG_TUN_DEV"
 		fi
@@ -1118,7 +1213,7 @@ EOF
 	fi
 
 	clear_last_error
-	log_msg "dataplane active: tun=$CFG_TUN_DEV stack=$CFG_TUN_STACK fw4=ok npu=$CFG_NPU"
+	log_msg "dataplane active: mode=$eff_mode tun=$CFG_TUN_DEV stack=$CFG_TUN_STACK fw4=ok npu=$CFG_NPU"
 	sync_sub_cron auto
 	return 0
 }
@@ -1142,12 +1237,16 @@ teardown_dataplane() {
 	ip route del "${CFG_FAKE4:-198.18.0.0/15}" dev "$CFG_TUN_DEV" 2>/dev/null || true
 	while ip rule del pref "$RT_PREF" 2>/dev/null; do :; done
 	ip route flush table "$RT_TABLE" 2>/dev/null || true
+	while ip rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
+	ip route flush table "$TPROXY_RT_TABLE" 2>/dev/null || true
 
 	if [ -n "$CFG_FAKE6" ]; then
 		ip -6 route del "$CFG_FAKE6" dev "$CFG_TUN_DEV" 2>/dev/null || true
 	fi
 	while ip -6 rule del pref "$RT_PREF" 2>/dev/null; do :; done
 	ip -6 route flush table "$RT_TABLE" 2>/dev/null || true
+	while ip -6 rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
+	ip -6 route flush table "$TPROXY_RT_TABLE" 2>/dev/null || true
 
 	npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
 	sync_sub_cron disable
@@ -2358,6 +2457,8 @@ cmd_status() {
 	json_add_boolean geodata_geosite "$geosite_ok"
 	json_add_int geodata_bytes "$geodata_bytes"
 	json_add_string last_error "$last_err"
+	json_add_string dataplane_mode "$CFG_DATAPLANE_MODE"
+	json_add_int tproxy_port "$CFG_TPROXY_PORT"
 	json_add_int ctrl_port "$CFG_CTRL_PORT"
 	json_add_int mixed_port "$CFG_MIXED_PORT"
 	json_add_int cn_v4_count "${cn4_cnt:-0}"

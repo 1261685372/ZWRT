@@ -456,6 +456,17 @@ return view.extend({
 			_('利用 32 MiB 预留物理内存保存 Fake-IP 映射库 (3 MiB) 与配置快照 (7 MiB)，零闪存磨损且热重启秒恢复。'));
 		o.default = '1';
 
+		o = s.taboption('basic', form.ListValue, 'dataplane_mode', _('数据面加速模式'),
+			_('混合模式将 TCP 流量经 nftables TPROXY 直送核心并触发内核 splice(2) 零拷贝，UDP/QUIC 继续走 prism0 与 NPU 直灌，可显著降低 4K/8K 大流量场景的 CPU 占用。'));
+		o.value('tun', _('纯 TUN + NPU 直灌 (默认)'));
+		o.value('hybrid', _('混合零拷贝 (TCP TPROXY + UDP TUN/NPU 直灌)'));
+		o.default = 'tun';
+
+		o = s.taboption('basic', form.Value, 'tproxy_port', _('TPROXY TCP 监听端口'));
+		o.datatype = 'port';
+		o.default = '7893';
+		o.depends('dataplane_mode', 'hybrid');
+
 		o = s.taboption('basic', form.Value, 'tun_device', _('TUN 虚拟网卡名'));
 		o.default = 'prism0';
 		o.datatype = 'network';

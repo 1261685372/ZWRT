@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-prism
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=14
+PKG_RELEASE:=15
 PKG_LICENSE:=MIT
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
@@ -14,7 +14,7 @@ define Package/luci-app-prism
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=LuCI Lightweight Transparent Routing & NPU Bridge (Prism)
-  DEPENDS:=+luci-base +rpcd +TARGET_zte:kmod-npu-tun +!TARGET_zte:kmod-tun +kmod-nft-core +nftables-json +ip-full +ca-bundle +uclient-fetch
+  DEPENDS:=+luci-base +rpcd +TARGET_zte:kmod-npu-tun +!TARGET_zte:kmod-tun +kmod-nft-core +kmod-nft-tproxy +kmod-nft-socket +nftables-json +ip-full +ca-bundle +uclient-fetch
   DEFAULT:=n
 endef
 
