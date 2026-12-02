@@ -84,6 +84,7 @@ struct channel_hub {
 
 	enum fcc_state fcc_st;
 	int mcast_fd;
+	int igmp_fd;
 	int fcc_rtp_fd;
 	int fcc_rtcp_fd;
 	uint16_t fcc_cli_port;
@@ -187,6 +188,8 @@ struct msd_ctx {
 	uint16_t bind_port;
 	char mcast_ifname[IFNAMSIZ];
 	int mcast_ifindex;
+	char igmp_ifname[IFNAMSIZ];
+	int igmp_ifindex;
 	char ucast_ifname[IFNAMSIZ];
 	int ucast_ifindex;
 	struct in_addr ucast_local_ip;
@@ -251,6 +254,10 @@ static void refresh_iface_indices(struct msd_ctx *ctx)
 {
 	if (ctx->mcast_ifname[0])
 		ctx->mcast_ifindex = (int)if_nametoindex(ctx->mcast_ifname);
+	if (ctx->igmp_ifname[0])
+		ctx->igmp_ifindex = (int)if_nametoindex(ctx->igmp_ifname);
+	else
+		ctx->igmp_ifindex = 0;
 	if (ctx->ucast_ifname[0]) {
 		ctx->ucast_ifindex = (int)if_nametoindex(ctx->ucast_ifname);
 		int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -400,10 +407,57 @@ static void hub_close_fcc(struct channel_hub *h, bool send_term)
 	}
 }
 
+static int hub_join_igmp_control(struct channel_hub *h)
+{
+	struct msd_ctx *ctx = h->ctx;
+
+	if (h->igmp_fd >= 0)
+		return 0;
+	if (!ctx->igmp_ifname[0] ||
+	    strcmp(ctx->igmp_ifname, ctx->mcast_ifname) == 0 ||
+	    ctx->igmp_ifindex <= 0)
+		return 0;
+
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return -1;
+
+	if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE,
+		       ctx->igmp_ifname,
+		       (socklen_t)strlen(ctx->igmp_ifname)) < 0) {
+		syslog(LOG_WARNING, "IGMP control bind(%s) failed: %s",
+		       ctx->igmp_ifname, strerror(errno));
+		close(fd);
+		return -1;
+	}
+
+	struct ip_mreqn mr;
+	memset(&mr, 0, sizeof(mr));
+	mr.imr_multiaddr = h->mcast_addr;
+	mr.imr_ifindex = ctx->igmp_ifindex;
+	if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+		       &mr, sizeof(mr)) < 0 && errno != EADDRINUSE) {
+		char mstr[INET_ADDRSTRLEN];
+		inet_ntop(AF_INET, &h->mcast_addr, mstr, sizeof(mstr));
+		syslog(LOG_WARNING, "IGMP control join %s on %s failed: %s",
+		       mstr, ctx->igmp_ifname, strerror(errno));
+		close(fd);
+		return -1;
+	}
+
+	h->igmp_fd = fd;
+	return 0;
+}
+
 static int hub_join_multicast(struct channel_hub *h)
 {
-	if (h->mcast_joined && h->mcast_fd >= 0)
+	if (h->mcast_joined && h->mcast_fd >= 0) {
+		if (h->igmp_fd < 0) {
+			refresh_iface_indices(h->ctx);
+			(void)hub_join_igmp_control(h);
+		}
 		return 0;
+	}
 
 	refresh_iface_indices(h->ctx);
 	if (h->mcast_fd < 0) {
@@ -464,6 +518,9 @@ static int hub_join_multicast(struct channel_hub *h)
 		(void)setsockopt(h->mcast_fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof(mr));
 	}
 
+	if (h->igmp_fd < 0)
+		(void)hub_join_igmp_control(h);
+
 	h->mcast_joined = true;
 	if (h->ctx->rejoin_sec > 0)
 		h->next_rejoin_ms = mono_ms() + (uint64_t)h->ctx->rejoin_sec * 1000ULL;
@@ -472,16 +529,15 @@ static int hub_join_multicast(struct channel_hub *h)
 
 static void hub_send_fcc_request(struct channel_hub *h)
 {
-	/* Telecom / ZTE / Huawei FCC Request: RTCP PT=205, FMT=2 (24 bytes) */
-	uint8_t pkt[24];
-	memset(pkt, 0, sizeof(pkt));
+	/* Telecom / Unicom / ZTE / Huawei FCC Request: RTCP PT=205, FMT=2 (40 bytes) */
+	uint8_t pkt[40] = { 0 };
 	pkt[0] = 0x80U | 2U; /* V=2, P=0, FMT=2 */
-	pkt[1] = 205U;       /* Payload-Specific FB */
+	pkt[1] = 205U;       /* Transport layer FB (RTPFB) */
 	pkt[2] = 0;
-	pkt[3] = 5;          /* 5 dwords = 24 bytes */
+	pkt[3] = 9;          /* 9 dwords = 40 bytes */
 	/* Media SSRC = multicast group IP */
 	memcpy(&pkt[8], &h->mcast_addr.s_addr, 4);
-	/* FCI: Version=0(4B), fcc_client_port(2B), mcast_port(2B), mcast_ip(4B) */
+	/* FCI: Version=0(4B), fcc_client_port(2B), mcast_port(2B), mcast_ip(4B), ext(16B) */
 	pkt[16] = (uint8_t)(h->fcc_cli_port >> 8);
 	pkt[17] = (uint8_t)(h->fcc_cli_port & 0xffU);
 	pkt[18] = (uint8_t)(h->mcast_port >> 8);
@@ -627,43 +683,132 @@ static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 	}
 }
 
+static uint32_t read_be32(const uint8_t *p)
+{
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+	       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
 static void hub_on_fcc_rtcp(struct channel_hub *h)
 {
 	uint8_t buf[512];
+	char mstr[INET_ADDRSTRLEN];
+
+	inet_ntop(AF_INET, &h->mcast_addr, mstr, sizeof(mstr));
 
 	for (;;) {
 		ssize_t n = recv(h->fcc_rtcp_fd, buf, sizeof(buf), MSG_DONTWAIT);
-		if (n < 12)
+		if (n < 0)
 			break;
+		if (n < 12)
+			continue;
 		if (buf[1] != 205U)
 			continue;
 		uint8_t fmt = buf[0] & 0x1fU;
 
-		if (fmt == 3U && n >= 20 && h->fcc_redirects < 3) {
-			/* FMT=3: FCC Server Redirect / Response */
+		if (fmt == 3U && n >= 36) {
+			/* Standard 36-byte Huawei/ZTE/Unicom FMT=3 FCC Response */
 			uint8_t result = buf[12];
-			if (result != 0 && result != 1) {
-				/* Rejected -> fallback immediately to multicast */
+			uint8_t action = buf[13];
+			uint16_t sig_port = (uint16_t)(((uint16_t)buf[14] << 8) | buf[15]);
+			uint16_t media_port = (uint16_t)(((uint16_t)buf[16] << 8) | buf[17]);
+			struct in_addr server_ip;
+			memcpy(&server_ip.s_addr, &buf[20], 4);
+			uint32_t valid_time = read_be32(&buf[24]);
+			uint32_t speed = read_be32(&buf[28]);
+			uint32_t speed_after_sync = read_be32(&buf[32]);
+			char sstr[INET_ADDRSTRLEN];
+			inet_ntop(AF_INET, &server_ip, sstr, sizeof(sstr));
+
+			if (result != 0U) {
+				syslog(LOG_NOTICE,
+				       "FCC FMT=3 rejected group=%s:%u result=%u action=%u server=%s; falling back to multicast",
+				       mstr, (unsigned int)h->mcast_port,
+				       (unsigned int)result, (unsigned int)action, sstr);
 				hub_close_fcc(h, false);
 				h->fcc_st = FCC_MCAST_ACTIVE;
 				(void)hub_join_multicast(h);
 				return;
 			}
-			uint16_t new_sig_port = (uint16_t)(((uint16_t)buf[14] << 8) | buf[15]);
-			struct in_addr new_ip;
-			memcpy(&new_ip.s_addr, &buf[16], 4);
-			if (new_ip.s_addr != 0 && new_ip.s_addr != h->fcc_srv_addr.s_addr) {
-				h->fcc_srv_addr = new_ip;
-				if (new_sig_port > 0)
-					h->fcc_srv_port = new_sig_port;
-				h->fcc_redirects++;
-				h->fcc_fallback_ms = mono_ms() + 450ULL;
-				hub_send_fcc_request(h);
+
+			if (action == 3U) {
+				/* Redirect to media FCC server */
+				if (h->fcc_redirects < 3 && server_ip.s_addr != 0) {
+					h->fcc_srv_addr = server_ip;
+					if (sig_port > 0)
+						h->fcc_srv_port = sig_port;
+					h->fcc_redirects++;
+					h->fcc_fallback_ms = mono_ms() + 450ULL;
+					syslog(LOG_INFO,
+					       "FCC redirect #%d group=%s:%u to %s:%u valid_time=%" PRIu32,
+					       h->fcc_redirects, mstr, (unsigned int)h->mcast_port,
+					       sstr, (unsigned int)h->fcc_srv_port, valid_time);
+					hub_send_fcc_request(h);
+				} else {
+					syslog(LOG_NOTICE,
+					       "FCC redirect aborted group=%s:%u redirects=%d server=%s; falling back to multicast",
+					       mstr, (unsigned int)h->mcast_port,
+					       h->fcc_redirects, sstr);
+					hub_close_fcc(h, false);
+					h->fcc_st = FCC_MCAST_ACTIVE;
+					(void)hub_join_multicast(h);
+					return;
+				}
+			} else if (action == 2U) {
+				/* Accept unicast burst; record media server endpoint for later FMT=5 */
+				if (server_ip.s_addr != 0)
+					h->fcc_srv_addr = server_ip;
+				if (sig_port > 0)
+					h->fcc_srv_port = sig_port;
+				if (h->fcc_st == FCC_REQ_SENT)
+					h->fcc_fallback_ms = mono_ms() + 450ULL;
+				syslog(LOG_INFO,
+				       "FCC accepted unicast burst group=%s:%u server=%s:%u media_port=%u valid_time=%" PRIu32 " speed=%" PRIu32 " speed_after_sync=%" PRIu32,
+				       mstr, (unsigned int)h->mcast_port,
+				       sstr, (unsigned int)h->fcc_srv_port,
+				       (unsigned int)media_port, valid_time,
+				       speed, speed_after_sync);
+			} else {
+				/* action == 1 (join multicast directly) or unsupported action */
+				syslog(LOG_NOTICE,
+				       "FCC FMT=3 action=%u group=%s:%u server=%s; falling back to multicast",
+				       (unsigned int)action, mstr, (unsigned int)h->mcast_port, sstr);
+				hub_close_fcc(h, false);
+				h->fcc_st = FCC_MCAST_ACTIVE;
+				(void)hub_join_multicast(h);
+				return;
+			}
+		} else if (fmt == 3U && n >= 20) {
+			/* Legacy non-36B FMT=3 fallback redirect parsing */
+			uint8_t result = buf[12];
+			if (result != 0 && result != 1) {
+				hub_close_fcc(h, false);
+				h->fcc_st = FCC_MCAST_ACTIVE;
+				(void)hub_join_multicast(h);
+				return;
+			}
+			if (h->fcc_redirects < 3) {
+				uint16_t new_sig_port = (uint16_t)(((uint16_t)buf[14] << 8) | buf[15]);
+				struct in_addr new_ip;
+				memcpy(&new_ip.s_addr, &buf[16], 4);
+				if (new_ip.s_addr != 0 && new_ip.s_addr != h->fcc_srv_addr.s_addr) {
+					h->fcc_srv_addr = new_ip;
+					if (new_sig_port > 0)
+						h->fcc_srv_port = new_sig_port;
+					h->fcc_redirects++;
+					h->fcc_fallback_ms = mono_ms() + 450ULL;
+					hub_send_fcc_request(h);
+				}
 			}
 		} else if (fmt == 4U) {
 			/* FMT=4: Sync Notification -> Join multicast group now! */
 			h->fcc_st = FCC_SYNCING;
 			(void)hub_join_multicast(h);
+		} else {
+			syslog(LOG_NOTICE,
+			       "FCC RTCP unexpected fmt=%u pt=%u bytes=%zd group=%s:%u",
+			       (unsigned int)fmt, (unsigned int)buf[1], n,
+			       mstr, (unsigned int)h->mcast_port);
 		}
 	}
 }
@@ -702,6 +847,7 @@ static struct channel_hub *get_or_create_hub(struct msd_ctx *ctx,
 	h->fcc_srv_addr = fcc_addr;
 	h->fcc_srv_port = fcc_port;
 	h->mcast_fd = -1;
+	h->igmp_fd = -1;
 	h->fcc_rtp_fd = -1;
 	h->fcc_rtcp_fd = -1;
 	h->ring_size = ctx->ring_bytes;
@@ -734,6 +880,10 @@ static void hub_release_if_unused(struct channel_hub *h)
 	if (!h || !h->used || h->client_count > 0)
 		return;
 	hub_close_fcc(h, h->fcc_st == FCC_UNICAST || h->fcc_st == FCC_SYNCING);
+	if (h->igmp_fd >= 0) {
+		close(h->igmp_fd);
+		h->igmp_fd = -1;
+	}
 	if (h->mcast_fd >= 0) {
 		(void)epoll_ctl(h->ctx->ep_fd, EPOLL_CTL_DEL, h->mcast_fd, NULL);
 		close(h->mcast_fd);
@@ -1112,14 +1262,16 @@ static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *ou
 		}
 	}
 
+	const char *eff_igmp_json = ctx->igmp_ifname[0] ? ctx->igmp_ifname : ctx->mcast_ifname;
+
 	if (!as_html) {
 		pos += (size_t)snprintf(buf + pos, cap - pos,
 			"{\"running\":true,\"pid\":%d,\"uptime\":%" PRIu64 ",\"port\":%u,"
-			"\"mcast_iface\":\"%s\",\"ucast_iface\":\"%s\","
+			"\"mcast_iface\":\"%s\",\"igmp_iface\":\"%s\",\"ucast_iface\":\"%s\","
 			"\"ring_kb\":%zu,\"precache_kb\":%zu,"
 			"\"active_channels\":%d,\"active_clients\":%d,\"total_kbps\":%u,\"channels\":[",
 			(int)getpid(), up_sec, (unsigned int)ctx->bind_port,
-			ctx->mcast_ifname, ctx->ucast_ifname,
+			ctx->mcast_ifname, eff_igmp_json, ctx->ucast_ifname,
 			ctx->ring_bytes / 1024U, ctx->precache_bytes / 1024U,
 			active_hubs, ctx->active_clients, total_kbps);
 
@@ -1165,10 +1317,11 @@ static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *ou
 			"table{width:100%%;border-collapse:collapse;margin-top:12px}"
 			"th,td{border:1px solid #ddd;padding:8px;text-align:left;font-size:14px}</style></head><body>"
 			"<h2>zte-iptv-msd Stream Hub</h2>"
-			"<p>Uptime: %" PRIu64 "s &middot; Multicast IF: <b>%s</b> &middot; Unicast/FCC IF: <b>%s</b> "
+			"<p>Uptime: %" PRIu64 "s &middot; Multicast IF: <b>%s</b> &middot; IGMP IF: <b>%s</b> &middot; Unicast/FCC IF: <b>%s</b> "
 			"&middot; Active Channels: <b>%d</b> &middot; Clients: <b>%d</b> &middot; Bitrate: <b>%.2f Mbps</b></p>"
 			"<table><tr><th>Channel / Target</th><th>State</th><th>Clients</th><th>Bitrate</th><th>Transferred</th></tr>",
 			up_sec, ctx->mcast_ifname[0] ? ctx->mcast_ifname : "any",
+			eff_igmp_json[0] ? eff_igmp_json : "any",
 			ctx->ucast_ifname[0] ? ctx->ucast_ifname : "any",
 			active_hubs, ctx->active_clients, (double)total_kbps / 1000.0);
 
@@ -1692,6 +1845,7 @@ static void on_timer_tick(struct msd_ctx *ctx)
 
 		if (ctx->rejoin_sec > 0 && h->mcast_joined && h->mcast_fd >= 0 &&
 		    now >= h->next_rejoin_ms) {
+			refresh_iface_indices(ctx);
 			struct group_req gr;
 			memset(&gr, 0, sizeof(gr));
 			gr.gr_interface = ctx->mcast_ifindex > 0 ? (uint32_t)ctx->mcast_ifindex : 0U;
@@ -1700,6 +1854,16 @@ static void on_timer_tick(struct msd_ctx *ctx)
 			gsin->sin_addr = h->mcast_addr;
 			(void)setsockopt(h->mcast_fd, IPPROTO_IP, MCAST_LEAVE_GROUP, &gr, sizeof(gr));
 			(void)setsockopt(h->mcast_fd, IPPROTO_IP, MCAST_JOIN_GROUP, &gr, sizeof(gr));
+			if (h->igmp_fd >= 0 && ctx->igmp_ifindex > 0) {
+				struct ip_mreqn mr;
+				memset(&mr, 0, sizeof(mr));
+				mr.imr_multiaddr = h->mcast_addr;
+				mr.imr_ifindex = ctx->igmp_ifindex;
+				(void)setsockopt(h->igmp_fd, IPPROTO_IP, IP_DROP_MEMBERSHIP, &mr, sizeof(mr));
+				(void)setsockopt(h->igmp_fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof(mr));
+			} else if (h->igmp_fd < 0) {
+				(void)hub_join_igmp_control(h);
+			}
 			h->next_rejoin_ms = now + (uint64_t)ctx->rejoin_sec * 1000ULL;
 		}
 
@@ -1751,7 +1915,7 @@ int main(int argc, char **argv)
 	ctx.listen_fd = -1;
 	ctx.tmr_fd = -1;
 
-	while ((opt = getopt(argc, argv, "b:p:m:u:R:P:B:c:j:F:T:U:k:s:C:DNXh")) != -1) {
+	while ((opt = getopt(argc, argv, "b:p:m:g:u:R:P:B:c:j:F:T:U:k:s:C:DNXh")) != -1) {
 		switch (opt) {
 		case 'b':
 			snprintf(ctx.bind_ip, sizeof(ctx.bind_ip), "%s", optarg);
@@ -1763,6 +1927,9 @@ int main(int argc, char **argv)
 			break;
 		case 'm':
 			snprintf(ctx.mcast_ifname, sizeof(ctx.mcast_ifname), "%s", optarg);
+			break;
+		case 'g':
+			snprintf(ctx.igmp_ifname, sizeof(ctx.igmp_ifname), "%s", optarg);
 			break;
 		case 'u':
 			snprintf(ctx.ucast_ifname, sizeof(ctx.ucast_ifname), "%s", optarg);
@@ -1817,7 +1984,7 @@ int main(int argc, char **argv)
 			break;
 		default:
 			fprintf(stderr,
-				"Usage: %s [-b ip] [-p port] [-m mcast_if] [-u ucast_if] [-R ring_kb] [-P precache_kb] [-B rcvbuf_kb] [-c max_cli] [-D] [-F fcc_ip:port] [-k token] [-s status.json]\n",
+				"Usage: %s [-b ip] [-p port] [-m mcast_if] [-g igmp_if] [-u ucast_if] [-R ring_kb] [-P precache_kb] [-B rcvbuf_kb] [-c max_cli] [-D] [-F fcc_ip:port] [-k token] [-s status.json]\n",
 				argv[0]);
 			return 1;
 		}
@@ -1898,9 +2065,12 @@ int main(int argc, char **argv)
 	ctx.last_rate_ms = ctx.start_ms;
 	write_status_file(&ctx);
 
-	syslog(LOG_INFO, "Started zte-iptv-msd on %s:%u (mcast=%s ucast=%s ring=%zuKiB precache=%zuKiB fcc=%d rtsp=%d)",
+	const char *eff_igmp = ctx.igmp_ifname[0] ? ctx.igmp_ifname :
+			       (ctx.mcast_ifname[0] ? ctx.mcast_ifname : "any");
+	syslog(LOG_INFO, "Started zte-iptv-msd on %s:%u (mcast=%s igmp=%s ucast=%s ring=%zuKiB precache=%zuKiB fcc=%d rtsp=%d)",
 	       ctx.bind_ip, (unsigned int)ctx.bind_port,
 	       ctx.mcast_ifname[0] ? ctx.mcast_ifname : "any",
+	       eff_igmp,
 	       ctx.ucast_ifname[0] ? ctx.ucast_ifname : "any",
 	       ctx.ring_bytes / 1024U, ctx.precache_bytes / 1024U,
 	       ctx.enable_fcc ? 1 : 0, ctx.enable_rtsp ? 1 : 0);

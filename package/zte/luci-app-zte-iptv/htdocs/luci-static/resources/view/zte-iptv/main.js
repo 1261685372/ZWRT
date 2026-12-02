@@ -953,6 +953,11 @@ return view.extend({
 			]);
 		}
 
+		var mcastIf = d.mcast_iface || 'any';
+		var igmpIf = d.igmp_iface || mcastIf;
+		var ucastIf = d.ucast_iface || 'any';
+		var hasSepIgmp = !!(d.igmp_iface && d.igmp_iface !== d.mcast_iface);
+
 		return E('div', { 'class': 'ziptv-status-card' }, [
 			E('div', { 'class': 'ziptv-header' }, [
 				E('div', { 'class': 'ziptv-title-row' }, [
@@ -985,16 +990,21 @@ return view.extend({
 					])
 				]),
 				E('div', { 'class': 'ziptv-tile' }, [
-					E('div', { 'class': 'ziptv-tile-label' }, _('双通道接口绑定 (组播 / 单播分离)')),
+					E('div', { 'class': 'ziptv-tile-label' },
+						hasSepIgmp
+							? _('三通道接口绑定 (组播 / IGMP / 单播)')
+							: _('双通道接口绑定 (组播 / 单播分离)')),
 					E('div', { 'class': 'ziptv-tile-main' },
 						msd.running
-							? ((d.mcast_iface || 'any') + ' / ' + (d.ucast_iface || 'any'))
+							? (hasSepIgmp
+								? (mcastIf + ' / ' + igmpIf + ' / ' + ucastIf)
+								: (mcastIf + ' / ' + ucastIf))
 							: _('自动跟随专网通道')),
 					E('div', { 'class': 'ziptv-tile-sub' },
 						msd.running
 							? _('环形缓冲：%d KiB · 预热突发：%d KiB · 在线：%s').format(
 								d.ring_kb || 0, d.precache_kb || 0, fmtDuration(d.uptime))
-							: _('双 VLAN 下自动将组播绑定至组播 VLAN，FCC/RTSP 绑定至 IPoE 单播专网口'))
+							: _('双 VLAN 下自动将组播绑定至组播 VLAN，FCC/RTSP 绑定至 IPoE 单播专网口，亦可独立指定 IGMP 上行口'))
 				]),
 				E('div', { 'class': 'ziptv-tile' }, [
 					E('div', { 'class': 'ziptv-tile-label' }, _('实时吞吐与并发流')),
@@ -1679,6 +1689,21 @@ return view.extend({
 		o.value('auto', _('自动跟随（锁定 IPoE 单播口 zte_iptv_wan）'));
 		o.value('zte_iptv_wan', _('IPTV 专网 IPoE 接口 (zte_iptv_wan)'));
 		o.default = 'auto';
+
+		o = s.taboption('hub', form.Value, 'igmp_iface', _('独立 IGMP 上行接口 (IGMP Control IF)'),
+			_('默认跟随上游组播接口；在部分双 VLAN 线路（如联通华为 OLT 要求从单播 VLAN 上行发 IGMP 报告、从组播 VLAN 下行收组播流）时，可设为 zte_iptv_wan 或手动填入设备名（如 pon.524），系统自动放行该接口入站 IGMP Query 且严禁回退公网 WAN。'));
+		o.value('auto', _('自动跟随组播接收接口（默认）'));
+		o.value('zte_iptv_wan', _('IPTV 专网 IPoE 接口 (zte_iptv_wan)'));
+		o.value('zte_iptv_mcast', _('独立组播 VLAN 接口 (zte_iptv_mcast)'));
+		o.value('br-iptv', _('专网桥接设备 (br-iptv)'));
+		o.default = 'auto';
+
+		o = s.taboption('hub', form.ListValue, 'igmp_version', _('IGMP 上行协议版本'),
+			_('按需在生效的 IGMP 上行接口上写入内核 force_igmp_version；部分双 VLAN 华为 OLT 仅识别 IGMPv2 报告时可设为强制 IGMPv2。'));
+		o.value('0', _('跟随系统默认（自动协商）'));
+		o.value('2', _('强制 IGMPv2'));
+		o.value('3', _('强制 IGMPv3'));
+		o.default = '0';
 
 		o = s.taboption('hub', form.ListValue, 'profile', _('环形缓冲区调优预设 (msd_lite Hub)'),
 			_('共享环形缓冲区让多台设备观看同一频道时仅拉取一路组播流；Wi-Fi 环境下观看 4K 50Mbps 高码率频道推荐使用「4K 高码率防抖预设」。'));
