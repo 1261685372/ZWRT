@@ -419,6 +419,19 @@ append_yaml_policy_item() {
 	printf '      - "%s"\n' "$(escape_yaml_dq "$v")" >> "$out"
 }
 
+append_yaml_direct_policy_item() {
+	local v="${1:-}" out="${2:-$YAML_OUT_TARGET}"
+	[ -n "$v" ] || return 0
+	case "$v" in
+		*'#'*) ;;
+		*://*) v="${v}#DIRECT" ;;
+		\[*) v="${v}#DIRECT" ;;
+		*:*:*) v="[${v}]#DIRECT" ;;
+		*) v="${v}#DIRECT" ;;
+	esac
+	printf '      - "%s"\n' "$(escape_yaml_dq "$v")" >> "$out"
+}
+
 append_custom_rule_item() {
 	local v
 	v="$(printf '%s' "${1:-}" | tr -d '\r\n')"
@@ -501,7 +514,7 @@ tun:
   gso-max-size: 65536
   auto-route: false
   auto-redirect: false
-  auto-detect-interface: true
+  auto-detect-interface: false
   strict-route: false
   inet4-address: [ 198.18.0.1/30 ]
 EOF
@@ -531,11 +544,14 @@ EOF
 
 	local dns_listen="0.0.0.0:${CFG_DNS_PORT}"
 	[ "$CFG_IPV6" = "1" ] && dns_listen=":${CFG_DNS_PORT}"
+	local bool_respect="true"
+	[ "$CFG_MODE" = "direct" ] && bool_respect="false"
 	cat >> "$out" <<EOF
 dns:
   enable: true
   ipv6: ${bool_v6}
   listen: "${dns_listen}"
+  respect-rules: ${bool_respect}
   enhanced-mode: fake-ip
   fake-ip-range: ${CFG_FAKE4:-198.18.0.0/15}
 EOF
@@ -563,20 +579,45 @@ EOF
 	local has_cndns="$YAML_LIST_CNT"
 	[ "$has_cndns" -gt 0 ] || printf '    - "223.5.5.5"\n    - "119.29.29.29"\n' >> "$out"
 
+	printf '  proxy-server-nameserver:\n' >> "$out"
+	if [ "$has_cndns" -gt 0 ]; then
+		config_list_foreach config cn_dns append_yaml_list_item "$out"
+	else
+		printf '    - "223.5.5.5"\n    - "119.29.29.29"\n' >> "$out"
+	fi
+
+	printf '  direct-nameserver:\n' >> "$out"
+	if [ "$has_cndns" -gt 0 ]; then
+		config_list_foreach config cn_dns append_yaml_list_item "$out"
+	else
+		printf '    - "223.5.5.5"\n    - "119.29.29.29"\n' >> "$out"
+	fi
+
 	printf '  nameserver:\n' >> "$out"
 	YAML_LIST_CNT=0
-	config_list_foreach config proxy_dns append_yaml_list_item "$out"
-	[ "$YAML_LIST_CNT" -gt 0 ] || printf '    - "https://1.1.1.1/dns-query"\n' >> "$out"
+	if [ "$CFG_MODE" = "direct" ]; then
+		config_list_foreach config cn_dns append_yaml_list_item "$out"
+		[ "$YAML_LIST_CNT" -gt 0 ] || printf '    - "223.5.5.5"\n    - "119.29.29.29"\n' >> "$out"
+	else
+		config_list_foreach config proxy_dns append_yaml_list_item "$out"
+		[ "$YAML_LIST_CNT" -gt 0 ] || printf '    - "https://1.1.1.1/dns-query"\n    - "tls://8.8.8.8:853"\n' >> "$out"
+	fi
 
+	printf '  nameserver-policy:\n' >> "$out"
+	printf '    "+.msftconnecttest.com,+.msftncsi.com,ntp.*.com,time.*.com":\n' >> "$out"
+	if [ "$has_cndns" -gt 0 ]; then
+		config_list_foreach config cn_dns append_yaml_direct_policy_item "$out"
+	else
+		printf '      - "223.5.5.5#DIRECT"\n      - "119.29.29.29#DIRECT"\n' >> "$out"
+	fi
 	if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ]; then
-		printf '  nameserver-policy:\n' >> "$out"
-		local pol_keys='"+.cn"'
-		[ "$has_geosite" -eq 1 ] && pol_keys='"+.cn,geosite:cn"'
+		local pol_keys='"+.cn,+.china"'
+		[ "$has_geosite" -eq 1 ] && pol_keys='"+.cn,+.china,geosite:cn"'
 		printf '    %s:\n' "$pol_keys" >> "$out"
 		if [ "$has_cndns" -gt 0 ]; then
-			config_list_foreach config cn_dns append_yaml_policy_item "$out"
+			config_list_foreach config cn_dns append_yaml_direct_policy_item "$out"
 		else
-			printf '      - "223.5.5.5"\n' >> "$out"
+			printf '      - "223.5.5.5#DIRECT"\n      - "119.29.29.29#DIRECT"\n' >> "$out"
 		fi
 	fi
 
@@ -600,7 +641,7 @@ EOF
 			    key == "tproxy-port" || key == "mixed-port" || key == "allow-lan" ||
 			    key == "bind-address" || key == "mode" || key == "ipv6" ||
 			    key == "log-level" || key == "unified-delay" || key == "tcp-concurrent" ||
-			    key == "routing-mark" || key == "external-controller" || key == "secret" ||
+			    key == "routing-mark" || key == "interface-name" || key == "external-controller" || key == "secret" ||
 			    key == "external-ui" || key == "external-ui-url" || key == "external-ui-name" ||
 			    key == "external-controller-cors" || key == "geox-url" ||
 			    key == "profile" || key == "tun" || key == "sniffer" || key == "dns") {
@@ -1006,6 +1047,10 @@ EOF
 	fi
 
 	ip link set "$CFG_TUN_DEV" up mtu "$CFG_TUN_MTU" 2>/dev/null || true
+	sysctl -w "net.ipv4.conf.${CFG_TUN_DEV}.rp_filter=0" >/dev/null 2>&1 || true
+	if [ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || echo 0)" = "1" ]; then
+		sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
+	fi
 	ip route replace "${CFG_FAKE4:-198.18.0.0/15}" dev "$CFG_TUN_DEV" 2>/dev/null || true
 	while ip rule del pref "$RT_PREF" 2>/dev/null; do :; done
 	ip rule add fwmark "${FWMARK_HEX}/${FWMARK_MASK}" lookup "$RT_TABLE" pref "$RT_PREF"
@@ -2195,6 +2240,11 @@ cmd_diag() {
 	fi
 	printf '\n--- TUN Interface (%s) ---\n' "$CFG_TUN_DEV"
 	ip addr show dev "$CFG_TUN_DEV" 2>&1 || true
+	printf 'rp_filter: all=%s %s=%s\n' "$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || echo '-')" "$CFG_TUN_DEV" "$(cat "/proc/sys/net/ipv4/conf/${CFG_TUN_DEV}/rp_filter" 2>/dev/null || echo '-')"
+	printf '\n--- Default & Table %s Routes ---\n' "$RT_TABLE"
+	ip route show default 2>&1 || true
+	ip -6 route show default 2>&1 || true
+	ip route show table "$RT_TABLE" 2>&1 || true
 	printf '\n--- IP Rules (table %s) ---\n' "$RT_TABLE"
 	ip rule list 2>&1 | grep -E "lookup $RT_TABLE|pref $RT_PREF" || echo '(none)'
 	printf '\n--- nftables table inet prism ---\n'
