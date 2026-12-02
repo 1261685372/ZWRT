@@ -47,7 +47,5 @@ define Device/zte_zxslc-sr1010-max
 	mtd ubi-utils nand-utils
   IMAGES := sysupgrade.bin
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
-  ARTIFACTS := $(if $(IB),,$(if $(CONFIG_TARGET_ROOTFS_INITRAMFS),initramfs-factory.bin))
-  ARTIFACT/initramfs-factory.bin := sr1010-initramfs-factory
 endef
 TARGET_DEVICES += zte_zxslc-sr1010-max

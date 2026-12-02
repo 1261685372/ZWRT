@@ -31,17 +31,6 @@ define Build/sr1010-kernel-slot
 	mv "$@.new" "$@"
 endef
 
-define Build/sr1010-initramfs-factory
-	$(STAGING_DIR_HOST)/bin/python3 \
-		$(TOPDIR)/target/linux/zte/mkfw/sr1010-mkfw.py \
-		--dummy-rootfs \
-		"$(BIN_DIR)/$(KERNEL_INITRAMFS_IMAGE)" "$@" \
-		--openssl "$(SR1010_OPENSSL)" \
-		--header "$(SR1010_FIRMWARE_DIR)/sr1010-header.bin" \
-		--uboot "$(SR1010_FIRMWARE_DIR)/sr1010-uboot.bin" \
-		-v "$(VERSION_DIST) $(VERSION_NUMBER)" -p "ZXSLC SR1010"
-endef
-
 define Build/zte-onu-firmware
 	$(STAGING_DIR_HOST)/bin/python3 \
 		$(TOPDIR)/target/linux/zte/mkfw/zte-onu-mkfw.py \
@@ -59,15 +48,6 @@ define Build/zte-onu-kernel-slot
 		$(if $(1),--slot-size $(1)) \
 		-v "$(VERSION_DIST) $(VERSION_NUMBER)" -p "$(DEVICE_MODEL)" && \
 	mv "$@.new" "$@"
-endef
-
-define Build/zte-onu-initramfs-factory
-	$(STAGING_DIR_HOST)/bin/python3 \
-		$(TOPDIR)/target/linux/zte/mkfw/zte-onu-mkfw.py \
-		--dummy-rootfs \
-		$(if $(1),--slot-size $(1)) \
-		"$(BIN_DIR)/$(KERNEL_INITRAMFS_IMAGE)" "$@" \
-		-v "$(VERSION_DIST) $(VERSION_NUMBER)" -p "$(DEVICE_MODEL)"
 endef
 
 # ZTE ZX279132 U-Boot (2016.01-rc3) unconditionally reads 64-bit (2-cell)

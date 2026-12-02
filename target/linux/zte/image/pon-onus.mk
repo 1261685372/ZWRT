@@ -61,8 +61,6 @@ define Device/zte-xgpon-onu-zxboot-ubi
   KERNEL = kernel-bin | gzip | fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb | zte-onu-kernel-slot 0x2000000
   KERNEL_SIZE := 32256k
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
-  ARTIFACTS := $(if $(IB),,$(if $(CONFIG_TARGET_ROOTFS_INITRAMFS),initramfs-factory.bin))
-  ARTIFACT/initramfs-factory.bin := zte-onu-initramfs-factory 0x2000000
 endef
 
 # Standard OpenWrt NAND/SPI-NAND (raw kernel + shared linux,ubi sysupgrade-tar).
