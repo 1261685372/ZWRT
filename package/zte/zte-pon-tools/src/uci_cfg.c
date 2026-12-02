@@ -936,6 +936,11 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 	static const uint8_t magic[8] = { 'T', 'A', 'G', 'H', '0', '2', '0', '1' };
 	ssize_t pos = -1;
 	char gpon_pw[24] = { 0 };
+	char sky_gpon_pw[24] = { 0 };
+	char raw_2180[36] = { 0 };
+	char raw_2181[36] = { 0 };
+	char raw_2182[36] = { 0 };
+	char alt_mac[18] = { 0 };
 	size_t i, cur;
 
 	if (!buf || !out || len < 26)
@@ -977,6 +982,15 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 					 val[0], val[1], val[2],
 					 val[3], val[4], val[5]);
 			break;
+		case 32769:
+			if (vlen >= 6 &&
+			    (val[0] & 0x01U) == 0 &&
+			    (val[0] | val[1] | val[2] | val[3] | val[4] | val[5]) != 0)
+				snprintf(alt_mac, sizeof(alt_mac),
+					 "%02x:%02x:%02x:%02x:%02x:%02x",
+					 val[0], val[1], val[2],
+					 val[3], val[4], val[5]);
+			break;
 		case 512:
 			tagh_copy_ascii(val, vlen, out->sn, sizeof(out->sn), false);
 			break;
@@ -990,6 +1004,11 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 			tagh_copy_ascii(val, vlen, out->model,
 					sizeof(out->model), true);
 			break;
+		case 2183:
+			if (!out->model[0])
+				tagh_copy_ascii(val, vlen, out->model,
+						sizeof(out->model), true);
+			break;
 		case 2176:
 			tagh_copy_ascii(val, vlen, out->vendor_id,
 					sizeof(out->vendor_id), false);
@@ -998,27 +1017,60 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 			tagh_copy_ascii(val, vlen, out->vssn,
 					sizeof(out->vssn), false);
 			break;
+		case 2178:
+			tagh_copy_ascii(val, vlen, sky_gpon_pw,
+					sizeof(sky_gpon_pw), false);
+			break;
 		case 2179:
 			tagh_copy_ascii(val, vlen, out->regid,
 					sizeof(out->regid), false);
 			break;
 		case 2180:
-			tagh_copy_ascii(val, vlen, gpon_pw,
-					sizeof(gpon_pw), false);
+			tagh_copy_ascii(val, vlen, raw_2180,
+					sizeof(raw_2180), false);
 			break;
 		case 2181:
-			tagh_copy_ascii(val, vlen, out->loid,
-					sizeof(out->loid), false);
+			tagh_copy_ascii(val, vlen, raw_2181,
+					sizeof(raw_2181), false);
 			break;
 		case 2182:
-			tagh_copy_ascii(val, vlen, out->loid_passwd,
-					sizeof(out->loid_passwd), false);
+			tagh_copy_ascii(val, vlen, raw_2182,
+					sizeof(raw_2182), false);
 			break;
 		default:
 			break;
 		}
 		cur += 6 + vlen;
 	}
+
+	if (!out->mac[0] && alt_mac[0])
+		snprintf(out->mac, sizeof(out->mac), "%s", alt_mac);
+
+	/*
+	 * Reconcile OEM TAGH0201 vendor sub-schemas (verified from sismac):
+	 *  - Skyworth ("SKYW"): 2178=GPONPWD, 2180=PONLOID, 2181=PONPASSWD,
+	 *    2182=EPONSN (8-hex VSSN), 2183=MODELID.
+	 *  - ZTE ("ZTEG" / generic): 2180=GPONPWD, 2181=LOID, 2182=LOID_PASSWD.
+	 */
+	if (strncasecmp(out->vendor_id, "SKYW", 4U) == 0 ||
+	    strncasecmp(out->sn, "SKYW", 4U) == 0) {
+		snprintf(gpon_pw, sizeof(gpon_pw), "%s", sky_gpon_pw);
+		snprintf(out->loid, sizeof(out->loid), "%s", raw_2180);
+		snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%s", raw_2181);
+		if (!out->vssn[0] && raw_2182[0])
+			snprintf(out->vssn, sizeof(out->vssn), "%s", raw_2182);
+	} else {
+		snprintf(gpon_pw, sizeof(gpon_pw), "%.*s",
+			 (int)(sizeof(gpon_pw) - 1), raw_2180);
+		snprintf(out->loid, sizeof(out->loid), "%.*s",
+			 (int)(sizeof(out->loid) - 1), raw_2181);
+		snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%.*s",
+			 (int)(sizeof(out->loid_passwd) - 1), raw_2182);
+	}
+	zte_secure_zero(sky_gpon_pw, sizeof(sky_gpon_pw));
+	zte_secure_zero(raw_2180, sizeof(raw_2180));
+	zte_secure_zero(raw_2181, sizeof(raw_2181));
+	zte_secure_zero(raw_2182, sizeof(raw_2182));
 
 	/*
 	 * On boards like G7615 CU (V1.1), tag 512 holds a 19-char factory/board
@@ -1049,6 +1101,10 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 		snprintf(out->vendor_id, sizeof(out->vendor_id), "%.4s", out->sn);
 		snprintf(out->vssn, sizeof(out->vssn), "%.8s", out->sn + 4);
 	}
+
+	if (!out->loid[0] && out->vssn[0] &&
+	    strcasecmp(out->loid_passwd, out->vssn) == 0)
+		zte_secure_zero(out->loid_passwd, sizeof(out->loid_passwd));
 
 	if (out->loid[0] && !out->loid_passwd[0] && gpon_pw[0])
 		snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%s", gpon_pw);

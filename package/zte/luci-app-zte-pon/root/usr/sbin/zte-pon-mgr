@@ -347,17 +347,29 @@ apply_pon() {
 }
 
 dump_mtd_partition() {
-	local kind="$1" out="$2" dev="" part_name=""
+	local kind="$1" out="$2" dev="" part_name="" state_part=""
 	if [ "$kind" = "param" ]; then
-		for part_name in "parameter tags" "parameter_tags"; do
+		for part_name in "parameter tags" "parameter_tags" "tagparam"; do
 			dev="$(find_mtd_dev "$part_name")"
 			[ -n "$dev" ] && break
 		done
 	else
-		for part_name in "GN25L95_datas" "GN25L95-datas" "usercfg" "parameter tags"; do
-			dev="$(find_mtd_dev "$part_name")"
-			[ -n "$dev" ] && break
-		done
+		if [ -r "$CALIB_STATE" ]; then
+			state_part="$(sed -n 's/^calib_part_name=//p' "$CALIB_STATE" 2>/dev/null | head -n 1)"
+			case "$state_part" in
+				''|none|missing) state_part="" ;;
+				*)
+					dev="$(find_mtd_dev "$state_part")"
+					[ -n "$dev" ] && part_name="$state_part"
+					;;
+			esac
+		fi
+		if [ -z "$dev" ]; then
+			for part_name in "GN25L95_datas" "GN25L95-datas" "wlan" "usercfg" "parameter tags"; do
+				dev="$(find_mtd_dev "$part_name")"
+				[ -n "$dev" ] && break
+			done
+		fi
 	fi
 	[ -n "$dev" ] && [ -r "$dev" ] || fail "MTD partition ($kind) not found"
 	rm -f "$out"
