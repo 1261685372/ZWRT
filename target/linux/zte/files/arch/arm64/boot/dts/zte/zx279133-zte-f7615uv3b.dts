@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 /*
- * Device Tree for China Unicom ZTE ZXHN F7615UV3 / F7615UV3b (vid=63)
+ * Device Tree for China Unicom ZTE ZXHN F7615UV3b (HW V3.0, vid=63)
  *
  * All board facts below are verified from an OEM F7615UV3b V3.0.0P1N16
- * SPI-NAND dump (proc_mtd.txt, U-Boot V3.0.0P1N4 env, rootfs2, paramtags,
- * wlan, usercfg, and kmodule.img):
+ * SPI-NAND dump (MANIFEST.txt, proc_mtd.txt, U-Boot V3.0.0P1N4 env, rootfs2,
+ * paramtags, wlan, usercfg, and kmodule.img):
  *
  *  - SoC:      ZTE ZXIC ZX279133 (133s Secure Boot, dual Cortex-A53),
  *              ttyAMA0 @ 115200 (earlyprintk=pl011,0x10d0d000, vid=63)
- *  - Memory:   512 MiB DDR @ 0x80000000, EL3 Secure Monitor / PSCI carveout
- *              at 0x9ff70000..0xa0000000 (bootargs patch=9ff70000)
+ *  - Memory:   512 MiB DDR @ 0x80000000:
+ *                * 0x8f800000..0x8fa00000  ipsec_reserved    2 MiB (BTTL SEC)
+ *                * 0x91000000..0x93000000  woe_ddr_reserved 32 MiB (OEM Wi-Fi WOE offload)
+ *                * 0x93000000..0x95000000  se_ddr_reserved  32 MiB (NPU SE-DDR Slice 0..6)
+ *                * 0x9ff70000..0xa0000000  secmon_reserved 576 KiB (EL3 patch=9ff70000)
  *  - Flash:    256 MiB SPI-NAND on &spifc (128 KiB eraseblock). Stock layout:
  *                0x00000000..0x00300000  u-boot          3 MiB (RO)
  *                0x00300000..0x00500000  others          2 MiB (RO)
@@ -21,13 +24,14 @@
  *                0x02700000..0x0ff00000  ubi           216 MiB (linux,ubi: rootfs + rootfs_data)
  *                0x0ff00000..0x10000000  bbt_reserved    1 MiB (RO, excluded by OEM plugin_data)
  *  - Ethernet: 1x 2.5GbE Realtek RTL8221B / RTL8226B (C45 @ MDIO0 PHY 1 -> XMAC0/XPCS0,
- *              rlt8226b.ko .data+0x4 = 0x01, hardware reset on gpio0.8)
- *              3x 1GbE internal GE PHYs 0xb..0xd (@ MDIO0 -> SMAC1..3)
- *  - Upstream PON: Semtech GN28L97 10G XG-PON Asymmetric BOSA ("ZTE_XGPON1ASY" /
- *              "GN28L97" rev "1.0" in 1028B bob_GN28L96_gpon.bin; alternate
- *              batches ship TSO40402). OEM bspdriver.ko fixes OPTICAL_BUS_ID=1
- *              (SoC I2C1 pads p0-8/p0-9 = gpio0.9 SCL / gpio0.10 SDA);
- *              S45BSP_power_and_driver_cap writes 0x10e2006c = 0x228a2890;
+ *              rlt8226b.ko .data+0x4 = 0x01, hardware reset on gpio0.8 -> lan1)
+ *              3x 1GbE internal GE PHYs 0xb..0xd (@ MDIO0 -> SMAC1..3 -> lan2..lan4)
+ *  - Upstream PON: Multi-protocol (XG-PON / GPON / XGS-PON / 1G-EPON / 10G-EPON) &
+ *              multi-BOSA adaptive optical interface on SoC I2C1 pads p0-8/p0-9
+ *              (gpio0.9 SCL / gpio0.10 SDA, OEM bspdriver.ko OPTICAL_BUS_ID=1).
+ *              This unit ships Semtech GN28L97 ("ZTE_XGPON1ASY" / "GN28L97" rev "1.0"
+ *              in 1028B bob_GN28L96_gpon.bin; alternate OEM batches include TSO40402);
+ *              S45BSP_power_and_driver_cap (vid=63) writes 0x10e2006c = 0x228a2890;
  *              laser TX power-down sits on gpio2.2 (active-low).
  *  - USB:      Dual xHCI (&usb2 @ 0x15008000 and &usb3 @ 0x15010000)
  *  - Unadapted subsystems:
@@ -35,7 +39,9 @@
  *                open-source mini-OLT driver in ZWRT; omitted without
  *                placeholder bindings.
  *              * MediaTek MT7916 Wi-Fi 6: factory 192 KiB caldata in "wlan"
- *                is preserved read-only; ZX279133 PCIe RC is not yet enabled.
+ *                is preserved read-only and the 32 MiB WOE hardware offload
+ *                window (0x91000000) is pre-reserved; ZX279133 PCIe RC is not
+ *                yet enabled.
  *              * Front-panel LEDs / buttons: OEM encrypted kernel holds the
  *                vid=63 GPIO table; left undescribed to avoid colliding with
  *                pon_i2c (gpio0.9/0.10) or BOSA txp (gpio2.2) until probed on
@@ -45,12 +51,32 @@
 
 #include "zx279133-xgpon-onu.dtsi"
 
+/*
+ *zx279133-xgpon-onu.dtsi reclaims OEM's 0x91000000 carveout in-place for
+ * se_ddr_reserved on non-Wi-Fi ONUs. Delete that node first so 0x91000000 can
+ * stay reserved for Wi-Fi WOE hardware acceleration while NPU SE-DDR moves to
+ * a non-overlapping 32 MiB window at 0x93000000.
+ */
+/delete-node/ &se_ddr_reserved;
+
 / {
-	model = "ZTE ZXHN F7615UV3";
-	compatible = "zte,f7615uv3", "zte,f7615uv3b", "zte,zxhn-f7615uv3",
+	model = "ZTE ZXHN F7615UV3b";
+	compatible = "zte,f7615uv3b", "zte,zxhn-f7615uv3b", "zte,f7615uv3",
 		     "zte,zx279133";
 
 	reserved-memory {
+		/* OEM ZX279133 Wi-Fi offload engine (woe@19240000) fixed 32 MiB window. */
+		woe_ddr_reserved: buffer@91000000 {
+			reg = <0x0 0x91000000 0x0 0x02000000>;
+			no-map;
+		};
+
+		/* Relocated 32 MiB NPU SE-DDR window (4 KiB aligned, < 4 GiB, non-overlapping). */
+		se_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+
 		/* EL3 Secure Monitor / PSCI resident region (OEM patch=9ff70000). */
 		secmon_reserved: buffer@9ff70000 {
 			reg = <0x0 0x9ff70000 0x0 0x00090000>;
@@ -59,12 +85,15 @@
 	};
 
 	soc {
-		/* Fallback hardware metadata for zte-pon-tools (vid=63 / 0x3f). */
+		/*
+		 * Fallback hardware metadata for zte-pon-tools (vid=63 / 0x3f).
+		 * Keep vendor-neutral (no hardcoded optical_info_vendor) so BOSA
+		 * auto-detection in zte-pon-calibrate / zte-ponctl remains authoritative.
+		 */
 		bdinfo@0 {
 			compatible = "zxic,zx279133-board", "zxic,zx-board";
 			board_info_id = <0x3f>;
-			board_info_name = "F7615UV3", "V3.0";
-			optical_info_vendor = "GN28L97";
+			board_info_name = "F7615UV3b", "V3.0";
 			outerphy_desc_name = "", "phy_RTL8226", "";
 		};
 	};
@@ -87,10 +116,10 @@
 };
 
 /*
- * OEM bspdriver.ko (i2c_setup @ 0xe28, OPTICAL_BUS_ID = 1) binds the GN28L97
- * optical BOSA management bus to SoC I2C1 pads p0-8 (gpio0.9 = SCL) /
- * p0-9 (gpio0.10 = SDA). Overriding &pon_i2c preserves the i2c0 alias
- * (/dev/i2c-0) expected by zte-pon-calibrate while freeing gpio0.8 for the
+ * OEM bspdriver.ko (i2c_setup @ 0xde8, OPTICAL_BUS_ID = 1) binds the optical
+ * BOSA management bus to SoC I2C1 pads p0-8 (gpio0.9 = SCL) / p0-9
+ * (gpio0.10 = SDA). Overriding &pon_i2c preserves the i2c0 / i2c-pon bus name
+ * auto-discovered by zte_find_pon_i2c_bus() while freeing gpio0.8 for the
  * RTL8221B hardware reset line.
  */
 &pon_i2c {
@@ -124,6 +153,9 @@
 
 &nppt {
 	label = "lan1";
+	memory-region = <&bmu_reserved>, <&se_hash_reserved>, <&idm_reserved>,
+			<&se_ddr_reserved>;
+	memory-region-names = "bmu", "se-hash", "idm", "se-ddr";
 	phy-handle = <&rtl8221b>;
 };
 
@@ -141,6 +173,12 @@
 	};
 };
 
+/*
+ * BOSA laser TX power-down sits on gpio2.2 (p2-5, active-low). No separate
+ * opsd-gpios pin is wired and no protocol is hardcoded here: zx279133-pon
+ * tracks optical loss via SerDes RX_LOS/sync and dynamically switches across
+ * XG-PON / GPON / XGS-PON / 1G-EPON / 10G-EPON via zte-pond / zte-ponctl.
+ */
 &pon_port {
 	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
 };
