@@ -2130,9 +2130,9 @@ body.modal-overlay-active #modal_overlay .modal.cbi-modal .cbi-section-node-tabb
     align-items: center;
     flex-wrap: wrap;
     box-sizing: border-box;
-    width: min(720px, calc(100vw - 2rem));
+    width: min(720px, 100%);
     min-width: 270px;
-    max-width: calc(100vw - 2rem);
+    max-width: 100%;
     min-height: 32px;
     margin: 1.5rem auto;
     padding: 1em;
@@ -2224,6 +2224,7 @@ body.modal-overlay-active #modal_overlay .modal.cbi-modal .cbi-section-node-tabb
 }
 
 .modal.cbi-modal {
+	width: 90%;
 	max-width: 90%;
 	max-height: none;
 }
