@@ -1,3 +1,0 @@
-# SPDX-License-Identifier: GPL-2.0-only
-# Resynchronize NP WAN port roles immediately on firewall zone reloads.
-/usr/libexec/zx279133-wan-ports

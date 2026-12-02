@@ -6,11 +6,13 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <syslog.h>
 #include <unistd.h>
 
 struct str_set {
@@ -556,10 +558,41 @@ int zx279133_wan_ports_main(int argc, char **argv)
 	}
 
 	zc_collect_wan_phys_ports(&req);
-	rc = zc_npu_ctl_call(ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS, &req, true);
+	{
+		int fd = zc_npu_ctl_open(true);
+		if (fd < 0) {
+			/* Tolerate early boot when kmod-zte-fnoffload is not yet loaded */
+			if (fd == -ENOENT || fd == -ENODEV || fd == -ENXIO)
+				return 0;
+			openlog("zx279133-wan-ports", LOG_PID, LOG_DAEMON);
+			syslog(LOG_WARNING, "open ctl failed: %s", strerror(-fd));
+			closelog();
+			fprintf(stderr, "zx279133-wan-ports: open ctl failed: %s\n",
+				strerror(-fd));
+			return 1;
+		}
+		rc = zc_npu_ctl_ioctl(fd, ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS, &req);
+		zc_npu_ctl_close(fd);
+	}
 	if (rc < 0) {
-		/* Tolerate early boot when kmod-zte-fnoffload is not yet loaded */
-		return 0;
+		char want[160];
+		size_t pos = 0;
+
+		want[0] = '\0';
+		for (uint32_t i = 0; i < req.count && i < ZTE_NPU_WAN_MAX_PORTS; i++) {
+			int n = snprintf(want + pos, sizeof(want) - pos, "%s%s",
+					 i ? "," : "", req.ifnames[i]);
+			if (n < 0 || (size_t)n >= sizeof(want) - pos)
+				break;
+			pos += (size_t)n;
+		}
+		openlog("zx279133-wan-ports", LOG_PID, LOG_DAEMON);
+		syslog(LOG_WARNING, "sync [%s] failed: %s",
+		       want[0] ? want : "none", strerror(-rc));
+		closelog();
+		fprintf(stderr, "zx279133-wan-ports: sync [%s] failed: %s\n",
+			want[0] ? want : "none", strerror(-rc));
+		return 1;
 	}
 	return 0;
 }

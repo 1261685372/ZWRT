@@ -663,7 +663,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  void zx279133_route_set(struct zx279133_eth *eth, bool enabled);
  int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth);
  int zx279133_direct_port_bringup(struct zx279133_eth *eth, u32 hw_port);
-@@ -969,6 +1422,14 @@
+@@ -969,6 +1422,16 @@
  int zx279133_wan_port_bringup(struct zx279133_eth *eth);
  void zx279133_program_spa_uc_macs(struct zx279133_eth *eth);
  int zx279133_lan_vport_wan_set(struct zx279133_eth *eth, u16 vport, bool wan);
@@ -674,11 +674,13 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +void zx279133_np_set_pon_mode(struct zx279133_eth *eth, u8 pon_mode);
 +int zx279133_native_usch_sync_tcont0(struct zx279133_eth *eth, bool is_epon);
 +int zx279133_multi_port_wan_set(struct zx279133_eth *eth, u8 hw_port, bool wan);
++int zx279133_multi_port_wan_sync_mask(struct zx279133_eth *eth,
++				      unsigned long new_mask);
 +void zx279133_wan_port_schedule_sync(struct zx279133_eth *eth);
  void zx279133_rx_mode_work(struct work_struct *work);
  void zx279133_program_spa_cpu_mac(struct zx279133_eth *eth,
  				  const unsigned char *addr);
-@@ -1022,6 +1483,8 @@
+@@ -1022,6 +1485,8 @@
  void zx279133_idm_tx_release(struct zx279133_eth *eth, bool hardware_alive);
  int zx279133_idm_omci_xmit_ppu(struct zx279133_eth *eth, const void *data,
  			       size_t len, u16 omcc_gem_id, bool add_ppu_hdr);
@@ -687,7 +689,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  void zx279133_idm_tx_flush_queue_locked(struct zx279133_eth *eth,
  					unsigned int queue);
  unsigned int zx279133_idm_tx_reclaim_queue_locked(struct zx279133_eth *eth,
-@@ -1049,6 +1512,10 @@
+@@ -1049,6 +1514,10 @@
  
  void zx279133_xmac_stats_start(struct zx279133_eth *eth);
  bool zx279133_xmac_stats_stop(struct zx279133_eth *eth);
@@ -919,7 +921,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	cancel_work_sync(&eth->rx_mode_work);
  }
  
-@@ -291,6 +380,990 @@
+@@ -291,6 +380,996 @@
  	cancel_delayed_work_sync(&eth->tx_reclaim_work);
  	cancel_delayed_work_sync(&eth->rx_refill_work);
  }
@@ -1502,6 +1504,12 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	     event == NETDEV_GOING_DOWN || event == NETDEV_UNREGISTER))
 +		zx279133_program_spa_uc_macs(eth);
 +
++	if (eth->multi_port_mode && eth->has_pon_port &&
++	    dev == READ_ONCE(eth->pon_ndev) &&
++	    (event == NETDEV_UP || event == NETDEV_DOWN ||
++	     event == NETDEV_GOING_DOWN || event == NETDEV_CHANGE))
++		zx279133_wan_port_schedule_sync(eth);
++
 +	cur = rcu_dereference_protected(eth->tun_ctx,
 +					lockdep_rtnl_is_held());
 +	was_bound = zx279133_tun_ctx_has_dev(cur, dev);
@@ -1910,7 +1918,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  
  static int zx279133_eth_probe(struct platform_device *pdev)
  {
-@@ -329,6 +1402,17 @@
+@@ -329,6 +1408,17 @@
  	eth = netdev_priv(ndev);
  	eth->dev = dev;
  	eth->ndev = ndev;
@@ -1928,7 +1936,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  
  	{
  		struct device_node *ge_np =
-@@ -371,6 +1455,17 @@
+@@ -371,6 +1461,17 @@
  	atomic64_set(&eth->rx_irq_count, 0);
  	atomic64_set(&eth->idm_local_irq_count, 0);
  	atomic64_set(&eth->rx_refill_retry_work_runs, 0);
@@ -1946,7 +1954,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	u64_stats_init(&eth->rx_stats[0].syncp);
  	u64_stats_init(&eth->rx_stats[1].syncp);
  	spin_lock_init(&eth->rx_buffer_lock);
-@@ -384,6 +1479,8 @@
+@@ -384,6 +1485,8 @@
  	INIT_DELAYED_WORK(&eth->rx_refill_work,
  			  zx279133_idm_rx_refill_work);
  	INIT_WORK(&eth->rx_mode_work, zx279133_rx_mode_work);
@@ -1955,7 +1963,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	mutex_init(&eth->xmac_lock);
  	mutex_init(&eth->datapath_lock);
  	mutex_init(&eth->np_ind_lock);
-@@ -509,6 +1606,49 @@
+@@ -509,6 +1612,49 @@
  		return dev_err_probe(dev, -ENOMEM,
  				     "failed to map IDM reserved memory\n");
  	dev_info(dev, "NPU probe: MMIO and reserved-memory resources mapped\n");
@@ -2005,7 +2013,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	eth->pon_route = syscon_regmap_lookup_by_phandle(dev->of_node,
  							 "zte,pon-route");
  	if (IS_ERR(eth->pon_route))
-@@ -561,14 +1701,17 @@
+@@ -561,14 +1707,17 @@
  			return dev_err_probe(dev, -ERANGE,
  					     "TX coherent descriptor ring is above 4GiB\n");
  
@@ -2031,7 +2039,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	}
  	for (i = 0; i < ARRAY_SIZE(eth->irqs); i++) {
  		eth->irqs[i] = platform_get_irq_byname(pdev, zx279133_irq_names[i]);
-@@ -653,6 +1796,38 @@
+@@ -653,6 +1802,38 @@
  	ret = zx279133_flow_offload_init(eth);
  	if (ret)
  		return ret;
@@ -2070,7 +2078,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	dev_info(dev, "NPU probe: shared NP resource manager ready\n");
  	ret = zx279133_wanid_debugfs_init(eth);
  	if (ret)
-@@ -672,11 +1847,11 @@
+@@ -672,11 +1853,11 @@
  	}
  	ndev->hw_features |= NETIF_F_HW_TC;
  	ndev->features |= NETIF_F_HW_TC;
@@ -2087,7 +2095,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	ndev->hw_features |= NETIF_F_RXCSUM;
  	ndev->features |= NETIF_F_RXCSUM;
  	ndev->vlan_features |= NETIF_F_RXCSUM;
-@@ -821,9 +1996,6 @@
+@@ -821,9 +2002,6 @@
  		return dev_err_probe(dev, ret, "failed to register netdev\n");
  	dev_info(dev, "NPU probe: WAN netdev registered\n");
  
@@ -2097,7 +2105,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	ret = devm_of_platform_populate(dev);
  	if (ret)
  		return dev_err_probe(dev, ret,
-@@ -845,6 +2017,7 @@
+@@ -845,6 +2023,7 @@
  }
  
  static const struct of_device_id zx279133_eth_of_match[] = {
@@ -2105,7 +2113,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	{ .compatible = "zte,zx279133-nppt" },
  	{ }
  };
-@@ -856,7 +2029,6 @@
+@@ -856,7 +2035,6 @@
  	.driver = {
  		.name = "zx279133-eth",
  		.of_match_table = zx279133_eth_of_match,
@@ -4397,7 +4405,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	if (vport < ZX279133_LAN_VPORT_FIRST || vport > ZX279133_LAN_VPORT_LAST)
  		return -EINVAL;
  
-@@ -1971,11 +2431,259 @@
+@@ -1971,11 +2431,285 @@
  		set_bit(bit, &eth->lan_wan_vports);
  	else
  		clear_bit(bit, &eth->lan_wan_vports);
@@ -4460,6 +4468,25 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	return false;
 +}
 +
++static bool zx279133_multi_pon_port_link_up(const struct zx279133_eth *eth)
++{
++	struct net_device *pon;
++	bool up;
++
++	if (!eth->has_pon_port)
++		return false;
++
++	rcu_read_lock();
++	pon = READ_ONCE(eth->pon_ndev);
++	if (pon)
++		up = netif_running(pon) &&
++		     (netif_carrier_ok(pon) || READ_ONCE(eth->pon_o5_active));
++	else
++		up = READ_ONCE(eth->pon_o5_active);
++	rcu_read_unlock();
++	return up;
++}
++
 +u8 zx279133_multi_active_wan_port(const struct zx279133_eth *eth)
 +{
 +	static const u8 eth_ports[] = { 6, 5, 4, 3, 2, 1 };
@@ -4470,14 +4497,18 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	wan_mask = READ_ONCE(eth->multi_wan_ports);
 +	if (eth->has_pon_port) {
 +		/*
-+		 * When PON is configured as an L3 WAN (including Dual-WAN
-+		 * PON + Ethernet WAN), when any pure-L2 PON optical bridge
-+		 * (D-13) is active, or when no Ethernet L3 WAN is configured,
-+		 * keep PON as the primary USCH/UOPC WAN port.
++		 * Keep PON as the primary USCH/UOPC WAN port when any pure-L2
++		 * PON optical bridge (D-13) is active, when no Ethernet L3 WAN
++		 * is configured, or when PON is configured as an L3 WAN and is
++		 * actually online (running with carrier or O5 ready).
++		 *
++		 * Do not let an offline/unplugged PON port pin the global WAN
++		 * port over a link-up Ethernet WAN.
 +		 */
-+		if ((wan_mask & BIT(pon_port)) ||
-+		    READ_ONCE(eth->l2br_active_count) > 0 ||
-+		    !(wan_mask & ~BIT(pon_port)))
++		if (READ_ONCE(eth->l2br_active_count) > 0 ||
++		    !(wan_mask & ~BIT(pon_port)) ||
++		    ((wan_mask & BIT(pon_port)) &&
++		     zx279133_multi_pon_port_link_up(eth)))
 +			return pon_port;
 +	}
 +
@@ -4491,6 +4522,9 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +		    zx279133_multi_eth_port_link_up(eth, p))
 +			return p;
 +	}
++
++	if (eth->has_pon_port && (wan_mask & BIT(pon_port)))
++		return pon_port;
 +
 +	for (i = 0; i < ARRAY_SIZE(eth_ports); i++) {
 +		u8 p = eth_ports[i];
@@ -4657,7 +4691,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  static int zx279133_direct_port_mode_write(struct zx279133_eth *eth,
  					   u32 hw_port, bool wan)
  {
-@@ -1987,11 +2695,13 @@
+@@ -1987,11 +2721,13 @@
  	u32 sdt6_entry[ZX279133_SMMU0_WORDS] = {
  		0x00000040, 0, 0, wan ? 0U : ZX279133_PORT_TYPE_LAN,
  	};
@@ -4672,7 +4706,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  		table[30 / 8][(30 % 8) / 2] |= BIT(1);
  		table[33 / 8][(33 % 8) / 2] |= BIT(17);
  	}
-@@ -2002,44 +2712,207 @@
+@@ -2002,44 +2738,264 @@
  	ret = zx279133_spa_indirect_write(eth, hw_port, 19, attr19);
  	if (ret)
  		return ret;
@@ -4838,17 +4872,16 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +}
 +EXPORT_SYMBOL_GPL(zx279133_multi_sync_port_modes);
 +
-+int zx279133_multi_port_wan_set(struct zx279133_eth *eth, u8 hw_port, bool wan)
++static int zx279133_multi_port_wan_apply_mask_locked(struct zx279133_eth *eth,
++						     unsigned long new_mask)
 +{
++	unsigned long old_mask = READ_ONCE(eth->multi_wan_ports);
++	unsigned long changed = old_mask ^ new_mask;
 +	int ret = 0;
 +
-+	if (!eth->multi_port_mode || hw_port > 6)
-+		return -EINVAL;
-+	if (!zx279133_multi_hw_port_present(eth, hw_port))
-+		return -ENODEV;
++	lockdep_assert_held(&eth->datapath_lock);
 +
-+	mutex_lock(&eth->datapath_lock);
-+	if (test_bit(hw_port, &eth->multi_wan_ports) == wan) {
++	if (!changed) {
 +		if (eth->hardware_prepared) {
 +			u8 target = zx279133_multi_active_wan_port(eth);
 +
@@ -4866,20 +4899,19 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +			}
 +			zx279133_program_spa_uc_macs(eth);
 +		}
-+		goto out_unlock;
++		return ret;
 +	}
++
 +	/* Rules contain the old port role; clear them before flipping role. */
 +	ret = zx279133_flow_offload_reset(eth);
 +	if (ret)
-+		goto out_unlock;
-+	if (wan)
-+		set_bit(hw_port, &eth->multi_wan_ports);
-+	else
-+		clear_bit(hw_port, &eth->multi_wan_ports);
++		return ret;
++
++	WRITE_ONCE(eth->multi_wan_ports, new_mask);
 +	if (eth->hardware_prepared) {
 +		u8 target = zx279133_multi_active_wan_port(eth);
 +
-+		if (hw_port == 6 && eth->primary_hw_port != 6) {
++		if ((changed & BIT(6)) && eth->primary_hw_port != 6) {
 +			ret = zx279133_direct_port_mode_write(eth, 0, true);
 +			if (!ret)
 +				ret = zx279133_direct_port_mode_write(eth, 6,
@@ -4889,9 +4921,68 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +			ret = zx279133_multi_sync_port_modes(eth, target);
 +		if (!ret)
 +			ret = zx279133_np_set_global_wan_port(eth, target);
++		if (ret) {
++			u8 rollback_target;
++
++			WRITE_ONCE(eth->multi_wan_ports, old_mask);
++			rollback_target = zx279133_multi_active_wan_port(eth);
++			(void)zx279133_multi_sync_port_modes(eth,
++							     rollback_target);
++			(void)zx279133_np_set_global_wan_port(eth,
++							      rollback_target);
++		}
 +		zx279133_program_spa_uc_macs(eth);
 +	}
-+out_unlock:
++	return ret;
++}
++
++int zx279133_multi_port_wan_set(struct zx279133_eth *eth, u8 hw_port, bool wan)
++{
++	unsigned long new_mask;
++	int ret;
++
++	if (!eth->multi_port_mode || hw_port > 6)
++		return -EINVAL;
++	if (!zx279133_multi_hw_port_present(eth, hw_port))
++		return -ENODEV;
++
++	mutex_lock(&eth->datapath_lock);
++	new_mask = READ_ONCE(eth->multi_wan_ports);
++	if (wan)
++		new_mask |= BIT(hw_port);
++	else
++		new_mask &= ~BIT(hw_port);
++	ret = zx279133_multi_port_wan_apply_mask_locked(eth, new_mask);
++	mutex_unlock(&eth->datapath_lock);
++	if (!ret) {
++		zx279133_tun_schedule_refresh(eth);
++		if (eth->has_pon_port)
++			zx279133_wan_port_schedule_sync(eth);
++	}
++	return ret;
++}
++
++int zx279133_multi_port_wan_sync_mask(struct zx279133_eth *eth,
++				      unsigned long new_mask)
++{
++	unsigned long mask = 0;
++	u8 hw_port;
++	int ret;
++
++	if (!eth->multi_port_mode)
++		return -EINVAL;
++	for (hw_port = 0; hw_port <= 6; hw_port++) {
++		if (!(new_mask & BIT(hw_port)))
++			continue;
++		if (!zx279133_multi_hw_port_present(eth, hw_port))
++			return -ENODEV;
++		mask |= BIT(hw_port);
++	}
++	if (new_mask & ~mask)
++		return -EINVAL;
++
++	mutex_lock(&eth->datapath_lock);
++	ret = zx279133_multi_port_wan_apply_mask_locked(eth, mask);
 +	mutex_unlock(&eth->datapath_lock);
 +	if (!ret) {
 +		zx279133_tun_schedule_refresh(eth);
@@ -4902,7 +4993,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  }
  
  /*
-@@ -2136,7 +3009,12 @@
+@@ -2136,7 +3092,12 @@
  
  int zx279133_direct_port_bringup(struct zx279133_eth *eth, u32 hw_port)
  {
@@ -4916,7 +5007,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	u32 reg;
  	int ret;
  
-@@ -2176,46 +3054,32 @@
+@@ -2176,46 +3137,32 @@
  	if (ret)
  		return ret;
  
@@ -4980,7 +5071,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  }
  
  int zx279133_wan_port_bringup(struct zx279133_eth *eth)
-@@ -2416,8 +3280,8 @@
+@@ -2416,8 +3363,8 @@
  	return ret;
  }
  
@@ -4991,7 +5082,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  {
  	return zx279133_se_parser_write(eth, sdt_no | 0x8000, node, 2);
  }
-@@ -2581,8 +3445,9 @@
+@@ -2581,8 +3528,9 @@
  	u32 status;
  	int ret, i;
  
@@ -5003,7 +5094,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	if (ret)
  		return ret;
  	ret = zx279133_se_plcr_write(eth, 0x280016, 3);
-@@ -2621,7 +3486,7 @@
+@@ -2621,7 +3569,7 @@
  
  static int zx279133_se_sdt_create(struct zx279133_eth *eth)
  {
@@ -5012,7 +5103,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	u32 stat_base = 9 << 12;
  	u32 depth, base, bit_len;
  	u32 node[2];
-@@ -2642,8 +3507,7 @@
+@@ -2642,8 +3590,7 @@
  		case 5:
  			bit_len = zx279133_se_sdt_bit_len[a & 7];
  			depth = (bit_len * b + 127) >> 7;
@@ -5022,7 +5113,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  			ret = zx279133_se_sdt_eram_write(eth, sdt_no, depth,
  							 base, a);
  			if (ret)
-@@ -2715,13 +3579,17 @@
+@@ -2715,13 +3662,17 @@
  			{ 23026 + 7, 0xffff0140, 0x7801ffff, 0, 0 },
  			{ 23026 + 8, 0, 0, 0, 0x80000000 },
  		};
@@ -5042,7 +5133,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  						   node, 4,
  						   ZX279133_SMMU0_CMD_WRITE);
  			if (ret)
-@@ -2731,7 +3599,7 @@
+@@ -2731,7 +3682,7 @@
  			u32 node[4] = { 0x10000 << idx, 0, 0, 0 };
  
  			ret = zx279133_smmu0_write(eth,
@@ -5051,7 +5142,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  						   node, 4,
  						   ZX279133_SMMU0_CMD_WRITE);
  			if (ret)
-@@ -2741,21 +3609,23 @@
+@@ -2741,21 +3692,23 @@
  			u32 node[4] = { 0, 1 << idx, 0, 0 };
  
  			ret = zx279133_smmu0_write(eth,
@@ -5085,7 +5176,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  		}
  	}
  
-@@ -2779,8 +3649,11 @@
+@@ -2779,8 +3732,11 @@
  	if (agclk & BIT(2))
  		writel(agclk, eth->pps_base + ZX279133_PPU_AGCLK_CFG);
  
@@ -5099,7 +5190,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  }
  
  static int zx279133_ppu_dup_entry(struct zx279133_eth *eth, u32 index,
-@@ -3178,13 +4051,119 @@
+@@ -3178,13 +4134,119 @@
  	return zx279133_ppu_capture_mode(eth, 142, selected, context, true);
  }
  
@@ -5221,7 +5312,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  
  	/* The fingerprinted firmware leaves these ranges outside its loaded code.
  	 * Publish and verify all bodies before any hook, before route/RX start.
-@@ -3196,6 +4175,8 @@
+@@ -3196,6 +4258,8 @@
  
  		for (i = 0; i < p->count; i += 4) {
  			memcpy(block, p->inst + i, sizeof(block));
@@ -5230,7 +5321,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  			for (j = 0; j < p->map_count; j++) {
  				unsigned int offset = p->map[j].offset;
  				u8 map = eth->rx_rss_map[p->map[j].port];
-@@ -3223,6 +4204,2759 @@
+@@ -3223,6 +4287,2759 @@
  		if (ret)
  			return ret;
  	}
@@ -7990,7 +8081,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	return 0;
  }
  
-@@ -3232,17 +6966,24 @@
+@@ -3232,17 +7049,24 @@
  	const u8 *p;
  	const u8 *end;
  	u32 lo[4], hi[4];
@@ -8016,7 +8107,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	ret = request_firmware(&fw, "zte/zx279133/mcode_intel.bin", eth->dev);
  	if (ret)
  		return dev_err_probe(eth->dev, ret,
-@@ -3281,50 +7022,104 @@
+@@ -3281,50 +7105,104 @@
  		writel(agclk & ~ZX279133_PPU_CORE_AGCLK,
  		       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
  
@@ -8146,7 +8237,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  		if (ret)
  			goto out_gate;
  	}
-@@ -3414,13 +7209,16 @@
+@@ -3414,13 +7292,16 @@
  	eth->ppu_version_minor = version_minor;
  	WRITE_ONCE(eth->ppu_firmware_crc32, fw_crc);
  	WRITE_ONCE(eth->vid_key_active, vlan_offload);
@@ -8165,7 +8256,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	}
  
  out_gate:
-@@ -3441,10 +7239,18 @@
+@@ -3441,10 +7322,18 @@
  static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
  {
  	eth->ppu_mcode_prepared = false;
@@ -8184,7 +8275,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  }
  
  static const u32 zx279133_spa_tpid_values[] = {
-@@ -3606,7 +7412,9 @@
+@@ -3606,7 +7495,9 @@
  	eth->nppu_early_saved[0] = readl(eth->base + ZX279133_ISU_CFG);
  	eth->nppu_early_saved[1] = readl(eth->base + ZX279133_ISU_INIT_REQ);
  	eth->nppu_early_saved[2] = readl(eth->base + ZX279133_ISU_DWRR_WEIGHT);
@@ -8195,7 +8286,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	eth->nppu_early_saved[4] = readl(eth->base + ZX279133_ODMA_ISU_SP_EN);
  
  	ret = readl_poll_timeout_atomic(eth->base + ZX279133_ISU_INIT_REQ,
-@@ -3625,9 +7433,10 @@
+@@ -3625,9 +7516,10 @@
  	       eth->base + ZX279133_ISU_CFG);
  	writel(ZX279133_ISU_DWRR_WEIGHT_VALUE,
  	       eth->base + ZX279133_ISU_DWRR_WEIGHT);
@@ -8209,7 +8300,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	writel(eth->nppu_early_saved[4] | ZX279133_ODMA_ISU_SP_EN_BIT,
  	       eth->base + ZX279133_ODMA_ISU_SP_EN);
  	eth->nppu_early_prepared = true;
-@@ -3652,7 +7461,9 @@
+@@ -3652,7 +7544,9 @@
  	writel(eth->nppu_early_saved[1] & ~ZX279133_ISU_INIT_REQ_MASK,
  	       eth->base + ZX279133_ISU_INIT_REQ);
  	writel(eth->nppu_early_saved[2], eth->base + ZX279133_ISU_DWRR_WEIGHT);
@@ -8220,7 +8311,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	writel(eth->nppu_early_saved[4], eth->base + ZX279133_ODMA_ISU_SP_EN);
  	eth->nppu_early_prepared = false;
  }
-@@ -3666,10 +7477,11 @@
+@@ -3666,10 +7560,11 @@
  		~(ZX279133_SPA_IPV6_CRC_BIT | ZX279133_SPA_TCP_CTRL_MASK)) |
  	       ZX279133_SPA_TCP_CTRL_VALUE << 12,
  	       eth->base + ZX279133_SPA_IPV6_CRC_MODE);
@@ -8236,7 +8327,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	eth->nppu_late_prepared = true;
  }
  
-@@ -3679,7 +7491,9 @@
+@@ -3679,7 +7574,9 @@
  		return;
  
  	writel(eth->nppu_late_saved[0], eth->base + ZX279133_SPA_IPV6_CRC_MODE);
@@ -8247,7 +8338,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	eth->nppu_late_prepared = false;
  }
  
-@@ -3711,10 +7525,19 @@
+@@ -3711,10 +7608,19 @@
  
  static void zx279133_sipc_final_prepare(struct zx279133_eth *eth)
  {
@@ -8271,7 +8362,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	eth->sipc_final_prepared = true;
  }
  
-@@ -3744,6 +7567,11 @@
+@@ -3744,6 +7650,11 @@
  	if (ret) {
  		dev_err(eth->dev, "NP init: SE table descriptors failed: %d\n",
  			ret);
@@ -8283,7 +8374,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  		return ret;
  	}
  	dev_info(eth->dev, "NP init: SE table descriptors done\n");
-@@ -3816,6 +7644,11 @@
+@@ -3816,6 +7727,11 @@
  		goto err_route_off;
  	}
  	dev_info(eth->dev, "NP init: LAN port bring-up done\n");
@@ -8295,7 +8386,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  
  	return 0;
  
-@@ -3830,11 +7663,15 @@
+@@ -3830,11 +7746,15 @@
  	zx279133_spa_restore(eth);
  	zx279133_ppu_cluster_runtime_restore(eth);
  	zx279133_ppu_mcode_restore(eth);
@@ -8311,7 +8402,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	zx279133_sipc_final_restore(eth);
  	zx279133_sdet_restore(eth);
  	zx279133_nppu_late_restore(eth);
-@@ -3843,6 +7680,7 @@
+@@ -3843,6 +7763,7 @@
  	zx279133_spa_restore(eth);
  	zx279133_ppu_cluster_runtime_restore(eth);
  	zx279133_ppu_mcode_restore(eth);
@@ -8319,7 +8410,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  }
  
  /* Native control uses the same windows and serialization as the live driver.
-@@ -3877,24 +7715,25 @@
+@@ -3877,24 +7798,25 @@
  int zx279133_native_sdt128_io(struct zx279133_eth *eth, u32 sdt, u32 index,
  			      u32 *data, bool write)
  {

@@ -1512,7 +1512,7 @@
  	struct zx279133_eth *eth;
  	struct device *dev;
  	const struct zte_nppt_client_ops *ops;
-@@ -2804,6 +2807,383 @@
+@@ -2804,6 +2807,436 @@
  }
  EXPORT_SYMBOL_GPL(zte_nppt_native_invlan_set);
  
@@ -1585,6 +1585,51 @@
 +	return false;
 +}
 +
++static int zx279133_wan_resolve_hw_port(struct zx279133_eth *eth,
++					const char *raw_name, bool wan,
++					u8 *hw_port_out)
++{
++	struct net_device *ndev, *base_dev = NULL;
++	char name[IFNAMSIZ];
++	size_t nlen;
++	u8 hw_port = 0;
++	int ret;
++
++	nlen = strnlen(raw_name, IFNAMSIZ);
++	if (!nlen || nlen >= sizeof(name))
++		return -EINVAL;
++	memcpy(name, raw_name, nlen);
++	name[nlen] = '\0';
++
++	if (eth->has_pon_port) {
++		char pon_name[IFNAMSIZ];
++		struct net_device *pon;
++
++		rcu_read_lock();
++		pon = READ_ONCE(eth->pon_ndev);
++		strscpy(pon_name, pon ? pon->name : "pon", sizeof(pon_name));
++		rcu_read_unlock();
++
++		if (!strcmp(name, pon_name)) {
++			*hw_port_out = zx279133_pon_hw_port(eth);
++			return 0;
++		}
++	}
++	ndev = dev_get_by_name(&init_net, name);
++	if (!ndev)
++		return -ENODEV;
++	ret = zx279133_multi_dev_hw_port(eth, ndev, &hw_port, &base_dev);
++	if (!ret && wan && base_dev != READ_ONCE(eth->pon_ndev) &&
++	    (netif_is_bridge_port(ndev) ||
++	     (base_dev && netif_is_bridge_port(base_dev))))
++		ret = -EBUSY;
++	dev_put(ndev);
++	if (ret)
++		return ret == -EBUSY ? ret : -EINVAL;
++	*hw_port_out = hw_port;
++	return 0;
++}
++
 +static int zx279133_wan_set_single_dev(struct zx279133_eth *eth,
 +				       const char *raw_name, bool wan)
 +{
@@ -1594,37 +1639,25 @@
 +	u16 vid;
 +	int ret;
 +
++	if (eth->multi_port_mode) {
++		u8 hw_port = 0;
++
++		ret = zx279133_wan_resolve_hw_port(eth, raw_name, wan,
++						   &hw_port);
++		if (ret)
++			return ret;
++		return zx279133_multi_port_wan_set(eth, hw_port, wan);
++	}
++
 +	nlen = strnlen(raw_name, IFNAMSIZ);
 +	if (!nlen || nlen >= sizeof(name))
 +		return -EINVAL;
 +	memcpy(name, raw_name, nlen);
 +	name[nlen] = '\0';
 +
-+	if (eth->multi_port_mode && eth->has_pon_port) {
-+		struct net_device *pon = READ_ONCE(eth->pon_ndev);
-+		const char *pon_name = pon ? pon->name : "pon";
-+
-+		if (!strcmp(name, pon_name))
-+			return zx279133_multi_port_wan_set(
-+				eth, zx279133_pon_hw_port(eth), wan);
-+	}
 +	ndev = dev_get_by_name(&init_net, name);
 +	if (!ndev)
 +		return -ENODEV;
-+	if (eth->multi_port_mode) {
-+		struct net_device *base_dev = NULL;
-+		u8 hw_port = 0;
-+
-+		ret = zx279133_multi_dev_hw_port(eth, ndev, &hw_port, &base_dev);
-+		if (!ret && wan && base_dev != READ_ONCE(eth->pon_ndev) &&
-+		    (netif_is_bridge_port(ndev) ||
-+		     (base_dev && netif_is_bridge_port(base_dev))))
-+			ret = -EBUSY;
-+		dev_put(ndev);
-+		if (ret)
-+			return ret == -EBUSY ? ret : -EINVAL;
-+		return zx279133_multi_port_wan_set(eth, hw_port, wan);
-+	}
 +	ret = zx279133_flow_lan_vid(eth, ndev, &vid);
 +	if (!ret && wan && netif_is_bridge_port(ndev))
 +		ret = -EBUSY;
@@ -1650,9 +1683,9 @@
 +		up_read(&np->eth_lock);
 +		return -ENODEV;
 +	}
-+	/* Release np->access around port switching because multi/lan wan_set
-+	 * calls zx279133_nppt_topology_reset() which acquires np->access.
-+	 * Holding np->eth_lock prevents devm teardown from running while
++	/*
++	 * Release np->access around netdev lookup and port switching;
++	 * holding np->eth_lock prevents devm teardown from running while
 +	 * eth and its netdevs are accessed.
 +	 */
 +	mutex_unlock(&np->access);
@@ -1666,29 +1699,37 @@
 +		break;
 +	case ZTE_NPU_WAN_OP_SYNC:
 +		if (eth->multi_port_mode) {
-+			struct net_device *pon = READ_ONCE(eth->pon_ndev);
-+			const char *pon_name = pon ? pon->name : "pon";
++			unsigned long new_mask = 0;
++			int first_err = 0;
 +			unsigned int i;
 +
-+			if (eth->has_pon_port &&
-+			    !zx279133_wan_req_has_name(req, pon_name))
-+				(void)zx279133_multi_port_wan_set(
-+					eth, zx279133_pon_hw_port(eth), false);
-+			if (eth->ndev &&
-+			    !zx279133_wan_req_has_name(req, eth->ndev->name))
-+				(void)zx279133_multi_port_wan_set(
-+					eth, eth->primary_hw_port, false);
-+			for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
-+				struct net_device *pndev = eth->phys_ports[i].ndev;
++			for (i = 0; i < req->count; i++) {
++				u8 hw_port = 0;
++				int r;
 +
-+				if (pndev &&
-+				    !zx279133_wan_req_has_name(req, pndev->name))
-+					(void)zx279133_multi_port_wan_set(
-+						eth, eth->phys_ports[i].hw_port, false);
++				r = zx279133_wan_resolve_hw_port(
++					eth, req->ifnames[i], true, &hw_port);
++				if (r) {
++					if (!first_err)
++						first_err = r;
++					continue;
++				}
++				new_mask |= BIT(hw_port);
 +			}
-+			for (i = 0; i < req->count; i++)
-+				(void)zx279133_wan_set_single_dev(
-+					eth, req->ifnames[i], true);
++			/*
++			 * If every requested WAN port failed to resolve (e.g.
++			 * transient -EBUSY while leaving br-lan), abort before
++			 * clearing existing WAN roles so the dataplane is not
++			 * dropped to an empty wan_mask.
++			 */
++			if (req->count > 0 && !new_mask && first_err) {
++				ret = first_err;
++			} else {
++				ret = zx279133_multi_port_wan_sync_mask(
++					eth, new_mask);
++				if (!ret && first_err)
++					ret = first_err;
++			}
 +		} else {
 +			struct {
 +				char name[IFNAMSIZ];
@@ -1714,14 +1755,26 @@
 +
 +			for (i = 0; i < n; i++) {
 +				if (!zx279133_wan_req_has_name(req, dsa_ports[i].name))
-+					(void)zx279133_lan_vport_wan_set(
-+						eth, dsa_ports[i].vid, false);
++					continue;
++				if (dsa_ports[i].bridged) {
++					if (!ret)
++						ret = -EBUSY;
++					continue;
++				}
++				{
++					int r = zx279133_lan_vport_wan_set(
++						eth, dsa_ports[i].vid, true);
++					if (r && !ret)
++						ret = r;
++				}
 +			}
 +			for (i = 0; i < n; i++) {
-+				if (!dsa_ports[i].bridged &&
-+				    zx279133_wan_req_has_name(req, dsa_ports[i].name))
-+					(void)zx279133_lan_vport_wan_set(
-+						eth, dsa_ports[i].vid, true);
++				if (!zx279133_wan_req_has_name(req, dsa_ports[i].name)) {
++					int r = zx279133_lan_vport_wan_set(
++						eth, dsa_ports[i].vid, false);
++					if (r && !ret)
++						ret = r;
++				}
 +			}
 +		}
 +		break;
@@ -1896,7 +1949,7 @@
  static struct zx279133_eth *zx279133_wan_ports_eth(struct device *dev)
  {
  	struct zx279133_lan_service *service = dev_get_drvdata(dev);
-@@ -2960,6 +3340,7 @@
+@@ -2960,6 +3393,7 @@
  
  	/* Stop event producers before taking locks needed by the event worker. */
  	zx279133_hosts_quiesce(np->hosts);
@@ -1904,7 +1957,7 @@
  	mutex_lock(&zte_nppt_devices_lock);
  	list_del(&np->list);
  	mutex_lock(&np->access);
-@@ -2978,6 +3359,7 @@
+@@ -2978,6 +3412,7 @@
  	if (ret)
  		list_add_tail(&np->list, &zte_nppt_quarantined);
  	mutex_unlock(&zte_nppt_devices_lock);
@@ -1912,7 +1965,7 @@
  	synchronize_rcu();
  	if (!ret)
  		zte_nppt_put(np);
-@@ -2996,6 +3378,7 @@
+@@ -2996,6 +3431,7 @@
  	INIT_LIST_HEAD(&np->vlans);
  	mutex_init(&np->access);
  	init_rwsem(&np->driver_lock);
