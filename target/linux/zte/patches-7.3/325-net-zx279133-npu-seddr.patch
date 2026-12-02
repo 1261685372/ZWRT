@@ -150,7 +150,7 @@
 +#endif /* _ZX279133_SEDDR_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-seddr.c
-@@ -0,0 +1,649 @@
+@@ -0,0 +1,692 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 32 MiB SE-DDR (SMMU1 linear directory + SDT Type 2)
@@ -167,6 +167,7 @@
 +#include <linux/mm.h>
 +#include <linux/mutex.h>
 +#include <linux/netdevice.h>
++#include <linux/sched.h>
 +#include <linux/slab.h>
 +#include <linux/uaccess.h>
 +#include <linux/workqueue.h>
@@ -371,13 +372,30 @@
 +	struct zte_seddr_sqm_telemetry snap = {};
 +	struct zte_seddr_sqm_telemetry __iomem *out;
 +	u64 ul_bytes = 0, dl_bytes = 0;
++	bool hw_ready, sample_red, red_aborted = false;
++	bool has_pon, multi_port;
++	u8 pon_mode, primary_xmac;
 +	unsigned int p, q;
 +	u32 seq;
 +
 +	if (READ_ONCE(eth->se_ddr_stopping) || !READ_ONCE(eth->se_ddr_mem))
 +		return;
 +
-+	/* Use trylock to avoid ABBA deadlock with zx279133_seddr_restore()
++	/*
++	 * Snapshot netdev stats and prepare flags briefly under
++	 * eth->datapath_lock, then release it before the 168-queue indirect
++	 * RED poll so 1 Hz telemetry never blocks time-critical datapath_lock
++	 * holders such as zx279133_pon_work_fn() (XG-PON PLOAM/OMCI).
++	 *
++	 * Teardown safety without datapath_lock during RED sampling:
++	 *  - zx279133_seddr_restore() clears se_ddr_prepared and calls
++	 *    cancel_delayed_work_sync() before zx279133_tm_restore() and
++	 *    clk_bulk_disable_unprepare().
++	 *  - zx279133_seddr_cleanup_action() sets se_ddr_stopping and calls
++	 *    cancel_delayed_work_sync() before devm unmaps se_ddr_mem/base.
++	 *  - Each indirect RED read serializes on leaf lock eth->np_ind_lock.
++	 *
++	 * Use trylock to avoid ABBA deadlock with zx279133_seddr_restore()
 +	 * calling cancel_delayed_work_sync() under eth->datapath_lock.
 +	 */
 +	if (!mutex_trylock(&eth->datapath_lock)) {
@@ -418,18 +436,31 @@
 +			dl_bytes += zx279133_seddr_dev_tx_bytes(ndev);
 +	}
 +
-+	if (eth->hardware_prepared && eth->red_prepared &&
-+	    zx279133_qos_enabled()) {
++	out = eth->se_ddr_mem;
++	hw_ready = eth->hardware_prepared;
++	has_pon = eth->has_pon_port;
++	multi_port = eth->multi_port_mode;
++	primary_xmac = eth->primary_xmac_index;
++	pon_mode = READ_ONCE(eth->pon_mode);
++	sample_red = hw_ready && eth->red_prepared &&
++		     READ_ONCE(eth->se_ddr_prepared) && zx279133_qos_enabled();
++	mutex_unlock(&eth->datapath_lock);
++
++	if (sample_red) {
 +		u8 wan_ssch = 0xffU;
 +
-+		if (eth->has_pon_port) {
++		if (has_pon) {
 +			/* EPON uses LLID 0 (RED 0..7); GPON/XG-PON skips T-CONT 0 OMCI (1..15) */
-+			u8 mode = READ_ONCE(eth->pon_mode);
 +			unsigned int first_t =
-+				(mode == 0U || mode == 1U || mode == 4U) ? 0U : 1U;
++				(pon_mode == 0U || pon_mode == 1U || pon_mode == 4U) ? 0U : 1U;
 +			unsigned int t;
 +
 +			for (t = first_t; t <= 15; t++) {
++				if (READ_ONCE(eth->se_ddr_stopping) ||
++				    !READ_ONCE(eth->se_ddr_prepared)) {
++					red_aborted = true;
++					break;
++				}
 +				for (q = 0; q < 8; q++) {
 +					struct zte_nppt_red_usage_full u;
 +					u32 cur;
@@ -445,14 +476,20 @@
 +						snap.usch_q_blocks[q] =
 +							min_t(u32, cur, U16_MAX);
 +				}
++				cond_resched();
 +			}
 +		} else {
-+			wan_ssch = 4 + eth->primary_xmac_index;
++			wan_ssch = 4 + primary_xmac;
 +
 +			for (q = 0; q < 8; q++) {
 +				struct zte_nppt_red_usage_full u;
 +				u32 cur;
 +
++				if (READ_ONCE(eth->se_ddr_stopping) ||
++				    !READ_ONCE(eth->se_ddr_prepared)) {
++					red_aborted = true;
++					break;
++				}
 +				if (zx279133_native_red_usage_full_get(
 +					    eth, 320U + wan_ssch * 8U + q, &u))
 +					continue;
@@ -465,11 +502,16 @@
 +		}
 +
 +		/* Active LAN SSCH ports (0..5); strictly skip Port 8 (RED 384..391) */
-+		for (p = 0; p <= 5; p++) {
++		for (p = 0; !red_aborted && p <= 5; p++) {
 +			if (p == wan_ssch)
 +				continue;
-+			if (!eth->multi_port_mode && p != 4)
++			if (!multi_port && p != 4)
 +				continue;
++			if (READ_ONCE(eth->se_ddr_stopping) ||
++			    !READ_ONCE(eth->se_ddr_prepared)) {
++				red_aborted = true;
++				break;
++			}
 +			for (q = 0; q < 8; q++) {
 +				struct zte_nppt_red_usage_full u;
 +				u32 cur;
@@ -485,12 +527,16 @@
 +					snap.ssch_q_blocks[q] =
 +						min_t(u32, cur, U16_MAX);
 +			}
++			cond_resched();
 +		}
 +	}
 +
++	if (READ_ONCE(eth->se_ddr_stopping) || red_aborted)
++		return;
++
 +	snap.magic = ZTE_SEDDR_TELEMETRY_MAGIC;
 +	snap.version = ZTE_SEDDR_TELEMETRY_VERSION;
-+	snap.flags = eth->hardware_prepared ? 1U : 0U;
++	snap.flags = hw_ready ? 1U : 0U;
 +	snap.mono_ns = ktime_get_ns();
 +	snap.ul_tx_bytes = ul_bytes;
 +	snap.dl_tx_bytes = dl_bytes;
@@ -498,7 +544,6 @@
 +	snap.plcr_max_buckets = READ_ONCE(eth->ppu_sqm_ext_active) ? 2028U : 32U;
 +	snap.rx_sqm_port_hints = atomic64_read(&eth->rx_sqm_port_hints);
 +
-+	out = eth->se_ddr_mem;
 +	seq = eth->seddr_telemetry_seq + 1;
 +	writel(seq, &out->seq);
 +	wmb();
@@ -512,7 +557,6 @@
 +	eth->seddr_telemetry_seq = seq;
 +	writel(seq, &out->seq);
 +	wmb();
-+	mutex_unlock(&eth->datapath_lock);
 +
 +	if (!READ_ONCE(eth->se_ddr_stopping))
 +		queue_delayed_work(system_dfl_wq, &eth->seddr_telemetry_work,
@@ -536,7 +580,7 @@
 +	writel((eth->se_ddr_smmu1_saved & ~GENMASK(27, 0)) |
 +	       ((u32)(eth->se_ddr_size >> 4) & GENMASK(27, 0)),
 +	       eth->pps_base + ZX279133_SE_SMMU1_DIR_DEPTH);
-+	eth->se_ddr_prepared = true;
++	WRITE_ONCE(eth->se_ddr_prepared, true);
 +
 +	if (agclk & 0x7U)
 +		writel(agclk, eth->pps_base + ZX279133_PPU_AGCLK_CFG);
@@ -553,9 +597,10 @@
 +{
 +	u32 agclk;
 +
-+	if (!eth || !eth->se_ddr_prepared)
++	if (!eth || !READ_ONCE(eth->se_ddr_prepared))
 +		return;
 +
++	WRITE_ONCE(eth->se_ddr_prepared, false);
 +	cancel_delayed_work_sync(&eth->seddr_telemetry_work);
 +
 +	agclk = readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG);
@@ -565,8 +610,6 @@
 +	       eth->pps_base + ZX279133_SE_SMMU1_DIR_DEPTH);
 +	if (agclk & 0x7U)
 +		writel(agclk, eth->pps_base + ZX279133_PPU_AGCLK_CFG);
-+
-+	eth->se_ddr_prepared = false;
 +}
 +
 +static int zx279133_seddr_open(struct inode *inode, struct file *file)
@@ -587,7 +630,7 @@
 +static u32 zx279133_seddr_info_flags(const struct zx279133_eth *eth)
 +{
 +	u64 mask = READ_ONCE(eth->seddr_active_sdt_mask);
-+	u32 flags = eth->se_ddr_prepared ? ZTE_SEDDR_INFO_FLAG_PREPARED : 0U;
++	u32 flags = READ_ONCE(eth->se_ddr_prepared) ? ZTE_SEDDR_INFO_FLAG_PREPARED : 0U;
 +
 +	if (mask & BIT_ULL(ZTE_SEDDR_SDT_FLOW_QOS))
 +		flags |= ZTE_SEDDR_INFO_FLAG_SDT_FLOW_QOS;
