@@ -1632,14 +1632,14 @@ Subject: [PATCH] net: zte: add ZX279133 flowtable offload frontend (VLAN, PPPoE,
 +		NL_SET_ERR_MSG_MOD(f->common.extack, "missing redirect or Ethernet rewrite");
 +		return -EOPNOTSUPP;
 +	}
-+	{
++	if (f->mtu) {
++		spec->egress_mtu = clamp_t(u32, f->mtu, 576U, 1996U);
++	} else {
 +		u32 dev_mtu = READ_ONCE(odev->mtu);
 +		u32 encap_hlen = (*pppoe_sid ? PPPOE_SES_HLEN : 0U) +
 +				 (spec->tun_4in6 == ZX279133_WANID_4IN6_ENCAP ?
 +				  sizeof(struct ipv6hdr) : 0U);
-+		u32 l3_mtu = dev_mtu > encap_hlen ?
-+			     dev_mtu - encap_hlen : ETH_MIN_MTU;
-+
++		u32 l3_mtu = dev_mtu > encap_hlen ? dev_mtu - encap_hlen : ETH_MIN_MTU;
 +		spec->egress_mtu = clamp_t(u32, l3_mtu, 576U, 1996U);
 +	}
 +	/*
@@ -2219,8 +2219,8 @@ Subject: [PATCH] net: zte: add ZX279133 flowtable offload frontend (VLAN, PPPoE,
 +		}
 +	}
 +	ether_addr_copy(profile.mac, spec.data.eth.h_source);
-+	if (entry->upstream)
-+		profile.mtu = spec.egress_mtu;
++	/* Enforce L3 egress MTU on both upstream (0..15) and downstream (16..31). */
++	profile.mtu = spec.egress_mtu;
 +	profile.nat_users = spec.nat_users;
 +	if (spec.nat_users & ZX279133_WANID_USER_SNAT)
 +		profile.sip = be32_to_cpu(spec.xlate.src_addr);

@@ -1590,7 +1590,15 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  
  	other_tuple = &flow->tuplehash[!dir].tuple;
  	if (other_tuple->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT)
-@@ -1543,10 +1579,30 @@
+@@ -979,6 +1015,7 @@
+ 	cls_flow->common.extack = extack;
+ 	cls_flow->command = cmd;
+ 	cls_flow->cookie = (unsigned long)tuple;
++	cls_flow->mtu = tuple ? tuple->mtu : 0;
+ }
+ 
+ static bool nf_flow_hw_dir_due(const struct nf_flow_hw_dir *hw)
+@@ -1543,10 +1580,30 @@
  	return offload;
  }
  
@@ -1623,7 +1631,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  		return true;
  
  	return false;
-@@ -1654,6 +1710,24 @@
+@@ -1654,6 +1711,24 @@
  	flow_offload_queue_work(offload);
  }
  
@@ -1648,7 +1656,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
  bool nf_flow_offload_stats_aggregate(struct nf_flowtable *table)
  {
-@@ -1679,17 +1753,6 @@
+@@ -1679,17 +1754,6 @@
  	}
  	up_read(&table->flow_block_lock);
  	return found && supported;
@@ -1793,3 +1801,13 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  
  	return NOTIFY_DONE;
  }
+--- a/include/net/flow_offload.h
++++ b/include/net/flow_offload.h
+@@ -717,6 +717,7 @@
+ 	struct flow_rule *rule;
+ 	struct flow_stats stats;
+ 	u32 classid;
++	u16 mtu;
+ };
+ 
+ enum offload_act_command  {

@@ -3249,7 +3249,7 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +	 * in reverse order from WDATA.  global_mf_cnt is the low nibble of
 +	 * data[0].
 +	 */
-+	u32 data[4] = { 0x04500600, 0x01f30036, 0, 0x40904400 };
++	u32 data[4] = { 0x04500600, 0x01f30036, 0, 0x40905400 };
 +	u32 reg;
 +	int ret, i;
 +
