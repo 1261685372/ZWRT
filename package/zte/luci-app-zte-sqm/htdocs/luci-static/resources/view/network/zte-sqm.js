@@ -43,6 +43,25 @@ var WEIGHT_PRESETS = [
 	{ id: 'equal',   label: '八队列均分',   weights: [16384,  16384, 16384, 16384, 16384, 16384, 16384, 16384] }
 ];
 
+function matchWeightPreset(weightsArr, ignoreQ0) {
+	if (!Array.isArray(weightsArr) || weightsArr.length < 8)
+		return null;
+	var startIdx = ignoreQ0 ? 1 : 0;
+	for (var i = 0; i < WEIGHT_PRESETS.length; i++) {
+		var pr = WEIGHT_PRESETS[i];
+		var ok = true;
+		for (var q = startIdx; q < 8; q++) {
+			if (Number(weightsArr[q]) !== Number(pr.weights[q])) {
+				ok = false;
+				break;
+			}
+		}
+		if (ok)
+			return pr.id;
+	}
+	return null;
+}
+
 var WEEKDAY_ITEMS = [
 	{ bit: 1, val: '1', label: '周一' },
 	{ bit: 2, val: '2', label: '周二' },
@@ -849,8 +868,15 @@ return view.extend({
 		qs.forEach(function(q) { totalBytes += Number(q.bytes) || 0; });
 
 		var weightsStr = uci.get('sqm-npu', 'wan', 'wan_weights') || '245760 65536 65536 16384 16384 16384 4096 1536';
-		var curWeights = self.weightDraft || weightsStr.trim().split(/\s+/).map(function(x) { return parseInt(x, 10) || 16384; });
-		while (curWeights.length < 8) curWeights.push(16384);
+		var uciWeights = weightsStr.trim().split(/\s+/).map(function(x) { return parseInt(x, 10) || 16384; });
+		while (uciWeights.length < 8) uciWeights.push(16384);
+		var curWeights = [];
+		for (var wi = 0; wi < 8; wi++) {
+			var draftW = self.weightDraft ? parseInt(self.weightDraft[wi], 10) : 0;
+			var liveW = (qs[wi] && Number(qs[wi].weight) > 0) ? Number(qs[wi].weight) : 0;
+			curWeights.push(draftW > 0 ? draftW : (liveW > 0 ? liveW : uciWeights[wi]));
+		}
+		var activePresetId = matchWeightPreset(curWeights, Boolean(cfg.strict_q0));
 
 		var appHits = Array.isArray(st.app_hits) ? st.app_hits : [];
 		var btHits = (Number(cnt.dpi_bt_handshake) || 0) + (Number(cnt.dpi_bt_dht) || 0) +
@@ -893,15 +919,20 @@ return view.extend({
 				E('div', { 'class': 'zsqm-sec-hd' }, [
 					E('div', { 'class': 'zsqm-sec-title' }, 'Q0–Q7 硬件队列实时负载与无损权重热调'),
 					E('div', { 'class': 'zsqm-btn-row' }, WEIGHT_PRESETS.map(function(pr) {
+						var isActive = (activePresetId === pr.id);
 						return E('button', {
-							'class': 'cbi-button zsqm-btn-sm',
+							'type': 'button',
+							'class': 'cbi-button zsqm-btn-sm' + (isActive ? ' cbi-button-action' : ''),
+							'aria-pressed': isActive ? 'true' : 'false',
 							'click': function() {
 								self.weightDraft = pr.weights.slice();
+								self.refreshActiveView(true);
 								return self.applyWeightsHot(self.weightDraft);
 							}
 						}, pr.label);
 					}).concat([
 						E('button', {
+							'type': 'button',
 							'class': 'cbi-button cbi-button-reset zsqm-btn-sm',
 							'click': function() {
 								return self.runCtlAndRefresh(['reset-stats'], _('SQM telemetry counters reset.'));
@@ -930,7 +961,7 @@ return view.extend({
 						E('div', { 'style': 'text-align:right;font-variant-numeric:tabular-nums;' },
 							fmtBytes(b) + ' (' + (Number(pct) || 0).toFixed(0) + '%)'),
 						E('div', { 'class': 'zsqm-muted', 'style': 'text-align:right;font-size:11.5px;' },
-							isSp ? 'SP 绝对优先' : ('量子 ' + (qd.weight || curWeights[idx] || 16384)))
+							isSp ? 'SP 绝对优先' : ('量子 ' + (curWeights[idx] || 16384)))
 					]);
 				}))
 			]),
@@ -3074,7 +3105,9 @@ return view.extend({
 
 	applyWeightsHot: function(weightsArr) {
 		var self = this;
-		var joined = weightsArr.map(function(w) { return String(parseInt(w, 10) || 16384); }).join(' ');
+		var draft = weightsArr.map(function(w) { return parseInt(w, 10) || 16384; });
+		var joined = draft.map(String).join(' ');
+		self.weightDraft = draft;
 		self.syncFormMapField('wan_weights', joined, false, true);
 		var strictEl = (typeof document !== 'undefined')
 			? (document.getElementById('widget.cbid.sqm-npu.wan.strict_q0') ||
@@ -3083,13 +3116,20 @@ return view.extend({
 		var strict = strictEl
 			? (strictEl.checked ? '1' : '0')
 			: (uci.get('sqm-npu', 'wan', 'strict_q0') === '1' ? '1' : '0');
-		self.weightDraft = null;
 		return self.runCtlAndRefresh(
 			['set-weights'].concat(joined.split(' ')).concat([strict]),
 			_('Updated NPU Q0–Q7 scheduler weights without flushing hardware flows.')
 		).then(function() {
 			uci.unload('sqm-npu');
 			return uci.load('sqm-npu');
+		}).then(function() {
+			if (self.weightDraft === draft)
+				self.weightDraft = null;
+			self.refreshActiveView(true);
+		}, function() {
+			if (self.weightDraft === draft)
+				self.weightDraft = null;
+			self.refreshActiveView(true);
 		});
 	},
 

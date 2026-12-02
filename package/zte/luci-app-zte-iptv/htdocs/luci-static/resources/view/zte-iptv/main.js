@@ -8,7 +8,7 @@
 'require uci';
 'require form';
 
-var CSS_ID = 'zte-iptv-css-v2';
+var CSS_ID = 'zte-iptv-css-v3';
 
 function ensureStylesheet() {
 	if (typeof document === 'undefined' || document.getElementById(CSS_ID))
@@ -16,7 +16,7 @@ function ensureStylesheet() {
 	var link = document.createElement('link');
 	link.id = CSS_ID;
 	link.rel = 'stylesheet';
-	link.href = L.resource('zte-iptv/zte-iptv.css');
+	link.href = L.resource('zte-iptv/zte-iptv.css') + '?v=7';
 	document.head.appendChild(link);
 }
 
@@ -609,10 +609,19 @@ return view.extend({
 		];
 
 		return E('div', { 'class': 'ziptv-nav-grid' }, cards.map(function(c) {
-			return E('button', {
-				'type': 'button',
-				'class': 'ziptv-nav-card' + (self.activeTab === c.id ? ' is-active' : ''),
-				'click': function() { self.switchTab(c.id); }
+			var isActive = (self.activeTab === c.id);
+			return E('div', {
+				'role': 'button',
+				'tabindex': '0',
+				'aria-pressed': isActive ? 'true' : 'false',
+				'class': 'ziptv-nav-card' + (isActive ? ' is-active' : ''),
+				'click': function() { self.switchTab(c.id); },
+				'keydown': function(ev) {
+					if (ev.key === 'Enter' || ev.key === ' ') {
+						ev.preventDefault();
+						self.switchTab(c.id);
+					}
+				}
 			}, [
 				E('div', { 'class': 'ziptv-nav-top' }, [
 					E('span', { 'class': 'ziptv-nav-title' }, [
@@ -821,7 +830,7 @@ return view.extend({
 		return E('div', { 'class': 'ziptv-status-card' }, [
 			E('div', { 'class': 'ziptv-header' }, [
 				E('div', { 'class': 'ziptv-title-row' }, [
-					E('h3', { 'class': 'ziptv-title' }, _('专网桥连实时状态'))
+					E('div', { 'class': 'ziptv-title' }, _('专网桥连实时状态'))
 				]),
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, headerBtns)
 			]),
@@ -880,7 +889,7 @@ return view.extend({
 		return E('div', { 'class': 'ziptv-status-card' }, [
 			E('div', { 'class': 'ziptv-header' }, [
 				E('div', { 'class': 'ziptv-title-row' }, [
-					E('h3', { 'class': 'ziptv-title' }, _('组播代理实时状态 (zte-iptv-omcproxy · 纯 fw4 引擎)')),
+					E('div', { 'class': 'ziptv-title' }, _('组播代理实时状态 (zte-iptv-omcproxy · 纯 fw4 引擎)')),
 					E('span', {
 						'class': 'ziptv-pill ' + (omc.running ? 'ziptv-pill-ok' : (omc.enabled ? 'ziptv-pill-warn' : 'ziptv-pill-muted'))
 					}, omc.running ? _('运行中 · PID ') + (d.pid || '-') : (omc.enabled ? _('待专网就绪') : _('未启用')))
@@ -961,7 +970,7 @@ return view.extend({
 		return E('div', { 'class': 'ziptv-status-card' }, [
 			E('div', { 'class': 'ziptv-header' }, [
 				E('div', { 'class': 'ziptv-title-row' }, [
-					E('h3', { 'class': 'ziptv-title' }, _('单播转换实时状态 (zte-iptv-msd · MSD 环形缓冲 + FCC + RTSP)')),
+					E('div', { 'class': 'ziptv-title' }, _('单播转换实时状态 (zte-iptv-msd · MSD 环形缓冲 + FCC + RTSP)')),
 					E('span', {
 						'class': 'ziptv-pill ' + (msd.running ? 'ziptv-pill-ok' : (msd.enabled ? 'ziptv-pill-warn' : 'ziptv-pill-muted'))
 					}, msd.running ? (_('运行中 · :%d').format(msd.port || 4022)) : (msd.enabled ? _('待专网就绪') : _('未启用')))
@@ -1126,7 +1135,7 @@ return view.extend({
 		return E('div', { 'class': 'ziptv-m3u-box' }, [
 			E('div', { 'class': 'ziptv-header', 'style': 'margin-bottom:2px;' }, [
 				E('div', { 'class': 'ziptv-title-row' }, [
-					E('h3', { 'class': 'ziptv-title' }, _('内置 M3U / TXT 组播源一键转 HTTP 导出工具')),
+					E('div', { 'class': 'ziptv-title' }, _('内置 M3U / TXT 组播源一键转 HTTP 导出工具')),
 					statSpan
 				]),
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;' }, [
@@ -1890,9 +1899,9 @@ return view.extend({
 			}, 3);
 
 			return E('div', { 'class': 'ziptv-wrap' }, [
-				E('div', { 'style': 'display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;' }, [
-					E('h2', { 'style': 'margin:0;' }, _('IPTV 专网中心')),
-					E('small', { 'style': 'opacity:0.75;' }, _('点击下方三张功能卡片切换「专网桥连」、「纯 fw4 组播代理」与「MSD+FCC 单播转换」'))
+				E('div', { 'class': 'ziptv-hero' }, [
+					E('div', { 'class': 'ziptv-hero-title' }, _('IPTV 专网中心')),
+					E('div', { 'class': 'ziptv-hero-sub' }, _('点击下方三张功能卡片切换「专网桥连」、「纯 fw4 组播代理」与「MSD+FCC 单播转换」'))
 				]),
 				self.navEl,
 				bridgePanel,
