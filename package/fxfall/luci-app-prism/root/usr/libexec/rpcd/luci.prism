@@ -41,10 +41,12 @@ safe_profile_path() {
 file_size_bytes() {
 	local f="${1:-}" sz=""
 	[ -f "$f" ] || { printf '0\n'; return 0; }
-	sz="$(stat -L -c %s "$f" 2>/dev/null || true)"
+	if command -v stat >/dev/null 2>&1; then
+		sz="$(stat -L -c %s -- "$f" 2>/dev/null || true)"
+	fi
 	case "$sz" in
 		''|*[!0-9]*)
-			sz="$(ls -Ln "$f" 2>/dev/null | awk '{print $5; exit}' || true)"
+			sz="$(LC_ALL=C ls -Lln -- "$f" 2>/dev/null | awk 'NR == 1 { print $5; exit }' || true)"
 			;;
 	esac
 	case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
@@ -135,7 +137,7 @@ case "$1" in
 					printf '{"ok":false,"error":"invalid profile path"}\n'
 					exit 0
 				fi
-				"$CTL" prepare >/dev/null 2>&1 || true
+				[ -s "$target" ] || "$CTL" prepare >/dev/null 2>&1 || true
 				sz="$(file_size_bytes "$target")"
 				if [ "${sz:-0}" -gt 98304 ]; then
 					json_init

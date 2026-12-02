@@ -1,6 +1,6 @@
 {
 	"admin/services/prism": {
-		"title": "Prism 棱镜分流",
+		"title": "Prism",
 		"order": 58,
 		"action": {
 			"type": "view",

@@ -69,20 +69,28 @@ is_tcp_port_listening() {
 file_size_bytes() {
 	local f="${1:-}" sz=""
 	[ -f "$f" ] || { printf '0\n'; return 0; }
-	sz="$(stat -L -c %s "$f" 2>/dev/null || true)"
+	if command -v stat >/dev/null 2>&1; then
+		sz="$(stat -L -c %s -- "$f" 2>/dev/null || true)"
+	fi
 	case "$sz" in
 		''|*[!0-9]*)
-			sz="$(ls -Ln "$f" 2>/dev/null | awk '{print $5; exit}' || true)"
+			sz="$(LC_ALL=C ls -Lln -- "$f" 2>/dev/null | awk 'NR == 1 { print $5; exit }' || true)"
 			;;
 	esac
 	case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
 	printf '%s\n' "$sz"
 }
 
+nft_table_exists() {
+	local tbl="${1:-}"
+	[ -n "$tbl" ] || return 1
+	nft list tables inet 2>/dev/null | grep -qx "table inet $tbl"
+}
+
 probe_core_version() {
 	local bin="$1" out line sig cache_file="$RUNTIME_DIR/core_version.cache" cached_sig cached_ver
 	[ -n "$bin" ] && [ -x "$bin" ] || return 1
-	sig="${bin}|$(ls -l "$bin" 2>/dev/null | awk '{print $5":"$6":"$7":"$8}' || true)"
+	sig="${bin}|$(LC_ALL=C ls -Lln -- "$bin" 2>/dev/null | awk 'NR == 1 { print $5":"$6":"$7":"$8; exit }' || true)"
 	if [ -s "$cache_file" ]; then
 		cached_sig="$(sed -n '1p' "$cache_file" 2>/dev/null || true)"
 		cached_ver="$(sed -n '2p' "$cache_file" 2>/dev/null || true)"
@@ -201,6 +209,7 @@ load_uci_cfg() {
 	config_get CFG_BYPASS_CN config bypass_cn "1"
 	config_get CFG_BYPASS_QUIC config bypass_quic "0"
 	config_get CFG_CHN_URL config chnroute_url "https://proxy.seckv.com/https://raw.githubusercontent.com/mayaxcn/china-ip-list/master/chnroute.txt"
+	UCI_CFG_LOADED=1
 }
 
 safe_core_target_path() {
@@ -229,7 +238,7 @@ safe_profile_target_path() {
 }
 
 resolve_core_bin() {
-	load_uci_cfg
+	[ "${UCI_CFG_LOADED:-0}" = "1" ] || load_uci_cfg
 	local c
 	for c in "$CFG_CORE_PATH" "/etc/prism/core/mihomo" "/usr/bin/mihomo" "/usr/sbin/mihomo"; do
 		if [ -n "$c" ] && [ -x "$c" ]; then
@@ -721,7 +730,7 @@ resolve_lan_devs() {
 }
 
 check_flowproxy_conflict() {
-	if nft list table inet flowproxy >/dev/null 2>&1; then
+	if nft_table_exists flowproxy; then
 		log_msg "error: conflict with active nftables table 'inet flowproxy'; refusing to hijack DNS/53"
 		return 1
 	fi
@@ -2262,8 +2271,8 @@ cmd_diag() {
 	printf '\n--- IP Rules (table %s) ---\n' "$RT_TABLE"
 	ip rule list 2>&1 | grep -E "lookup $RT_TABLE|pref $RT_PREF" || echo '(none)'
 	printf '\n--- nftables table inet prism ---\n'
-	if nft list table inet prism >/dev/null 2>&1; then
-		nft list chains inet prism 2>&1 | head -n 40
+	if nft_table_exists prism; then
+		nft -t list table inet prism 2>&1 | head -n 40
 	else
 		echo '(table inet prism not loaded)'
 	fi
@@ -2329,7 +2338,7 @@ cmd_status() {
 		geodata_bytes=$((geodata_bytes + $(file_size_bytes "$gf")))
 	done
 
-	nft list table inet prism >/dev/null 2>&1 && nft_active=1
+	nft_table_exists prism && nft_active=1
 
 	json_init
 	json_add_boolean enabled "$( [ "$CFG_ENABLED" = "1" ] && echo 1 || echo 0 )"

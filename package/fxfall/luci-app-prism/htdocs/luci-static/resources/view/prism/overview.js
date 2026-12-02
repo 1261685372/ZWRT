@@ -279,27 +279,24 @@ function renderStatusPanel(st) {
 return view.extend({
 	load: function() {
 		return uci.load('prism').then(function() {
-			var activePath = uci.get('prism', 'config', 'active_profile') || '/etc/prism/profiles/default.yaml';
-			return Promise.all([
-				callStatus().catch(function() { return {}; }),
-				loadProfileText(activePath),
-				callLogs(120).catch(function() { return { logs: '' }; }),
-				callDiag().catch(function() { return { diag: '' }; })
-			]);
+			return callStatus().catch(function() { return {}; });
 		});
 	},
 
-	render: function(data) {
-		var latestSt = data[0] || {};
-		var profData = data[1] || {};
-		var logData = data[2] || {};
-		var diagData = data[3] || {};
+	render: function(latestSt) {
+		latestSt = latestSt || {};
+		var activePath = uci.get('prism', 'config', 'active_profile') || '/etc/prism/profiles/default.yaml';
 
 		var statusHost = E('div', {}, [ renderStatusPanel(latestSt) ]);
 		var coreInfoBoxEl = null;
 		var geodataInfoBoxEl = null;
 		var dashBtnEl = null;
+		var profileTaEl = null;
+		var profileDirty = false;
 		var logPreEl = null;
+		var logsLoadedManually = false;
+		var diagPreEl = null;
+		var diagLoadedManually = false;
 		var autoLogRefresh = false;
 		var pollInFlight = false;
 
@@ -421,7 +418,7 @@ return view.extend({
 			dashBtnEl
 		]);
 
-		var m = new form.Map('prism', _('Prism 棱镜透明分流'),
+		var m = new form.Map('prism', _('Prism'),
 			_('纯 JS + FW4 (nftables) 轻量级透明代理服务：支持核心配置复写、中国大陆流量零损耗直进 NPU 硬件快转表、端口/局域网设备绕过 TUN、32 MiB 预留物理内存持久化及 SEC 硬件密码引擎直连。'));
 
 		var s = m.section(form.NamedSection, 'config', 'main');
@@ -437,7 +434,7 @@ return view.extend({
 
 		/* --- Tab 1: Basic & Hardware Offload --- */
 		var o;
-		o = s.taboption('basic', form.Flag, 'enabled', _('启用 Prism 透明分流'),
+		o = s.taboption('basic', form.Flag, 'enabled', _('启用 Prism'),
 			_('开启后由 procd 守护 Mihomo 核心，并通过独立 inet prism 表与策略路由 2022 接管非直连流量。'));
 		o.rmempty = false;
 
@@ -447,7 +444,7 @@ return view.extend({
 		o.value('direct', _('全局直连 (Direct)'));
 		o.default = 'rule';
 
-		o = s.taboption('basic', form.Flag, 'ipv6', _('启用 IPv6 透明分流与双栈加速'),
+		o = s.taboption('basic', form.Flag, 'ipv6', _('启用 IPv6 双栈加速'),
 			_('开启后同步注入 IPv6 Fake-IP (fc00::/18) 硬件位树与中国大陆 IPv6 聚合直连集。'));
 		o.default = '1';
 
@@ -610,9 +607,12 @@ return view.extend({
 						}
 						var targetPath = getActiveProfileInputVal();
 						return loadProfileText(targetPath).then(function(p) {
-							var ta = document.getElementById('prism-yaml-editor');
-							if (ta && p && p.content != null)
+							var ta = profileTaEl || document.getElementById('prism-yaml-editor');
+							if (ta && p && p.content != null) {
+								profileDirty = true;
 								ta.value = p.content;
+								ta.placeholder = '';
+							}
 							ui.addNotification(null, E('p', _('订阅已更新并同步至预留内存保险箱（') + formatBytes(res.bytes || 0) + _('）。')), 'info');
 							return refreshStatusNow();
 						});
@@ -638,9 +638,12 @@ return view.extend({
 							return;
 						}
 						return loadProfileText(targetPath).then(function(p) {
-							var ta = document.getElementById('prism-yaml-editor');
-							if (ta && p && p.content != null)
+							var ta = profileTaEl || document.getElementById('prism-yaml-editor');
+							if (ta && p && p.content != null) {
+								profileDirty = true;
 								ta.value = p.content;
+								ta.placeholder = '';
+							}
 							ui.addNotification(null, E('p', _('本地 YAML 配置已导入至 ') + res.path + (res.reloaded ? _('，并已热重载生效。') : _('。'))), 'info');
 							return refreshStatusNow();
 						});
@@ -662,8 +665,11 @@ return view.extend({
 				'id': 'prism-yaml-editor',
 				'class': 'cbi-input-textarea',
 				'style': 'width:100%;min-height:300px;font-family:monospace;font-size:12px;',
-				'spellcheck': 'false'
-			}, profData.content || '');
+				'spellcheck': 'false',
+				'placeholder': _('正在加载配置文件...'),
+				'input': function() { profileDirty = true; }
+			}, '');
+			profileTaEl = ta;
 
 			var doSaveYaml = function(reloadAfter) {
 				var path = getActiveProfileInputVal();
@@ -735,7 +741,7 @@ return view.extend({
 		o.cfgvalue = function() {
 			var pre = E('pre', {
 				'style': 'max-height:380px;overflow:auto;background:#111827;color:#e5e7eb;padding:10px;border-radius:6px;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-all;'
-			}, logData.logs || _('暂无日志'));
+			}, _('正在加载运行日志...'));
 			logPreEl = pre;
 
 			var autoCb = E('input', {
@@ -749,6 +755,7 @@ return view.extend({
 				'class': 'btn cbi-button cbi-button-action',
 				'click': function(ev) {
 					ev.preventDefault();
+					logsLoadedManually = true;
 					callLogs(200).then(function(r) {
 						pre.textContent = (r && r.logs) || _('暂无日志');
 						pre.scrollTop = pre.scrollHeight;
@@ -760,6 +767,7 @@ return view.extend({
 				'class': 'btn cbi-button cbi-button-reset',
 				'click': function(ev) {
 					ev.preventDefault();
+					logsLoadedManually = true;
 					callAction('clear_logs').then(function() {
 						pre.textContent = _('日志已清空（系统 syslog 历史可通过刷新查看）');
 						return refreshStatusNow();
@@ -781,13 +789,15 @@ return view.extend({
 		o.cfgvalue = function() {
 			var diagPre = E('pre', {
 				'style': 'max-height:340px;overflow:auto;background:#0f172a;color:#cbd5e1;padding:10px;border-radius:6px;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-all;'
-			}, diagData.diag || _('点击下方按钮拉取诊断快照'));
+			}, _('正在加载诊断快照...'));
+			diagPreEl = diagPre;
 
 			var btnDiag = E('button', {
 				'class': 'btn cbi-button cbi-button-neutral',
 				'style': 'margin-bottom:8px;',
 				'click': function(ev) {
 					ev.preventDefault();
+					diagLoadedManually = true;
 					diagPre.textContent = _('正在采集诊断信息...');
 					callDiag().then(function(r) {
 						diagPre.textContent = (r && r.diag) || _('采集失败');
@@ -1061,6 +1071,29 @@ return view.extend({
 		};
 
 		return m.render().then(function(formEl) {
+			loadProfileText(activePath).then(function(p) {
+				if (profileTaEl && !profileDirty) {
+					profileTaEl.value = (p && p.content) || '';
+					profileTaEl.placeholder = '';
+				}
+			}).catch(function() {
+				if (profileTaEl && !profileDirty)
+					profileTaEl.placeholder = '';
+			});
+			callLogs(120).then(function(r) {
+				if (logPreEl && !logsLoadedManually)
+					logPreEl.textContent = (r && r.logs) || _('暂无日志');
+			}).catch(function() {
+				if (logPreEl && !logsLoadedManually)
+					logPreEl.textContent = _('暂无日志');
+			});
+			callDiag().then(function(r) {
+				if (diagPreEl && !diagLoadedManually)
+					diagPreEl.textContent = (r && r.diag) || _('点击上方按钮拉取诊断快照');
+			}).catch(function() {
+				if (diagPreEl && !diagLoadedManually)
+					diagPreEl.textContent = _('点击上方按钮拉取诊断快照');
+			});
 			return E('div', {}, [ statusHost, actionToolbar, formEl ]);
 		});
 	}
