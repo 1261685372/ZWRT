@@ -83,16 +83,16 @@ function serializeBindReq(params) {
 	return lines.join('\n') + '\n';
 }
 
-function fetchBindContext(fallback) {
-	if (arguments.length >= 1)
-		return execMgrJson('bind-context', fallback);
-	return execMgrJson('bind-context', {
+function defaultBindContext() {
+	return {
 		ok: false,
 		pon_dev: 'pon',
 		iptv_installed: false,
-		dsa_reserved_vids: [],
+		dsa_reserved_vids: [59, 60, 61, 62],
 		max_l2_bridges: 4,
 		br_lan_section: '',
+		br_lan_name: 'br-lan',
+		br_lan_vlan_filtering: false,
 		br_lan_ports: [],
 		pulled_ports: [],
 		managed_bridges: [],
@@ -113,8 +113,19 @@ function fetchBindContext(fallback) {
 			wan_dev: '',
 			vlan_id: '',
 			mcast_vlan: '',
-			br_iptv_ports: []
+			br_iptv_ports: [],
+			active_pon_devs: []
 		}
+	};
+}
+
+function fetchBindContext(fallback) {
+	if (arguments.length >= 1)
+		return execMgrJson('bind-context', fallback);
+	return execMgrJson('bind-context').then(function(res) {
+		if (!res || !res.ok)
+			throw new Error((res && res.error) || _('Failed to load PON binding context'));
+		return res;
 	});
 }
 
@@ -346,6 +357,7 @@ return baseclass.extend({
 	parseJsonSafe: parseJsonSafe,
 	execMgr: execMgr,
 	execMgrJson: execMgrJson,
+	defaultBindContext: defaultBindContext,
 	fetchBindContext: fetchBindContext,
 	execBindAction: execBindAction,
 	bindWan: bindWan,

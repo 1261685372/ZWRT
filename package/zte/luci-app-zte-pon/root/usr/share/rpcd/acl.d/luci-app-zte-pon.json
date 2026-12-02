@@ -51,15 +51,15 @@
 				],
 				"/tmp/zte-pon-debug.tar.gz": [
 					"read",
-					"stat"
+					"list"
 				],
 				"/tmp/zte-pon-mtd-param.bin": [
 					"read",
-					"stat"
+					"list"
 				],
 				"/tmp/zte-pon-mtd-calib.bin": [
 					"read",
-					"stat"
+					"list"
 				]
 			}
 		},
@@ -76,8 +76,7 @@
 			},
 			"file": {
 				"/tmp/.zte-pon-bind.req": [
-					"write",
-					"remove"
+					"write"
 				],
 				"/usr/sbin/zte-pon-mgr bind-wan": [
 					"exec"
@@ -131,13 +130,13 @@
 					"exec"
 				],
 				"/tmp/zte-pon-debug.tar.gz": [
-					"remove"
+					"write"
 				],
 				"/tmp/zte-pon-mtd-param.bin": [
-					"remove"
+					"write"
 				],
 				"/tmp/zte-pon-mtd-calib.bin": [
-					"remove"
+					"write"
 				]
 			}
 		}

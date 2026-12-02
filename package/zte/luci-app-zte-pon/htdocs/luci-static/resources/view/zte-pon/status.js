@@ -184,6 +184,33 @@ function findManagedBridgesForVid(vid, isMc, ctx) {
 	});
 }
 
+function matchPonIptvVid(vid, role, isMc, ponDev, ctx) {
+	if (vid === null || vid === undefined || !ctx || !ctx.iptv || !ctx.iptv.installed)
+		return false;
+	var iptv = ctx.iptv;
+	var base = ponDev || ctx.pon_dev || 'pon';
+	var devName = base + '.' + vid;
+	var wanDev = String(iptv.wan_dev || '');
+	var wanOnPon = (wanDev === base || wanDev.indexOf(base + '.') === 0);
+	var activeDevs = Array.isArray(iptv.active_pon_devs) ? iptv.active_pon_devs : [];
+	var inActive = activeDevs.indexOf(devName) !== -1;
+
+	if (!wanOnPon && !inActive)
+		return false;
+
+	if (role === 'unicast') {
+		if (!isMc && String(iptv.vlan_id || '') === String(vid))
+			return true;
+		return !isMc && inActive && String(iptv.mcast_vlan || '') !== String(vid);
+	}
+	if (role === 'multicast') {
+		if (String(iptv.mcast_vlan || '') === String(vid))
+			return true;
+		return !!isMc && inActive && String(iptv.vlan_id || '') !== String(vid);
+	}
+	return false;
+}
+
 return view.extend({
 	statusData: null,
 	wanIfaces: null,
@@ -191,44 +218,55 @@ return view.extend({
 	loadError: null,
 	autoPoll: true,
 	busy: false,
+	refreshSeq: 0,
 	rootEl: null,
 
 	fetchAll: function() {
-		var self = this;
 		return Promise.all([
 			api.execMgrJson('status-json').then(function(st) {
-				self.loadError = null;
-				return st || {};
+				return { data: st || {}, error: null };
 			}).catch(function(err) {
-				self.loadError = err && err.message ? err.message : String(err);
-				return self.statusData || {};
+				return {
+					data: null,
+					error: err && err.message ? err.message : String(err)
+				};
 			}),
-			L.resolveDefault(callNetIfaces(), []),
+			L.resolveDefault(callNetIfaces(), null),
 			api.fetchBindContext().catch(function() {
-				return self.bindContext || {};
+				return null;
 			})
 		]);
 	},
 
 	load: function() {
+		var seq = ++this.refreshSeq;
 		api.ensureCss();
 		return Promise.all([
 			this.fetchAll(),
 			uci.load('pon').catch(function() { return null; })
-		]);
+		]).then(function(res) {
+			res.seq = seq;
+			return res;
+		});
 	},
 
 	runAction: function(cmd, label, confirmText) {
 		var self = this;
+		if (this.busy)
+			return Promise.resolve();
+
 		var execute = function() {
+			if (self.busy)
+				return Promise.resolve();
 			self.busy = true;
+			self.refreshSeq++;
 			return api.execMgr(cmd).then(function() {
+				self.busy = false;
 				api.notify('info', _('%s completed successfully.').format(label));
 				return self.refreshView();
-			}).catch(function(err) {
-				api.notify('error', _('%s failed: %s').format(label, err && err.message ? err.message : String(err)));
-			}).then(function() {
+			}, function(err) {
 				self.busy = false;
+				api.notify('error', _('%s failed: %s').format(label, err && err.message ? err.message : String(err)));
 			});
 		};
 
@@ -252,19 +290,23 @@ return view.extend({
 					}
 				}, label)
 			])
-		]);
+		], 'zpon-modal');
 	},
 
 	refreshView: function() {
 		var self = this;
 		if (!this.rootEl || this.busy)
 			return Promise.resolve();
+		var seq = ++this.refreshSeq;
 		return this.fetchAll().then(function(pair) {
-			self.statusData = pair[0] || {};
-			self.wanIfaces = Array.isArray(pair[1]) ? pair[1] : [];
-			self.bindContext = pair[2] || self.bindContext || {};
-			if (self.rootEl)
-				dom.content(self.rootEl, self.buildDashboard());
+			if (seq !== self.refreshSeq || !self.rootEl || self.busy)
+				return;
+			var stRes = pair[0] || { data: null, error: null };
+			self.loadError = stRes.error || null;
+			self.statusData = stRes.data || self.statusData || {};
+			self.wanIfaces = Array.isArray(pair[1]) ? pair[1] : (self.wanIfaces || []);
+			self.bindContext = pair[2] || self.bindContext || api.defaultBindContext();
+			dom.content(self.rootEl, self.buildDashboard());
 		});
 	},
 
@@ -489,7 +531,8 @@ return view.extend({
 
 	buildNetdevsCard: function(st) {
 		var nets = st.netdevs || {};
-		var baseName = (nets.pon && nets.pon.name) || uci.get('pon', 'main', 'device') || 'pon';
+		var ponDev = this.getPonBaseDev(st);
+		var baseName = (nets.pon && nets.pon.name) || ponDev;
 		var rows = [];
 
 		if (nets.pon && nets.pon.present)
@@ -520,10 +563,21 @@ return view.extend({
 		if (ctx.wan && ctx.wan.exists && ctx.wan.auto && ctx.wan.device) {
 			pushRole(ctx.wan.device, 'wan' + (ctx.wan.wan6_bound ? '+wan6' : ''));
 		}
-		if (ctx.iptv && ctx.iptv.vlan_id)
-			pushRole(baseName + '.' + ctx.iptv.vlan_id, 'zte_iptv.vlan_id');
-		if (ctx.iptv && ctx.iptv.mcast_vlan)
-			pushRole(baseName + '.' + ctx.iptv.mcast_vlan, 'zte_iptv.mcast_vlan');
+		if (ctx.iptv && ctx.iptv.installed) {
+			var iptvWan = String(ctx.iptv.wan_dev || '');
+			var iptvOnPon = (iptvWan === ponDev || iptvWan.indexOf(ponDev + '.') === 0);
+			var activeIptvDevs = Array.isArray(ctx.iptv.active_pon_devs) ? ctx.iptv.active_pon_devs : [];
+			var ucDev = ctx.iptv.vlan_id ? (ponDev + '.' + ctx.iptv.vlan_id) : '';
+			var mcDevCfg = ctx.iptv.mcast_vlan ? (ponDev + '.' + ctx.iptv.mcast_vlan) : '';
+			if (ucDev && (iptvOnPon || activeIptvDevs.indexOf(ucDev) !== -1))
+				pushRole(ucDev, 'zte_iptv.vlan_id');
+			if (mcDevCfg && (iptvOnPon || activeIptvDevs.indexOf(mcDevCfg) !== -1))
+				pushRole(mcDevCfg, 'zte_iptv.mcast_vlan');
+			activeIptvDevs.forEach(function(adev) {
+				if (adev && adev !== ucDev && adev !== mcDevCfg)
+					pushRole(adev, 'zte_iptv');
+			});
+		}
 		(ctx.managed_bridges || []).forEach(function(b) {
 			if (b.pon_dev)
 				pushRole(b.pon_dev, b.bridge);
@@ -581,10 +635,10 @@ return view.extend({
 
 	getFlowOccupancies: function(flow, spec, st) {
 		var ctx = this.bindContext || {};
+		var ponDev = this.getPonBaseDev(st);
 		var isMc = api.flagOn(flow.multicast);
 		var badges = [];
 		var wan = ctx.wan || {};
-		var iptv = ctx.iptv || {};
 
 		if (!isMc && wan.exists && wan.auto && wan.device === spec.dev) {
 			var protoText = String(wan.proto || 'dhcp').toUpperCase();
@@ -595,13 +649,13 @@ return view.extend({
 		}
 
 		if (spec.vid !== null) {
-			if (!isMc && String(iptv.vlan_id || '') === String(spec.vid)) {
+			if (matchPonIptvVid(spec.vid, 'unicast', isMc, ponDev, ctx)) {
 				badges.push({
 					tone: 'accent',
 					text: _('IPTV Service VLAN')
 				});
 			}
-			if (String(iptv.mcast_vlan || '') === String(spec.vid)) {
+			if (matchPonIptvVid(spec.vid, 'multicast', isMc, ponDev, ctx)) {
 				badges.push({
 					tone: 'purple',
 					text: _('IPTV Multicast VLAN')
@@ -643,7 +697,7 @@ return view.extend({
 		var pond = st.pond || null;
 		var ctx = this.bindContext || {};
 		var baseDev = this.getPonBaseDev(st);
-		var iptvInstalled = !!ctx.iptv_installed;
+		var iptvInstalled = !!(ctx.iptv ? ctx.iptv.installed : ctx.iptv_installed);
 		var flows = Array.isArray(dp.candidates) ? dp.candidates : [];
 
 		var derivedVids = [];
@@ -718,7 +772,7 @@ return view.extend({
 									: _('VLAN %d conflicts with reserved internal switch S-VLANs (%s).').format(spec.vid, (ctx.dsa_reserved_vids || []).join(', '))
 							}, _('Bind IPTV')));
 						} else {
-							var isIptvUc = !!(ctx.iptv && String(ctx.iptv.vlan_id || '') === String(spec.vid));
+							var isIptvUc = matchPonIptvVid(spec.vid, 'unicast', false, baseDev, ctx);
 							btns.push(E('button', {
 								'class': 'zpon-btn zpon-btn-xs ' + (isIptvUc ? 'zpon-btn-soft-blue' : ''),
 								'click': function() { self.openIptvBindModal(f, spec, 'unicast', flows); }
@@ -756,7 +810,7 @@ return view.extend({
 									: _('VLAN %d conflicts with reserved internal switch S-VLANs (%s).').format(spec.vid, (ctx.dsa_reserved_vids || []).join(', '))
 							}, _('Bind IPTV Multicast')));
 						} else {
-							var isIptvMc = !!(ctx.iptv && String(ctx.iptv.mcast_vlan || '') === String(spec.vid));
+							var isIptvMc = matchPonIptvVid(spec.vid, 'multicast', true, baseDev, ctx);
 							btns.push(E('button', {
 								'class': 'zpon-btn zpon-btn-xs zpon-btn-soft-purple',
 								'click': function() { self.openIptvBindModal(f, spec, 'multicast', flows); }
@@ -885,10 +939,13 @@ return view.extend({
 							: (api.fmtNum(l2.pon_sta_rx_pkts) + ' / ' + api.fmtNum(l2.pon_sta_tx_pkts)))
 						: '-';
 
-					var canUnbind = !!(m || /^br-pon-\d+$/.test(brName));
+					var fallbackVid = (!m && /^br-pon-[1-9]\d*$/.test(brName))
+						? Number(brName.replace(/^br-pon-/, ''))
+						: NaN;
+					var canUnbind = !!(m ? isValidVidNum(m.vid) : isValidVidNum(fallbackVid));
 					var actBtn = canUnbind ? E('button', {
 						'class': 'zpon-btn zpon-btn-xs zpon-btn-danger',
-						'click': function() { self.openUnbindBridgeModal(m || { bridge: brName, vid: Number(brName.replace(/^br-pon-/, '')) }); }
+						'click': function() { self.openUnbindBridgeModal(m || { bridge: brName, vid: fallbackVid }); }
 					}, _('Unbind & Restore')) : E('span', { 'style': 'color:var(--zpon-text-muted);font-size:11.5px;' }, _('External'));
 
 					return E('tr', {}, [
@@ -920,21 +977,37 @@ return view.extend({
 		]);
 	},
 
-	detectMulticastVid: function(flows, baseDev, ctx) {
-		var found = null;
+	detectMulticastVids: function(flows, baseDev, ctx) {
+		var list = [];
 		(flows || []).forEach(function(c) {
 			if (!api.flagOn(c.multicast))
 				return;
 			var sp = resolveFlowSpec(c, baseDev);
-			if (sp.vid !== null && !isDsaReserved(sp.vid, ctx) && found === null)
-				found = sp.vid;
+			if (sp.vid !== null && isValidVidNum(sp.vid) && !isDsaReserved(sp.vid, ctx)) {
+				var v = Number(sp.vid);
+				if (list.indexOf(v) === -1)
+					list.push(v);
+			}
 		});
-		return found;
+		return list;
+	},
+
+	detectMulticastVid: function(flows, baseDev, ctx, excludeVid) {
+		var list = this.detectMulticastVids(flows, baseDev, ctx);
+		for (var i = 0; i < list.length; i++) {
+			if (excludeVid === undefined || excludeVid === null || Number(list[i]) !== Number(excludeVid))
+				return list[i];
+		}
+		return null;
 	},
 
 	openWanBindModal: function(flow, spec, flows) {
 		var self = this;
+		if (self.busy)
+			return;
+		var submitting = false;
 		var ctx = this.bindContext || {};
+		var baseDev = this.getPonBaseDev(this.statusData || {});
 		var wan = ctx.wan || {};
 		var iptv = ctx.iptv || {};
 		var dsaBlocked = isDsaReserved(spec.vid, ctx);
@@ -946,8 +1019,12 @@ return view.extend({
 				conflictBridges.push(b.bridge);
 			}
 		});
-		var conflictIptv = !!(spec.vid !== null && iptv.enabled &&
-			(String(iptv.vlan_id || '') === String(spec.vid) || String(iptv.mcast_vlan || '') === String(spec.vid)));
+		var activeIptvDevs = Array.isArray(iptv.active_pon_devs) ? iptv.active_pon_devs : [];
+		var iptvWan = String(iptv.wan_dev || '');
+		var iptvWanOnPon = (!iptvWan || iptvWan === baseDev || iptvWan.indexOf(baseDev + '.') === 0);
+		var conflictIptv = (activeIptvDevs.indexOf(spec.dev) !== -1) ||
+			!!(spec.vid !== null && iptv.enabled && iptvWanOnPon &&
+				(String(iptv.vlan_id || '') === String(spec.vid) || String(iptv.mcast_vlan || '') === String(spec.vid)));
 		var hasConflict = conflictBridges.length > 0 || conflictIptv;
 
 		var draft = {
@@ -960,14 +1037,17 @@ return view.extend({
 
 		var errBox = E('div', { 'class': 'zpon-modal-banner is-err', 'style': 'display:none;' });
 		var cliBox = E('pre', { 'class': 'zpon-cli-preview' });
+		var detachChk = null;
 		var userInp = E('input', {
 			'class': 'zpon-form-input',
 			'type': 'text',
 			'placeholder': _('e.g. 0755xxxxxxxx@163.gd'),
 			'value': draft.username,
 			'input': function(ev) {
+				if (submitting)
+					return;
 				draft.username = ev.target.value.trim();
-				updatePreview();
+				evaluateState();
 			}
 		});
 		var passInp = E('input', {
@@ -977,8 +1057,10 @@ return view.extend({
 				? _('Leave blank to keep existing password')
 				: _('Enter PPPoE password'),
 			'input': function(ev) {
+				if (submitting)
+					return;
 				draft.password = ev.target.value;
-				updatePreview();
+				evaluateState();
 			}
 		});
 		var pppoeGroup = E('div', {
@@ -1002,9 +1084,10 @@ return view.extend({
 		var protoSel = E('select', {
 			'class': 'zpon-form-select',
 			'change': function(ev) {
+				if (submitting)
+					return;
 				draft.proto = ev.target.value;
-				pppoeGroup.style.display = draft.proto === 'pppoe' ? '' : 'none';
-				updatePreview();
+				evaluateState();
 			}
 		}, [
 			E('option', { 'value': 'pppoe', 'selected': draft.proto === 'pppoe' ? 'selected' : null },
@@ -1017,15 +1100,28 @@ return view.extend({
 			'type': 'checkbox',
 			'checked': draft.bindWan6 ? 'checked' : null,
 			'change': function(ev) {
+				if (submitting)
+					return;
 				draft.bindWan6 = !!ev.target.checked;
-				updatePreview();
+				evaluateState();
 			}
 		});
+
+		var cancelBtn = E('button', {
+			'class': 'zpon-btn',
+			'click': function() {
+				if (submitting)
+					return;
+				ui.hideModal();
+			}
+		}, _('Cancel'));
 
 		var submitBtn = E('button', {
 			'class': 'zpon-btn zpon-btn-primary',
 			'disabled': dsaBlocked ? 'disabled' : null,
 			'click': function() {
+				if (submitting || self.busy)
+					return;
 				errBox.style.display = 'none';
 				if (hasConflict && !draft.detachConflict) {
 					errBox.textContent = _('Conflict protection: %s is currently occupied. Check automatic unbind above before saving.').format(spec.dev);
@@ -1043,9 +1139,11 @@ return view.extend({
 					return;
 				}
 
-				submitBtn.disabled = true;
-				submitBtn.textContent = _('Applying...');
+				submitting = true;
 				self.busy = true;
+				self.refreshSeq++;
+				submitBtn.textContent = _('Applying...');
+				evaluateState();
 
 				api.bindWan({
 					dev: spec.dev,
@@ -1056,6 +1154,7 @@ return view.extend({
 					bind_wan6: draft.bindWan6 ? 1 : 0,
 					detach_conflict: draft.detachConflict ? 1 : 0
 				}).then(function(res) {
+					submitting = false;
 					self.busy = false;
 					ui.hideModal();
 					var msg = _('WAN (%s) bound to %s and reloaded.').format(draft.proto.toUpperCase(), spec.dev);
@@ -1064,9 +1163,10 @@ return view.extend({
 					api.notify('info', msg);
 					return self.refreshView();
 				}).catch(function(err) {
+					submitting = false;
 					self.busy = false;
-					submitBtn.disabled = false;
 					submitBtn.textContent = _('Save & Reload WAN');
+					evaluateState();
 					errBox.textContent = err && err.message ? err.message : String(err);
 					errBox.style.display = '';
 				});
@@ -1086,18 +1186,21 @@ return view.extend({
 				parts.push(_('L2 Bridge (%s)').format(conflictBridges.join(', ')));
 			if (conflictIptv)
 				parts.push(_('IPTV Service'));
+			detachChk = E('input', {
+				'type': 'checkbox',
+				'change': function(ev) {
+					if (submitting)
+						return;
+					draft.detachConflict = !!ev.target.checked;
+					evaluateState();
+				}
+			});
 			conflictBanner = E('div', { 'class': 'zpon-modal-banner is-warn' }, [
 				E('strong', {}, _('L2 / IPTV Binding Conflict Detected:')),
 				E('span', {}, _('Interface %s is currently occupied by %s. L2 bridges and L3 WAN cannot share the same VLAN subinterface.').format(
 					spec.dev, parts.join(' + '))),
 				E('label', { 'class': 'zpon-check-label', 'style': 'margin-top:4px;font-weight:600;' }, [
-					E('input', {
-						'type': 'checkbox',
-						'change': function(ev) {
-							draft.detachConflict = !!ev.target.checked;
-							updatePreview();
-						}
-					}),
+					detachChk,
 					E('span', {}, _('Automatically unbind conflicting bridge / disable conflicting IPTV before binding WAN'))
 				])
 			]);
@@ -1121,7 +1224,20 @@ return view.extend({
 				lines.push('  detach_conflict=' + (draft.detachConflict ? 1 : 0));
 			cliBox.textContent = lines.join(' \\\n');
 		}
-		updatePreview();
+
+		function evaluateState() {
+			pppoeGroup.style.display = draft.proto === 'pppoe' ? '' : 'none';
+			updatePreview();
+			protoSel.disabled = submitting;
+			userInp.disabled = submitting;
+			passInp.disabled = submitting;
+			wan6Chk.disabled = submitting;
+			if (detachChk)
+				detachChk.disabled = submitting;
+			cancelBtn.disabled = submitting;
+			submitBtn.disabled = submitting || dsaBlocked;
+		}
+		evaluateState();
 
 		ui.showModal(_('Quick Bind WAN Interface'), [
 			E('div', { 'class': 'zpon-modal-body' }, [
@@ -1169,8 +1285,8 @@ return view.extend({
 				]),
 				E('div', { 'class': 'zpon-modal-foot' }, [
 					E('span', { 'class': 'zpon-form-help' }, _('Executes ubus call network reload after commit')),
-					E('div', { 'class': 'zpon-modal-foot-right' }, [
-						E('button', { 'class': 'zpon-btn', 'click': ui.hideModal }, _('Cancel')),
+					E('div', { 'class': 'zpon-modal-foot-right right' }, [
+						cancelBtn,
 						submitBtn
 					])
 				])
@@ -1180,57 +1296,123 @@ return view.extend({
 
 	openIptvBindModal: function(flow, spec, role, flows) {
 		var self = this;
+		if (self.busy)
+			return;
+		var submitting = false;
 		var ctx = this.bindContext || {};
 		var baseDev = this.getPonBaseDev(this.statusData || {});
 		var iptv = ctx.iptv || {};
 		var wan = ctx.wan || {};
 		var dsaBlocked = isDsaReserved(spec.vid, ctx);
-		var detectedMcVid = (role === 'unicast') ? this.detectMulticastVid(flows, baseDev, ctx) : null;
-		if (detectedMcVid !== null && Number(detectedMcVid) === Number(spec.vid))
-			detectedMcVid = null;
+		var curUcastStr = (iptv.vlan_id !== null && iptv.vlan_id !== undefined) ? String(iptv.vlan_id).trim() : '';
+		var curMcastStr = (iptv.mcast_vlan !== null && iptv.mcast_vlan !== undefined) ? String(iptv.mcast_vlan).trim() : '';
+		var detectedMcVid = (role === 'unicast') ? this.detectMulticastVid(flows, baseDev, ctx, spec.vid) : null;
 
-		var syncMc = (role === 'unicast' && detectedMcVid !== null && !iptv.mcast_vlan);
-		var conflictWan = !!(role === 'unicast' && wan.exists && wan.auto && wan.device === spec.dev);
-		var conflictBr = findManagedBridgesForVid(spec.vid, role === 'multicast', ctx);
+		var draftMcast = '';
+		if (role === 'unicast') {
+			if (curMcastStr !== '')
+				draftMcast = curMcastStr;
+			else if (detectedMcVid !== null)
+				draftMcast = String(detectedMcVid);
+		}
 
+		var conflictWan = !!(wan.exists && wan.auto && wan.device === spec.dev);
+		var conflictBr = findManagedBridgesForVid(spec.vid, true, ctx);
+
+		var valBanner = E('div', { 'class': 'zpon-modal-banner is-err', 'style': 'display:none;' });
 		var errBox = E('div', { 'class': 'zpon-modal-banner is-err', 'style': 'display:none;' });
 		var cliBox = E('pre', { 'class': 'zpon-cli-preview' });
+		var targetInp = E('input', { 'class': 'zpon-form-input', 'type': 'text', 'readonly': 'readonly' });
+		var mcastInp = null;
+		var useDetectedBtn = null;
+		var clearMcastBtn = null;
 
-		function updatePreview() {
-			if (role === 'multicast') {
-				cliBox.textContent = 'zte-pon-mgr bind-iptv \\\n  role=multicast wan_dev=' + baseDev + ' mcast_vid=' + spec.vid;
-			} else {
-				cliBox.textContent = 'zte-pon-mgr bind-iptv \\\n  role=unicast wan_dev=' + baseDev + ' vid=' + spec.vid +
-					(syncMc && detectedMcVid !== null ? (' mcast_vid=' + detectedMcVid) : '');
+		if (role === 'unicast') {
+			mcastInp = E('input', {
+				'class': 'zpon-form-input',
+				'type': 'number',
+				'min': '1',
+				'max': '4094',
+				'style': 'max-width:180px;',
+				'placeholder': _('Optional multicast VLAN ID (leave blank to clear)'),
+				'value': draftMcast,
+				'input': function(ev) {
+					if (submitting)
+						return;
+					draftMcast = ev.target.value.trim();
+					evaluateState();
+				}
+			});
+			if (detectedMcVid !== null) {
+				useDetectedBtn = E('button', {
+					'class': 'zpon-btn zpon-btn-xs',
+					'type': 'button',
+					'click': function() {
+						if (submitting)
+							return;
+						draftMcast = String(detectedMcVid);
+						mcastInp.value = draftMcast;
+						evaluateState();
+					}
+				}, _('Use OLT Multicast (%d)').format(detectedMcVid));
 			}
+			clearMcastBtn = E('button', {
+				'class': 'zpon-btn zpon-btn-xs',
+				'type': 'button',
+				'click': function() {
+					if (submitting)
+						return;
+					draftMcast = '';
+					mcastInp.value = '';
+					evaluateState();
+				}
+			}, _('Clear'));
 		}
-		updatePreview();
 
-		var targetSummary = role === 'multicast'
-			? ("zte_iptv.main.wan_dev='" + baseDev + "' + mcast_vlan='" + spec.vid + "'")
-			: ("zte_iptv.main.wan_dev='" + baseDev + "' + vlan_id='" + spec.vid + "'");
+		function computeValidation() {
+			if (!isValidVidNum(spec.vid))
+				return _('IPTV binding requires a valid VLAN ID between 1 and 4094.');
+			if (dsaBlocked)
+				return _('VLAN %d conflicts with reserved internal switch S-VLANs (%s).').format(
+					spec.vid, (ctx.dsa_reserved_vids || []).join(', '));
+			if (role === 'multicast') {
+				if (curUcastStr !== '' && Number(curUcastStr) === Number(spec.vid)) {
+					return _('Multicast VLAN (%d) cannot be the same as the current IPTV service VLAN (%s). Please bind IPTV Service VLAN to another VLAN first.').format(
+						spec.vid, curUcastStr);
+				}
+				return '';
+			}
+			if (draftMcast !== '') {
+				if (!/^[1-9]\d*$/.test(draftMcast) || !isValidVidNum(Number(draftMcast)))
+					return _('Companion multicast VLAN ID must be an integer between 1 and 4094, or left blank to clear.');
+				var mcNum = Number(draftMcast);
+				if (isDsaReserved(mcNum, ctx))
+					return _('Multicast VLAN %d conflicts with reserved internal switch S-VLANs (%s).').format(
+						mcNum, (ctx.dsa_reserved_vids || []).join(', '));
+				if (mcNum === Number(spec.vid))
+					return _('Multicast VLAN (%d) cannot be the same as the IPTV service VLAN (%d).').format(
+						mcNum, spec.vid);
+			}
+			return '';
+		}
 
 		var formContainer = E('div', { 'class': 'zpon-form-grid' }, [
 			E('div', { 'class': 'zpon-form-row' }, [
 				E('label', { 'class': 'zpon-form-label' }, _('Target UCI Fields')),
-				E('div', { 'class': 'zpon-form-field' }, [
-					E('input', { 'class': 'zpon-form-input', 'type': 'text', 'readonly': 'readonly', 'value': targetSummary })
-				])
+				E('div', { 'class': 'zpon-form-field' }, [targetInp])
 			]),
-			(role === 'unicast' && detectedMcVid !== null) ? E('div', { 'class': 'zpon-form-row' }, [
+			(role === 'unicast') ? E('div', { 'class': 'zpon-form-row' }, [
 				E('label', { 'class': 'zpon-form-label' }, _('Companion Multicast')),
 				E('div', { 'class': 'zpon-form-field' }, [
-					E('label', { 'class': 'zpon-check-label' }, [
-						E('input', {
-							'type': 'checkbox',
-							'checked': syncMc ? 'checked' : null,
-							'change': function(ev) {
-								syncMc = !!ev.target.checked;
-								updatePreview();
-							}
-						}),
-						E('span', {}, _('Also set detected multicast flow as mcast_vlan=%d').format(detectedMcVid))
-					])
+					E('div', { 'style': 'display:flex;gap:6px;align-items:center;flex-wrap:wrap;' }, [
+						mcastInp,
+						useDetectedBtn || '',
+						clearMcastBtn
+					]),
+					E('div', { 'class': 'zpon-form-help' },
+						detectedMcVid !== null
+							? _('Optional 802.1Q multicast VLAN (mcast_vlan, 1–4094; detected OLT multicast VLAN %d). Leave blank to clear.').format(detectedMcVid)
+							: _('Optional 802.1Q multicast VLAN (mcast_vlan, 1–4094). Leave blank to clear or disable.'))
 				])
 			]) : '',
 			E('div', {}, [
@@ -1243,30 +1425,53 @@ return view.extend({
 		var successContainer = E('div', { 'style': 'display:none;flex-direction:column;gap:12px;' });
 		var footContainer = E('div', { 'class': 'zpon-modal-foot' });
 
+		var cancelBtn = E('button', {
+			'class': 'zpon-btn',
+			'click': function() {
+				if (submitting)
+					return;
+				ui.hideModal();
+			}
+		}, _('Cancel'));
+
 		var submitBtn = E('button', {
 			'class': 'zpon-btn zpon-btn-primary',
-			'disabled': dsaBlocked ? 'disabled' : null,
 			'click': function() {
+				if (submitting || self.busy)
+					return;
+				var valErr = computeValidation();
 				errBox.style.display = 'none';
-				submitBtn.disabled = true;
-				submitBtn.textContent = _('Saving...');
+				if (valErr) {
+					errBox.textContent = valErr;
+					errBox.style.display = '';
+					return;
+				}
+
+				submitting = true;
 				self.busy = true;
+				self.refreshSeq++;
+				submitBtn.textContent = _('Saving...');
+				evaluateState();
 
 				var payload = {
 					role: role,
 					wan_dev: baseDev,
 					vid: spec.vid
 				};
-				if (role === 'multicast')
+				if (role === 'multicast') {
 					payload.mcast_vid = spec.vid;
-				else if (syncMc && detectedMcVid !== null)
-					payload.mcast_vid = detectedMcVid;
+				} else {
+					payload.set_mcast = '1';
+					payload.mcast_vid = draftMcast !== '' ? Number(draftMcast) : '';
+				}
 
 				api.bindIptv(payload).then(function(res) {
+					submitting = false;
 					self.busy = false;
 					self.refreshView();
 
 					formContainer.style.display = 'none';
+					valBanner.style.display = 'none';
 					successContainer.style.display = 'flex';
 					var summaryParts = ["wan_dev='" + (res.wan_dev || baseDev) + "'"];
 					if (res.vlan_id)
@@ -1285,7 +1490,7 @@ return view.extend({
 
 					dom.content(footContainer, [
 						E('span', { 'class': 'zpon-form-help' }, L.url('admin/network/zte-iptv')),
-						E('div', { 'class': 'zpon-modal-foot-right' }, [
+						E('div', { 'class': 'zpon-modal-foot-right right' }, [
 							E('button', { 'class': 'zpon-btn', 'click': ui.hideModal }, _('Stay on Current Page')),
 							E('button', {
 								'class': 'zpon-btn zpon-btn-primary',
@@ -1297,22 +1502,53 @@ return view.extend({
 						])
 					]);
 				}).catch(function(err) {
+					submitting = false;
 					self.busy = false;
-					submitBtn.disabled = false;
 					submitBtn.textContent = _('Write IPTV Config');
+					evaluateState();
 					errBox.textContent = err && err.message ? err.message : String(err);
 					errBox.style.display = '';
 				});
 			}
 		}, _('Write IPTV Config'));
 
+		function evaluateState() {
+			var valErr = computeValidation();
+			if (valErr) {
+				valBanner.textContent = valErr;
+				valBanner.style.display = '';
+			} else {
+				valBanner.style.display = 'none';
+			}
+
+			if (role === 'multicast') {
+				targetInp.value = "zte_iptv.main.wan_dev='" + baseDev + "' + mcast_vlan='" + spec.vid + "'";
+				cliBox.textContent = 'zte-pon-mgr bind-iptv \\\n  role=multicast wan_dev=' + baseDev + ' mcast_vid=' + spec.vid;
+			} else {
+				targetInp.value = "zte_iptv.main.wan_dev='" + baseDev + "' + vlan_id='" + spec.vid + "'" +
+					(draftMcast !== '' ? (" + mcast_vlan='" + draftMcast + "'") : " + mcast_vlan=''");
+				cliBox.textContent = 'zte-pon-mgr bind-iptv \\\n  role=unicast wan_dev=' + baseDev + ' vid=' + spec.vid +
+					' set_mcast=1' + (draftMcast !== '' ? (' mcast_vid=' + draftMcast) : ' mcast_vid=""');
+			}
+
+			if (mcastInp)
+				mcastInp.disabled = submitting;
+			if (useDetectedBtn)
+				useDetectedBtn.disabled = submitting || draftMcast === String(detectedMcVid);
+			if (clearMcastBtn)
+				clearMcastBtn.disabled = submitting || draftMcast === '';
+			cancelBtn.disabled = submitting;
+			submitBtn.disabled = submitting || !!valErr;
+		}
+
 		dom.content(footContainer, [
 			E('span', { 'class': 'zpon-form-help' }, _('Pre-fills UCI parameters without disrupting active links')),
-			E('div', { 'class': 'zpon-modal-foot-right' }, [
-				E('button', { 'class': 'zpon-btn', 'click': ui.hideModal }, _('Cancel')),
+			E('div', { 'class': 'zpon-modal-foot-right right' }, [
+				cancelBtn,
 				submitBtn
 			])
 		]);
+		evaluateState();
 
 		var warnBanner = '';
 		if (conflictWan || conflictBr.length) {
@@ -1344,6 +1580,7 @@ return view.extend({
 					]),
 					translateBanner,
 					warnBanner,
+					valBanner,
 					errBox,
 					formContainer,
 					successContainer,
@@ -1356,28 +1593,87 @@ return view.extend({
 
 	openBridgeBindModal: function(flow, spec, flows) {
 		var self = this;
+		if (self.busy)
+			return;
+		var submitting = false;
 		var ctx = this.bindContext || {};
-		var baseDev = this.getPonBaseDev(this.statusData || {});
+		var stData = this.statusData || {};
+		var baseDev = this.getPonBaseDev(stData);
 		var maxBridges = Number(ctx.max_l2_bridges || 4);
+		var primaryVidOk = isValidVidNum(spec.vid);
 		var dsaBlocked = isDsaReserved(spec.vid, ctx);
 		var targetBrName = 'br-pon-' + spec.vid;
-
+		var managedList = Array.isArray(ctx.managed_bridges) ? ctx.managed_bridges : [];
+		var l2Slots = (stData.l2br && Array.isArray(stData.l2br.slots)) ? stData.l2br.slots : [];
+		var managedNames = {};
 		var existingBr = null;
-		(ctx.managed_bridges || []).forEach(function(b) {
+		managedList.forEach(function(b) {
+			if (b && b.bridge)
+				managedNames[b.bridge] = true;
 			if (Number(b.vid) === Number(spec.vid))
 				existingBr = b;
 		});
 
-		var detectedMcVid = this.detectMulticastVid(flows, baseDev, ctx);
-		if (detectedMcVid !== null && Number(detectedMcVid) === Number(spec.vid))
-			detectedMcVid = null;
+		var unmanagedBridges = [];
+		l2Slots.forEach(function(s) {
+			if (!s || !s.bridge || managedNames[s.bridge] || s.bridge === targetBrName)
+				return;
+			if (unmanagedBridges.indexOf(s.bridge) === -1)
+				unmanagedBridges.push(s.bridge);
+		});
+		if (ctx.iptv && ctx.iptv.mode === 'bridge' &&
+		    Array.isArray(ctx.iptv.active_pon_devs) && ctx.iptv.active_pon_devs.length > 0 &&
+		    !managedNames['br-iptv'] && unmanagedBridges.indexOf('br-iptv') === -1) {
+			unmanagedBridges.push('br-iptv');
+		}
 
-		var mcUsedByOther = null;
-		if (detectedMcVid !== null) {
-			(ctx.managed_bridges || []).forEach(function(b) {
-				if (Number(b.vid) !== Number(spec.vid) && Number(b.mcast_vid) === Number(detectedMcVid))
-					mcUsedByOther = b.bridge;
-			});
+		function findBridgeUsingPonVid(targetVid, allowSelfPrimary) {
+			if (!isValidVidNum(targetVid))
+				return null;
+			var num = Number(targetVid);
+			var devName = baseDev + '.' + num;
+			for (var i = 0; i < managedList.length; i++) {
+				var b = managedList[i];
+				var isSelf = Number(b.vid) === Number(spec.vid);
+				if (isSelf && allowSelfPrimary)
+					continue;
+				if (Number(b.vid) === num || Number(b.mcast_vid) === num ||
+				    (Array.isArray(b.ports) && b.ports.indexOf(devName) !== -1)) {
+					return b.bridge;
+				}
+			}
+			for (var j = 0; j < l2Slots.length; j++) {
+				var s = l2Slots[j];
+				if (!s || !s.bridge || managedNames[s.bridge] || (allowSelfPrimary && s.bridge === targetBrName))
+					continue;
+				if (s.pon_ifname === devName || s.mcast_ifname === devName)
+					return s.bridge;
+			}
+			return null;
+		}
+
+		var mcCandidates = this.detectMulticastVids(flows, baseDev, ctx).filter(function(v) {
+			return Number(v) !== Number(spec.vid);
+		});
+		if (existingBr && isValidVidNum(Number(existingBr.mcast_vid)) &&
+		    Number(existingBr.mcast_vid) !== Number(spec.vid) &&
+		    !isDsaReserved(existingBr.mcast_vid, ctx) &&
+		    mcCandidates.indexOf(Number(existingBr.mcast_vid)) === -1) {
+			mcCandidates.unshift(Number(existingBr.mcast_vid));
+		}
+
+		var initialMcastVid = null;
+		if (existingBr && isValidVidNum(Number(existingBr.mcast_vid)) && Number(existingBr.mcast_vid) !== Number(spec.vid)) {
+			initialMcastVid = Number(existingBr.mcast_vid);
+		} else if (mcCandidates.length) {
+			for (var mi = 0; mi < mcCandidates.length; mi++) {
+				if (!findBridgeUsingPonVid(mcCandidates[mi], true)) {
+					initialMcastVid = mcCandidates[mi];
+					break;
+				}
+			}
+			if (initialMcastVid === null)
+				initialMcastVid = mcCandidates[0];
 		}
 
 		var otherUnicast = [];
@@ -1386,7 +1682,7 @@ return view.extend({
 			if (api.flagOn(c.multicast))
 				return;
 			var sp = resolveFlowSpec(c, baseDev);
-			if (sp.vid === null || Number(sp.vid) === Number(spec.vid) || isDsaReserved(sp.vid, ctx))
+			if (sp.vid === null || !isValidVidNum(sp.vid) || Number(sp.vid) === Number(spec.vid) || isDsaReserved(sp.vid, ctx))
 				return;
 			if (seenExtra[sp.vid])
 				return;
@@ -1399,22 +1695,47 @@ return view.extend({
 		});
 
 		var lanPool = Array.isArray(ctx.lan_pool) ? ctx.lan_pool : [];
+		var poolByName = {};
+		lanPool.forEach(function(p) { poolByName[p.name] = p; });
 		var brLanPorts = Array.isArray(ctx.br_lan_ports) ? ctx.br_lan_ports.slice() : [];
+		var returnedModeAPorts = [];
+		if (existingBr && existingBr.mode === 'untagged' && Array.isArray(existingBr.lan_ports)) {
+			existingBr.lan_ports.forEach(function(pName) {
+				var po = poolByName[pName];
+				if (po && (po.in_br_iptv || po.other_bridge || po.is_wan))
+					return;
+				if (returnedModeAPorts.indexOf(pName) === -1)
+					returnedModeAPorts.push(pName);
+			});
+		}
+		var availManagementPool = brLanPorts.slice();
+		returnedModeAPorts.forEach(function(pName) {
+			if (availManagementPool.indexOf(pName) === -1)
+				availManagementPool.push(pName);
+		});
 
 		var defaultPorts = [];
 		if (existingBr && Array.isArray(existingBr.lan_ports) && existingBr.lan_ports.length) {
 			defaultPorts = existingBr.lan_ports.slice();
 		} else {
 			var candidatesInBrLan = lanPool.filter(function(p) {
-				return p.in_br_lan && !p.in_br_iptv && !p.other_bridge && !p.is_wan && !p.in_managed_bridge;
+				var otherTags = (p.tagged_bridges || []).filter(function(tb) {
+					return Number(tb.vid) !== Number(spec.vid);
+				});
+				return p.in_br_lan && !p.in_br_iptv && !p.other_bridge && !p.is_wan && !p.in_managed_bridge && !otherTags.length;
 			});
-			if (candidatesInBrLan.length > 1)
+			if (candidatesInBrLan.length >= 1 && availManagementPool.length > 1)
 				defaultPorts = [candidatesInBrLan[candidatesInBrLan.length - 1].name];
 		}
 
 		var extraLanMap = {};
 		otherUnicast.forEach(function(u) {
-			extraLanMap[u.vid] = String(u.vid);
+			var savedLv = '';
+			managedList.forEach(function(b) {
+				if (Number(b.vid) === Number(u.vid) && b.mode === 'tagged' && isValidVidNum(Number(b.lan_vid)))
+					savedLv = String(b.lan_vid);
+			});
+			extraLanMap[u.vid] = savedLv || String(u.vid);
 		});
 
 		var draft = {
@@ -1423,15 +1744,27 @@ return view.extend({
 			selectedPorts: defaultPorts,
 			extraSelected: {},
 			extraLanVids: extraLanMap,
-			includeMcast: existingBr ? (Number(existingBr.mcast_vid) > 0) : false,
-			mcastVid: (existingBr && Number(existingBr.mcast_vid) > 0) ? Number(existingBr.mcast_vid) : detectedMcVid,
+			includeMcast: existingBr ? (Number(existingBr.mcast_vid) > 0 && initialMcastVid !== null) : false,
+			mcastVid: initialMcastVid,
 			detachWan: false
 		};
+
+		function getMcUsedByOther() {
+			if (draft.mcastVid === null || draft.mcastVid === undefined)
+				return null;
+			return findBridgeUsingPonVid(draft.mcastVid, true);
+		}
 
 		var bannerZone = E('div', { 'style': 'display:flex;flex-direction:column;gap:8px;' });
 		var errBox = E('div', { 'class': 'zpon-modal-banner is-err', 'style': 'display:none;' });
 		var portsWrap = E('div', { 'class': 'zpon-form-field' });
 		var cliBox = E('pre', { 'class': 'zpon-cli-preview' });
+		var extraControls = [];
+		var detachWanChk = null;
+		var mcastChk = null;
+		var mcastSel = null;
+		var mcastLabelSpan = null;
+		var mcastWarnNode = null;
 
 		var lanVidInp = E('input', {
 			'class': 'zpon-form-input',
@@ -1440,6 +1773,8 @@ return view.extend({
 			'max': '4094',
 			'value': draft.lanVid,
 			'input': function(ev) {
+				if (submitting)
+					return;
 				draft.lanVid = ev.target.value.trim();
 				evaluateState(false);
 			}
@@ -1462,6 +1797,8 @@ return view.extend({
 						'type': 'checkbox',
 						'checked': draft.extraSelected[item.vid] ? 'checked' : null,
 						'change': function(ev) {
+							if (submitting)
+								return;
 							draft.extraSelected[item.vid] = !!ev.target.checked;
 							evaluateState(true);
 						}
@@ -1474,10 +1811,13 @@ return view.extend({
 						'style': 'width:92px;padding:4px 8px;font-size:12px;',
 						'value': draft.extraLanVids[item.vid],
 						'input': function(ev) {
+							if (submitting)
+								return;
 							draft.extraLanVids[item.vid] = ev.target.value.trim();
 							evaluateState(false);
 						}
 					});
+					extraControls.push({ vid: item.vid, chk: chk, inp: evInp });
 					return E('div', { 'class': 'zpon-extra-vlan-row' }, [
 						E('label', { 'class': 'zpon-check-label', 'style': 'font-weight:600;' }, [
 							chk,
@@ -1495,6 +1835,8 @@ return view.extend({
 		var modeSel = E('select', {
 			'class': 'zpon-form-select',
 			'change': function(ev) {
+				if (submitting)
+					return;
 				draft.mode = ev.target.value;
 				evaluateState(true);
 			}
@@ -1505,30 +1847,61 @@ return view.extend({
 				_('Mode B: Tagged Trunk — Single-Wire Multi-Service (Downstream router tags VLANs; keeps br-lan)'))
 		]);
 
-		var mcastRow = (draft.mcastVid !== null && draft.mcastVid !== undefined) ? E('div', { 'class': 'zpon-form-row' }, [
-			E('label', { 'class': 'zpon-form-label' }, _('Multicast Stream')),
-			E('div', { 'class': 'zpon-form-field' }, [
-				E('label', { 'class': 'zpon-check-label' }, [
-					E('input', {
-						'type': 'checkbox',
-						'checked': draft.includeMcast ? 'checked' : null,
-						'disabled': mcUsedByOther ? 'disabled' : null,
-						'change': function(ev) {
-							draft.includeMcast = !!ev.target.checked;
-							evaluateState(false);
-						}
-					}),
-					E('span', {}, _('Join multicast %s.%d into %s (sets learning=0 & unicast_flood=0)').format(
-						baseDev, draft.mcastVid, targetBrName))
-				]),
-				mcUsedByOther ? E('div', { 'class': 'zpon-form-help', 'style': 'color:var(--zpon-warn);' },
-					_('Multicast %s.%d is already attached to %s.').format(baseDev, draft.mcastVid, mcUsedByOther)) : ''
-			])
-		]) : '';
+		var mcastRow = '';
+		if (draft.mcastVid !== null && draft.mcastVid !== undefined) {
+			mcastChk = E('input', {
+				'type': 'checkbox',
+				'checked': draft.includeMcast ? 'checked' : null,
+				'change': function(ev) {
+					if (submitting)
+						return;
+					draft.includeMcast = !!ev.target.checked;
+					evaluateState(false);
+				}
+			});
+			mcastLabelSpan = E('span', {});
+			mcastWarnNode = E('div', { 'class': 'zpon-form-help', 'style': 'color:var(--zpon-warn);display:none;' });
+			if (mcCandidates.length > 1) {
+				mcastSel = E('select', {
+					'class': 'zpon-form-select',
+					'style': 'max-width:180px;margin-top:4px;',
+					'change': function(ev) {
+						if (submitting)
+							return;
+						draft.mcastVid = Number(ev.target.value);
+						evaluateState(false);
+					}
+				}, mcCandidates.map(function(v) {
+					return E('option', {
+						'value': String(v),
+						'selected': Number(draft.mcastVid) === Number(v) ? 'selected' : null
+					}, baseDev + '.' + v);
+				}));
+			}
+			mcastRow = E('div', { 'class': 'zpon-form-row' }, [
+				E('label', { 'class': 'zpon-form-label' }, _('Multicast Stream')),
+				E('div', { 'class': 'zpon-form-field' }, [
+					E('label', { 'class': 'zpon-check-label' }, [mcastChk, mcastLabelSpan]),
+					mcastSel || '',
+					mcastWarnNode
+				])
+			]);
+		}
+
+		var cancelBtn = E('button', {
+			'class': 'zpon-btn',
+			'click': function() {
+				if (submitting)
+					return;
+				ui.hideModal();
+			}
+		}, _('Cancel'));
 
 		var submitBtn = E('button', {
 			'class': 'zpon-btn zpon-btn-primary',
 			'click': function() {
+				if (submitting || self.busy)
+					return;
 				var stCheck = computeValidation();
 				errBox.style.display = 'none';
 				if (!stCheck.canSubmit) {
@@ -1537,9 +1910,11 @@ return view.extend({
 					return;
 				}
 
-				submitBtn.disabled = true;
-				submitBtn.textContent = _('Creating...');
+				submitting = true;
 				self.busy = true;
+				self.refreshSeq++;
+				submitBtn.textContent = _('Creating...');
+				evaluateState(false);
 
 				var payload = {
 					mode: draft.mode,
@@ -1556,6 +1931,7 @@ return view.extend({
 					payload.mcast_vid = draft.mcastVid;
 
 				api.bindBridge(payload).then(function(res) {
+					submitting = false;
 					self.busy = false;
 					ui.hideModal();
 					var brs = (res && Array.isArray(res.bridges) && res.bridges.length) ? res.bridges.join(', ') : targetBrName;
@@ -1565,14 +1941,26 @@ return view.extend({
 					api.notify('info', msg);
 					return self.refreshView();
 				}).catch(function(err) {
+					submitting = false;
 					self.busy = false;
-					submitBtn.disabled = false;
 					submitBtn.textContent = _('Apply D-13 Bridge');
+					evaluateState(false);
 					errBox.textContent = err && err.message ? err.message : String(err);
 					errBox.style.display = '';
 				});
 			}
 		}, _('Apply D-13 Bridge'));
+
+		function getBatchPonVids() {
+			var list = [Number(spec.vid)];
+			if (draft.mode === 'tagged') {
+				otherUnicast.forEach(function(item) {
+					if (draft.extraSelected[item.vid])
+						list.push(Number(item.vid));
+				});
+			}
+			return list;
+		}
 
 		function getPortDisableReason(p, batchVids) {
 			if (p.in_br_iptv)
@@ -1596,64 +1984,93 @@ return view.extend({
 			return '';
 		}
 
+		function computeRemainingBrLan(selectedList) {
+			if (draft.mode === 'untagged') {
+				return availManagementPool.filter(function(pName) {
+					return selectedList.indexOf(pName) === -1;
+				});
+			}
+			return availManagementPool.slice();
+		}
+
 		function computeValidation() {
 			var batchPonVids = [Number(spec.vid)];
 			var batchLanVids = [];
 			var extraPairs = [];
 			var vidError = '';
 
+			var primaryUsedBy = primaryVidOk ? findBridgeUsingPonVid(spec.vid, true) : null;
+			if (!primaryVidOk) {
+				vidError = _('Invalid managed bridge VLAN ID (expected 1–4094).');
+			} else if (primaryUsedBy) {
+				vidError = _('Subinterface %s is already attached to %s.').format(spec.dev, primaryUsedBy);
+			}
+
 			if (draft.mode === 'tagged') {
-				var mainLv = Number(draft.lanVid);
-				if (!isValidVidNum(mainLv))
-					vidError = _('LAN Trunk VID must be an integer between 1 and 4094.');
-				else if (isDsaReserved(mainLv, ctx))
-					vidError = _('LAN Trunk VID %d conflicts with reserved internal switch S-VLANs (%s).').format(
-						mainLv, (ctx.dsa_reserved_vids || []).join(', '));
-				else
+				var mainLv = (/^[1-9]\d*$/.test(String(draft.lanVid || ''))) ? Number(draft.lanVid) : NaN;
+				if (!vidError) {
+					if (!isValidVidNum(mainLv))
+						vidError = _('LAN Trunk VID must be an integer between 1 and 4094.');
+					else if (isDsaReserved(mainLv, ctx))
+						vidError = _('LAN Trunk VID %d conflicts with reserved internal switch S-VLANs (%s).').format(
+							mainLv, (ctx.dsa_reserved_vids || []).join(', '));
+				}
+				if (isValidVidNum(mainLv))
 					batchLanVids.push(mainLv);
 
 				otherUnicast.forEach(function(item) {
 					if (!draft.extraSelected[item.vid])
 						return;
 					batchPonVids.push(Number(item.vid));
-					var elv = Number(draft.extraLanVids[item.vid]);
+					var rawElv = String(draft.extraLanVids[item.vid] || '');
+					var elv = (/^[1-9]\d*$/.test(rawElv)) ? Number(rawElv) : NaN;
+					var extraUsedBy = findBridgeUsingPonVid(item.vid, false);
+					if (extraUsedBy && existingBr && extraUsedBy === targetBrName)
+						extraUsedBy = null;
 					if (!vidError) {
-						if (!isValidVidNum(elv))
+						if (extraUsedBy)
+							vidError = _('Subinterface %s is already attached to %s.').format(item.dev, extraUsedBy);
+						else if (!isValidVidNum(elv))
 							vidError = _('Extra VLAN %d has an invalid LAN Trunk VID (1–4094).').format(item.vid);
 						else if (isDsaReserved(elv, ctx))
 							vidError = _('Extra LAN Trunk VID %d conflicts with reserved switch S-VLANs.').format(elv);
 						else if (batchLanVids.indexOf(elv) !== -1)
 							vidError = _('Duplicate LAN Trunk VID (%d) across bridged flows; each VLAN needs a distinct LAN VID.').format(elv);
 					}
-					batchLanVids.push(elv);
+					if (isValidVidNum(elv))
+						batchLanVids.push(elv);
 					extraPairs.push(item.vid + ':' + elv);
 				});
 			}
 
+			var mcUsedByOther = getMcUsedByOther();
+			if (draft.includeMcast && draft.mcastVid !== null && draft.mcastVid !== undefined && !vidError) {
+				var mcNum = Number(draft.mcastVid);
+				if (!isValidVidNum(mcNum) || isDsaReserved(mcNum, ctx)) {
+					vidError = _('Multicast flow has no valid numerical ANI/UNI VLAN ID (1–4094).');
+				} else if (batchPonVids.indexOf(mcNum) !== -1) {
+					vidError = _('Multicast VLAN %d conflicts with a selected unicast bridge VLAN; cannot bridge and multicast the same VLAN simultaneously.').format(mcNum);
+				} else if (mcUsedByOther) {
+					vidError = _('Subinterface %s is already attached to %s.').format(baseDev + '.' + mcNum, mcUsedByOther);
+				}
+			}
+
 			var unionVids = batchPonVids.slice();
-			(ctx.managed_bridges || []).forEach(function(b) {
+			managedList.forEach(function(b) {
 				var bv = Number(b.vid);
 				if (unionVids.indexOf(bv) === -1)
 					unionVids.push(bv);
 			});
-			var overMaxBridges = unionVids.length > maxBridges;
+			var totalBridges = unionVids.length + unmanagedBridges.length;
+			var overMaxBridges = totalBridges > maxBridges;
 
-			var availManagementPool = brLanPorts.slice();
-			if (existingBr && existingBr.mode === 'untagged' && Array.isArray(existingBr.lan_ports)) {
-				existingBr.lan_ports.forEach(function(pName) {
-					if (availManagementPool.indexOf(pName) === -1)
-						availManagementPool.push(pName);
-				});
-			}
-			var remainingBrLan = draft.mode === 'untagged'
-				? availManagementPool.filter(function(pName) { return draft.selectedPorts.indexOf(pName) === -1; })
-				: brLanPorts.slice();
+			var remainingBrLan = computeRemainingBrLan(draft.selectedPorts);
 			var lockTriggered = (draft.mode === 'untagged') && remainingBrLan.length < 1;
 
 			var portConflictErr = '';
 			if (draft.mode === 'tagged' && !vidError) {
 				draft.selectedPorts.forEach(function(pName) {
-					var pObj = lanPool.filter(function(x) { return x.name === pName; })[0];
+					var pObj = poolByName[pName];
 					if (!pObj || !Array.isArray(pObj.tagged_bridges))
 						return;
 					pObj.tagged_bridges.forEach(function(tb) {
@@ -1667,10 +2084,19 @@ return view.extend({
 				});
 			}
 
-			var wan = ctx.wan || {};
 			var checkVids = batchPonVids.slice();
 			if (draft.includeMcast && draft.mcastVid)
 				checkVids.push(Number(draft.mcastVid));
+
+			var activeIptvDevs = (ctx.iptv && Array.isArray(ctx.iptv.active_pon_devs)) ? ctx.iptv.active_pon_devs : [];
+			if (!vidError && !portConflictErr && activeIptvDevs.length) {
+				checkVids.forEach(function(v) {
+					if (!portConflictErr && activeIptvDevs.indexOf(baseDev + '.' + v) !== -1)
+						portConflictErr = _('Subinterface %s.%d is currently occupied by IPTV Service.').format(baseDev, v);
+				});
+			}
+
+			var wan = ctx.wan || {};
 			var wanConflictDev = '';
 			if (wan.exists && wan.auto && wan.device) {
 				checkVids.forEach(function(v) {
@@ -1683,7 +2109,7 @@ return view.extend({
 			if (dsaBlocked)
 				blockReason = _('VLAN %d conflicts with reserved switch S-VLANs.').format(spec.vid);
 			else if (overMaxBridges)
-				blockReason = _('Exceeds the hardware limit of %d concurrent D-13 optical bridges (%d requested).').format(maxBridges, unionVids.length);
+				blockReason = _('Exceeds the hardware limit of %d concurrent D-13 optical bridges (%d requested).').format(maxBridges, totalBridges);
 			else if (vidError)
 				blockReason = vidError;
 			else if (!draft.selectedPorts.length)
@@ -1698,8 +2124,9 @@ return view.extend({
 			return {
 				batchPonVids: batchPonVids,
 				extraPairs: extraPairs,
+				mcUsedByOther: mcUsedByOther,
 				overMaxBridges: overMaxBridges,
-				totalBridges: unionVids.length,
+				totalBridges: totalBridges,
 				remainingBrLan: remainingBrLan,
 				lockTriggered: lockTriggered,
 				vidError: vidError,
@@ -1710,17 +2137,18 @@ return view.extend({
 			};
 		}
 
-		function renderPortsGrid(stCheck) {
+		function renderPortsGrid() {
+			var batchVids = getBatchPonVids();
 			var filteredSelected = [];
 			var chipNodes = lanPool.map(function(p) {
-				var disReason = getPortDisableReason(p, stCheck.batchPonVids);
+				var disReason = getPortDisableReason(p, batchVids);
 				var isSel = !disReason && draft.selectedPorts.indexOf(p.name) !== -1;
 				if (isSel)
 					filteredSelected.push(p.name);
 
 				var roleDesc = disReason;
 				if (!roleDesc) {
-					if (p.in_br_lan)
+					if (p.in_br_lan || (draft.mode === 'tagged' && returnedModeAPorts.indexOf(p.name) !== -1))
 						roleDesc = _('In br-lan');
 					else if (p.in_managed_bridge)
 						roleDesc = _('In %s').format(p.in_managed_bridge);
@@ -1728,10 +2156,13 @@ return view.extend({
 						roleDesc = _('Idle');
 				}
 				var speedLabel = p.carrier && p.speed > 0 ? (p.speed + 'M') : _('Down');
+				var chipDisabled = !!disReason || submitting;
 
 				return E('div', {
-					'class': 'zpon-port-chip' + (isSel ? ' is-selected' : '') + (disReason ? ' is-disabled' : ''),
+					'class': 'zpon-port-chip' + (isSel ? ' is-selected' : '') + (chipDisabled ? ' is-disabled' : ''),
 					'click': disReason ? null : function() {
+						if (submitting)
+							return;
 						var idx = draft.selectedPorts.indexOf(p.name);
 						if (idx === -1)
 							draft.selectedPorts.push(p.name);
@@ -1750,12 +2181,13 @@ return view.extend({
 				]);
 			});
 			draft.selectedPorts = filteredSelected;
+			var dynRemBrLan = computeRemainingBrLan(filteredSelected);
 
 			var helpNode = draft.mode === 'untagged'
 				? E('div', { 'class': 'zpon-form-help' }, [
 					_('Selected port(s) are pulled from br-lan; remaining br-lan management ports: '),
-					E('strong', {}, stCheck.remainingBrLan.length
-						? stCheck.remainingBrLan.join(', ')
+					E('strong', {}, dynRemBrLan.length
+						? dynRemBrLan.join(', ')
 						: _('0 (blocked by anti-lockout guard!)'))
 				])
 				: E('div', { 'class': 'zpon-form-help' },
@@ -1772,11 +2204,35 @@ return view.extend({
 			if (extraRow)
 				extraRow.style.display = draft.mode === 'tagged' ? '' : 'none';
 
+			if (rebuildPorts)
+				renderPortsGrid();
 			var stCheck = computeValidation();
-			if (rebuildPorts) {
-				renderPortsGrid(stCheck);
-				stCheck = computeValidation();
+
+			if (mcastChk && mcastLabelSpan) {
+				mcastLabelSpan.textContent = _('Join multicast %s.%d into %s (sets learning=0 & unicast_flood=0)').format(
+					baseDev, draft.mcastVid, targetBrName);
+				mcastChk.checked = !!draft.includeMcast;
+				mcastChk.disabled = submitting || (!!stCheck.mcUsedByOther && !draft.includeMcast);
+				if (mcastSel)
+					mcastSel.disabled = submitting;
+				if (mcastWarnNode) {
+					if (stCheck.mcUsedByOther) {
+						mcastWarnNode.textContent = _('Multicast %s.%d is already attached to %s.').format(
+							baseDev, draft.mcastVid, stCheck.mcUsedByOther);
+						mcastWarnNode.style.display = '';
+					} else {
+						mcastWarnNode.style.display = 'none';
+					}
+				}
 			}
+
+			extraControls.forEach(function(ctrl) {
+				ctrl.chk.checked = !!draft.extraSelected[ctrl.vid];
+				ctrl.chk.disabled = submitting;
+				if (ctrl.inp.value !== draft.extraLanVids[ctrl.vid])
+					ctrl.inp.value = draft.extraLanVids[ctrl.vid];
+				ctrl.inp.disabled = submitting;
+			});
 
 			var banners = [];
 			if (dsaBlocked) {
@@ -1805,20 +2261,25 @@ return view.extend({
 					E('span', {}, stCheck.vidError || stCheck.portConflictErr)
 				]));
 			}
+			detachWanChk = null;
 			if (stCheck.wanConflictDev) {
+				detachWanChk = E('input', {
+					'type': 'checkbox',
+					'checked': draft.detachWan ? 'checked' : null,
+					'disabled': submitting ? 'disabled' : null,
+					'change': function(ev) {
+						if (submitting)
+							return;
+						draft.detachWan = !!ev.target.checked;
+						evaluateState(false);
+					}
+				});
 				banners.push(E('div', { 'class': 'zpon-modal-banner is-warn' }, [
 					E('strong', {}, _('L3 WAN Mutual Exclusion:')),
 					E('span', {}, _('%s is currently active on this device\'s network.wan. Disable local WAN to hand PPPoE over to a downstream router.').format(
 						stCheck.wanConflictDev)),
 					E('label', { 'class': 'zpon-check-label', 'style': 'margin-top:4px;font-weight:600;' }, [
-						E('input', {
-							'type': 'checkbox',
-							'checked': draft.detachWan ? 'checked' : null,
-							'change': function(ev) {
-								draft.detachWan = !!ev.target.checked;
-								evaluateState(false);
-							}
-						}),
+						detachWanChk,
 						E('span', {}, _('Disable local network.wan (auto=0) before activating pure-L2 bridge'))
 					])
 				]));
@@ -1839,7 +2300,12 @@ return view.extend({
 				cliLines.push('  detach_wan=' + (draft.detachWan ? 1 : 0));
 			cliBox.textContent = cliLines.join(' \\\n');
 
-			submitBtn.disabled = !stCheck.canSubmit;
+			modeSel.disabled = submitting;
+			lanVidInp.disabled = submitting;
+			if (!rebuildPorts && submitting)
+				renderPortsGrid();
+			cancelBtn.disabled = submitting;
+			submitBtn.disabled = submitting || !stCheck.canSubmit;
 		}
 
 		evaluateState(true);
@@ -1884,8 +2350,8 @@ return view.extend({
 				]),
 				E('div', { 'class': 'zpon-modal-foot' }, [
 					E('span', { 'class': 'zpon-form-help' }, _('Active bridges appear immediately in the D-13 card below')),
-					E('div', { 'class': 'zpon-modal-foot-right' }, [
-						E('button', { 'class': 'zpon-btn', 'click': ui.hideModal }, _('Cancel')),
+					E('div', { 'class': 'zpon-modal-foot-right right' }, [
+						cancelBtn,
 						submitBtn
 					])
 				])
@@ -1895,23 +2361,50 @@ return view.extend({
 
 	openUnbindBridgeModal: function(brInfo) {
 		var self = this;
-		var brName = (brInfo && brInfo.bridge) || ('br-pon-' + brInfo.vid);
-		var vid = brInfo && brInfo.vid ? Number(brInfo.vid) : Number(String(brName).replace(/^br-pon-/, ''));
+		if (self.busy)
+			return;
+		var submitting = false;
+		var brName = (brInfo && brInfo.bridge) || ('br-pon-' + (brInfo && brInfo.vid));
+		var rawVid = (brInfo && brInfo.vid !== undefined && brInfo.vid !== null && brInfo.vid !== '')
+			? Number(brInfo.vid)
+			: (/^br-pon-[1-9]\d*$/.test(String(brName)) ? Number(String(brName).replace(/^br-pon-/, '')) : NaN);
+		var validVid = isValidVidNum(rawVid);
+		var vid = validVid ? rawVid : 0;
 		var isTagged = brInfo && brInfo.mode === 'tagged';
 		var lanDesc = (brInfo && Array.isArray(brInfo.lan_ifnames) && brInfo.lan_ifnames.length)
 			? brInfo.lan_ifnames.join(', ')
 			: ((brInfo && Array.isArray(brInfo.lan_ports) && brInfo.lan_ports.length) ? brInfo.lan_ports.join(', ') : '-');
 
-		var errBox = E('div', { 'class': 'zpon-modal-banner is-err', 'style': 'display:none;' });
+		var errBox = E('div', {
+			'class': 'zpon-modal-banner is-err',
+			'style': validVid ? 'display:none;' : ''
+		}, validVid ? '' : _('Invalid managed bridge VLAN ID (expected 1–4094).'));
+
+		var cancelBtn = E('button', {
+			'class': 'zpon-btn',
+			'click': function() {
+				if (submitting)
+					return;
+				ui.hideModal();
+			}
+		}, _('Cancel'));
+
 		var confirmBtn = E('button', {
 			'class': 'zpon-btn zpon-btn-danger',
+			'disabled': validVid ? null : 'disabled',
 			'click': function() {
+				if (submitting || self.busy || !validVid)
+					return;
 				errBox.style.display = 'none';
+				submitting = true;
+				self.busy = true;
+				self.refreshSeq++;
+				cancelBtn.disabled = true;
 				confirmBtn.disabled = true;
 				confirmBtn.textContent = _('Unbinding...');
-				self.busy = true;
 
 				api.unbindBridge({ vid: vid, bridge: brName }).then(function(res) {
+					submitting = false;
 					self.busy = false;
 					ui.hideModal();
 					var msg = _('Unbound optical L2 bridge %s.').format(brName);
@@ -1920,8 +2413,10 @@ return view.extend({
 					api.notify('info', msg);
 					return self.refreshView();
 				}).catch(function(err) {
+					submitting = false;
 					self.busy = false;
-					confirmBtn.disabled = false;
+					cancelBtn.disabled = false;
+					confirmBtn.disabled = !validVid;
 					confirmBtn.textContent = _('Unbind & Restore');
 					errBox.textContent = err && err.message ? err.message : String(err);
 					errBox.style.display = '';
@@ -1942,8 +2437,8 @@ return view.extend({
 				errBox,
 				E('div', { 'class': 'zpon-modal-foot' }, [
 					E('span', { 'class': 'zpon-form-help' }, _('Executes ubus call network reload after cleanup')),
-					E('div', { 'class': 'zpon-modal-foot-right' }, [
-						E('button', { 'class': 'zpon-btn', 'click': ui.hideModal }, _('Cancel')),
+					E('div', { 'class': 'zpon-modal-foot-right right' }, [
+						cancelBtn,
 						confirmBtn
 					])
 				])
@@ -1965,10 +2460,16 @@ return view.extend({
 
 	render: function(res) {
 		var self = this;
-		var pair = (res && res[0]) || [{}, [], {}];
-		this.statusData = pair[0] || {};
-		this.wanIfaces = Array.isArray(pair[1]) ? pair[1] : [];
-		this.bindContext = pair[2] || {};
+		var pair = (res && res[0]) || [null, null, null];
+		if (!res || res.seq === undefined || res.seq === this.refreshSeq) {
+			var stRes = pair[0] || { data: null, error: null };
+			this.loadError = stRes.error || null;
+			this.statusData = stRes.data || this.statusData || {};
+			this.wanIfaces = Array.isArray(pair[1]) ? pair[1] : (this.wanIfaces || []);
+			this.bindContext = pair[2] || this.bindContext || api.defaultBindContext();
+		} else if (!this.bindContext) {
+			this.bindContext = api.defaultBindContext();
+		}
 
 		this.rootEl = E('div', { 'class': 'zpon-root' }, this.buildDashboard());
 

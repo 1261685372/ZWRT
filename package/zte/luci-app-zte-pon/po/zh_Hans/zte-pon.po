@@ -1358,3 +1358,48 @@ msgstr "原被抽离的物理 LAN 口 (%s) 将无损归还回 br-lan，并自动
 
 msgid "Executes ubus call network reload after cleanup"
 msgstr "清理后自动执行 ubus call network reload"
+
+msgid "Failed to load PON binding context"
+msgstr "加载 PON 绑定上下文失败"
+
+msgid "Optional multicast VLAN ID (leave blank to clear)"
+msgstr "可选组播 VLAN ID（留空则清除）"
+
+msgid "Use OLT Multicast (%d)"
+msgstr "填入 OLT 组播 (%d)"
+
+msgid "Clear"
+msgstr "清空"
+
+msgid "IPTV binding requires a valid VLAN ID between 1 and 4094."
+msgstr "IPTV 绑定需要 1~4094 之间的有效 VLAN ID。"
+
+msgid "Multicast VLAN (%d) cannot be the same as the current IPTV service VLAN (%s). Please bind IPTV Service VLAN to another VLAN first."
+msgstr "组播 VLAN (%d) 不能与当前 IPTV 业务 VLAN (%s) 相同，请先将 IPTV 业务 VLAN 改绑至其他 VLAN。"
+
+msgid "Companion multicast VLAN ID must be an integer between 1 and 4094, or left blank to clear."
+msgstr "关联组播 VLAN ID 必须是 1~4094 的有效整数，或留空以清除。"
+
+msgid "Multicast VLAN %d conflicts with reserved internal switch S-VLANs (%s)."
+msgstr "组播 VLAN %d 与内置交换机保留 S-VLAN (%s) 冲突。"
+
+msgid "Multicast VLAN (%d) cannot be the same as the IPTV service VLAN (%d)."
+msgstr "组播 VLAN (%d) 不能与 IPTV 业务 VLAN (%d) 相同。"
+
+msgid "Optional 802.1Q multicast VLAN (mcast_vlan, 1–4094; detected OLT multicast VLAN %d). Leave blank to clear."
+msgstr "可选 802.1Q 组播 VLAN（mcast_vlan，1–4094；已检测到 OLT 组播 VLAN %d），留空则清除。"
+
+msgid "Optional 802.1Q multicast VLAN (mcast_vlan, 1–4094). Leave blank to clear or disable."
+msgstr "可选 802.1Q 组播 VLAN（mcast_vlan，1–4094），留空则清除或停用组播。"
+
+msgid "Invalid managed bridge VLAN ID (expected 1–4094)."
+msgstr "托管光桥接 VLAN ID 无效（需在 1–4094 之间）。"
+
+msgid "Subinterface %s is already attached to %s."
+msgstr "子接口 %s 已挂载至 %s。"
+
+msgid "Multicast VLAN %d conflicts with a selected unicast bridge VLAN; cannot bridge and multicast the same VLAN simultaneously."
+msgstr "组播 VLAN %d 与已勾选的单播桥接 VLAN 冲突，同一 VLAN 不能同时作为单播桥接与组播流。"
+
+msgid "Subinterface %s.%d is currently occupied by IPTV Service."
+msgstr "子接口 %s.%d 当前已被 IPTV 专网业务占用。"
