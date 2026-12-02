@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <syslog.h>
 #include <sys/types.h>
 #include <linux/zte_pon.h>
 
@@ -497,6 +498,9 @@ struct zte_pond_ctx {
 void zte_pond_log_event(struct zte_pond_ctx *ctx, const char *type,
 			const char *fmt, ...)
 	__attribute__((format(printf, 3, 4)));
+void zte_pond_log_event_prio(struct zte_pond_ctx *ctx, int prio,
+			     const char *type, const char *fmt, ...)
+	__attribute__((format(printf, 4, 5)));
 
 /* AES-128, AES-CMAC (RFC 4493) & HMAC-SHA-256 (RFC 2104 / ITU-T G.988 9.13.11) */
 void zte_aes128_encrypt(const uint8_t key[16], const uint8_t in[16],

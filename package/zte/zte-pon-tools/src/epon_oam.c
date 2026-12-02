@@ -381,9 +381,9 @@ static void handle_ctc_churning(struct zte_pond_ctx *ctx,
 		ch.mode = 0; /* Triple Churning */
 		memcpy(ch.key, ctx->oam_churning_key, key_len);
 		if (ioctl(ctx->pon_fd, ZTE_PON_IOC_SET_EPON_CHURNING, &ch) < 0) {
-			zte_pond_log_event(ctx, "oam",
-					   "EPON churning ioctl failed: %s",
-					   strerror(errno));
+			zte_pond_log_event_prio(ctx, LOG_ERR, "oam",
+						"EPON churning ioctl failed: %s",
+						strerror(errno));
 		}
 		zte_secure_zero(&ch, sizeof(ch));
 	}
@@ -464,8 +464,8 @@ static void handle_ctc_auth(struct zte_pond_ctx *ctx,
 					    ZTE_PON_IOC_SET_EPON_CTRL, &ctrl);
 			}
 #endif
-			zte_pond_log_event(ctx, "oam",
-					   "CTC LOID auth SUCCESS");
+			zte_pond_log_event_prio(ctx, LOG_NOTICE, "oam",
+						"CTC LOID auth SUCCESS");
 		} else {
 			uint8_t fail = (len >= 8U) ? p[7] : 0xffU;
 
@@ -474,9 +474,9 @@ static void handle_ctc_auth(struct zte_pond_ctx *ctx,
 			ctx->auth_status_dirty = true;
 			snprintf(ctx->backend_state,
 				 sizeof(ctx->backend_state), "auth_failed");
-			zte_pond_log_event(ctx, "oam",
-					   "CTC LOID auth failed code=0x03 fail=%u",
-					   (unsigned int)fail);
+			zte_pond_log_event_prio(ctx, LOG_WARNING, "oam",
+						"CTC LOID auth failed code=0x03 fail=%u",
+						(unsigned int)fail);
 		}
 	} else if (auth_code == 0x04U) {
 		/* CTC Auth Failure (Length=1, p[7]: 1=no LOID, 2=bad pwd, 3=conflict) */
@@ -505,10 +505,10 @@ static void handle_ctc_auth(struct zte_pond_ctx *ctx,
 			(void)ioctl(ctx->pon_fd, ZTE_PON_IOC_SET_EPON_CTRL, &ctrl);
 		}
 #endif
-		zte_pond_log_event(ctx, "oam",
-				   "CTC LOID auth FAILURE (reason=%u: %s), silencing 60s",
-				   (unsigned int)fail,
-				   zte_auth_meaning_str(ctx->auth_status));
+		zte_pond_log_event_prio(ctx, LOG_WARNING, "oam",
+					"CTC LOID auth FAILURE (reason=%u: %s), silencing 60s",
+					(unsigned int)fail,
+					zte_auth_meaning_str(ctx->auth_status));
 	}
 }
 
@@ -892,8 +892,8 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 						snprintf(ctx->backend_state,
 							 sizeof(ctx->backend_state),
 							 "oam_auth");
-					zte_pond_log_event(
-						ctx, "oam",
+					zte_pond_log_event_prio(
+						ctx, LOG_NOTICE, "oam",
 						"CTC Ext OAM discovery complete (ver=0x%02x)",
 						(unsigned int)ext_ver);
 				}
@@ -912,8 +912,8 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 				ctx->datapath_due_ms = zte_mono_ms();
 				snprintf(ctx->backend_state,
 					 sizeof(ctx->backend_state), "ready");
-				zte_pond_log_event(
-					ctx, "oam",
+				zte_pond_log_event_prio(
+					ctx, LOG_NOTICE, "oam",
 					"IEEE 802.3ah OAM discovery complete");
 			}
 			/* 1:1 immediate keepalive reply with unchanged Revision */

@@ -336,8 +336,9 @@ static int16_t alloc_table_slot(struct zte_pond_ctx *ctx)
 			return (int16_t)i;
 		}
 	}
-	zte_pond_log_event(ctx, "omci", "WARNING: table pool full (%u slots)",
-			   (unsigned int)ZTE_MAX_TABLE_SLOTS);
+	zte_pond_log_event_prio(ctx, LOG_WARNING, "omci",
+				"WARNING: table pool full (%u slots)",
+				(unsigned int)ZTE_MAX_TABLE_SLOTS);
 	return -1;
 }
 
@@ -498,11 +499,11 @@ static struct zte_omci_me *mib_instantiate(struct zte_pond_ctx *ctx,
 	}
 	if (!e) {
 		if (ctx->mib_count >= ZTE_MAX_MIBS) {
-			zte_pond_log_event(ctx, "omci",
-					   "WARNING: MIB pool full (%u), failed ME %u.%u",
-					   (unsigned int)ZTE_MAX_MIBS,
-					   (unsigned int)spec->class_id,
-					   (unsigned int)entity_id);
+			zte_pond_log_event_prio(ctx, LOG_WARNING, "omci",
+						"WARNING: MIB pool full (%u), failed ME %u.%u",
+						(unsigned int)ZTE_MAX_MIBS,
+						(unsigned int)spec->class_id,
+						(unsigned int)entity_id);
 			return NULL;
 		}
 		e = &ctx->mibs[ctx->mib_count++];
@@ -1287,7 +1288,8 @@ static bool me332_run_step2(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 		set_u8(esc, 9, st);
 		ctx->esc_auth_state = st;
 		mib_queue_avc(ctx, 332, 0, attr_bit(9), &st, 1U);
-		zte_pond_log_event(ctx, "me332", "Step 2 OLT mutual auth mismatch (state=4)");
+		zte_pond_log_event_prio(ctx, LOG_WARNING, "me332",
+					"Step 2 OLT mutual auth mismatch (state=4)");
 		return true;
 	}
 
@@ -1313,9 +1315,10 @@ static bool me332_run_step2(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 
 	mib_queue_avc(ctx, 332, 0, attr_bit(10), msk_name, 16U);
 	mib_queue_avc(ctx, 332, 0, attr_bit(9), &st, 1U);
-	zte_pond_log_event(ctx, "me332", "Step2 mutual auth OK, MSK derived (%s)",
-			   matched_crypto == ZTE_ESC_CRYPTO_HMAC_SHA256 ? "ITU-HMAC-SHA256" :
-			   (matched_mode == ZTE_ENH_ROW_ZTE17 ? "ZTE-17B" : "ITU-16B"));
+	zte_pond_log_event_prio(ctx, LOG_NOTICE, "me332",
+				"Step2 mutual auth OK, MSK derived (%s)",
+				matched_crypto == ZTE_ESC_CRYPTO_HMAC_SHA256 ? "ITU-HMAC-SHA256" :
+				(matched_mode == ZTE_ENH_ROW_ZTE17 ? "ZTE-17B" : "ITU-16B"));
 
 	zte_secure_zero(msk, sizeof(msk));
 	zte_secure_zero(msk_name, sizeof(msk_name));
@@ -1937,7 +1940,9 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 	case OMCI_ACT_MIB_RESET:
 		zte_omci_mib_reset(ctx);
 		mark_datapath_dirty(ctx);
-		zte_pond_log_event(ctx, "omci", "MIB Reset completed");
+		zte_pond_log_event(ctx, "omci",
+				   "MIB Reset completed (TCI=%#06x)",
+				   (unsigned int)tci);
 		*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
 					       class_id, entity_id,
 					       OMCI_RES_SUCCESS, tx, tx_cap);
@@ -2197,11 +2202,15 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 				    (class_id == 65529 && idx == 4U)) {
 					ctx->auth_status = (int)v[0];
 					ctx->auth_status_dirty = true;
-					zte_pond_log_event(ctx, "auth",
-							   "OLT set auth status=%u (%s) via ME %u",
-							   (unsigned int)v[0],
-							   zte_auth_meaning_str((int)v[0]),
-							   (unsigned int)class_id);
+					zte_pond_log_event_prio(
+						ctx,
+						v[0] >= 2U ? LOG_WARNING :
+						(v[0] == 1U ? LOG_NOTICE : LOG_INFO),
+						"auth",
+						"OLT set auth status=%u (%s) via ME %u",
+						(unsigned int)v[0],
+						zte_auth_meaning_str((int)v[0]),
+						(unsigned int)class_id);
 				}
 			}
 		}
