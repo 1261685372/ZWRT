@@ -24,8 +24,7 @@ log_msg() {
 	mkdir -p "$RUNTIME_DIR"
 	local logf="$RUNTIME_DIR/prism.log" sz=0
 	if [ -f "$logf" ]; then
-		sz="$(wc -c < "$logf" 2>/dev/null | tr -d ' ' || echo 0)"
-		case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+		sz="$(file_size_bytes "$logf")"
 		if [ "$sz" -gt 65536 ]; then
 			tail -n 250 "$logf" > "${logf}.trim.$$" 2>/dev/null && \
 				mv -f "${logf}.trim.$$" "$logf" 2>/dev/null || rm -f "${logf}.trim.$$"
@@ -68,9 +67,14 @@ is_tcp_port_listening() {
 }
 
 file_size_bytes() {
-	local f="${1:-}" sz=0
+	local f="${1:-}" sz=""
 	[ -f "$f" ] || { printf '0\n'; return 0; }
-	sz="$(wc -c < "$f" 2>/dev/null | tr -d ' ' || echo 0)"
+	sz="$(stat -L -c %s "$f" 2>/dev/null || true)"
+	case "$sz" in
+		''|*[!0-9]*)
+			sz="$(ls -Ln "$f" 2>/dev/null | awk '{print $5; exit}' || true)"
+			;;
+	esac
 	case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
 	printf '%s\n' "$sz"
 }
@@ -1162,10 +1166,11 @@ cmd_post_up() {
 	mkdir -p /var/lock "$RUNTIME_DIR"
 	exec 9>"$POSTUP_LOCK_FILE" && flock -n 9 || exit 0
 	load_uci_cfg
-	local i=0 pid="" idx1="" idx2=""
+	local i=0 pid="" idx1="" idx2="" seen_pid=0 fw_tries=0
 	log_msg "post-up: waiting for TUN interface $CFG_TUN_DEV"
 	while [ "$i" -lt 120 ]; do
 		pid="$(pgrep -f "$RUNTIME_DIR/config.yaml" 2>/dev/null | head -n 1 || true)"
+		[ -n "$pid" ] && seen_pid=1
 		if [ -n "$pid" ] && [ -r "/sys/class/net/$CFG_TUN_DEV/ifindex" ]; then
 			idx1="$(cat "/sys/class/net/$CFG_TUN_DEV/ifindex" 2>/dev/null || true)"
 			if [ "$i" -eq 0 ]; then
@@ -1180,10 +1185,13 @@ cmd_post_up() {
 					flush_reserved_mem >/dev/null 2>&1 || true
 					return 0
 				fi
-				return 1
+				fw_tries=$((fw_tries + 1))
+				if [ "$fw_tries" -ge 3 ]; then
+					return 1
+				fi
 			fi
 		fi
-		if [ $((i % 10)) -eq 5 ] && [ -z "$pid" ]; then
+		if [ -z "$pid" ] && { { [ "$seen_pid" -eq 1 ] && [ $((i % 10)) -eq 5 ]; } || [ "$i" -ge 20 ]; }; then
 			set_last_error "mihomo core exited before creating $CFG_TUN_DEV (check logs for YAML/GeoIP/TUN error)"
 			return 1
 		fi

@@ -38,12 +38,25 @@ safe_profile_path() {
 	esac
 }
 
+file_size_bytes() {
+	local f="${1:-}" sz=""
+	[ -f "$f" ] || { printf '0\n'; return 0; }
+	sz="$(stat -L -c %s "$f" 2>/dev/null || true)"
+	case "$sz" in
+		''|*[!0-9]*)
+			sz="$(ls -Ln "$f" 2>/dev/null | awk '{print $5; exit}' || true)"
+			;;
+	esac
+	case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+	printf '%s\n' "$sz"
+}
+
 read_input_json() {
 	local tmp="/tmp/prism_rpc_in.$$"
 	RPC_INPUT_BYTES=0
 	cat > "$tmp" 2>/dev/null || true
 	if [ -s "$tmp" ]; then
-		RPC_INPUT_BYTES="$(wc -c < "$tmp" 2>/dev/null | tr -d ' ' || echo 0)"
+		RPC_INPUT_BYTES="$(file_size_bytes "$tmp")"
 		json_load_file "$tmp" 2>/dev/null || true
 	fi
 	rm -f "$tmp"
@@ -123,10 +136,7 @@ case "$1" in
 					exit 0
 				fi
 				"$CTL" prepare >/dev/null 2>&1 || true
-				sz=0
-				if [ -f "$target" ]; then
-					sz="$(wc -c < "$target" 2>/dev/null | tr -d ' ' || echo 0)"
-				fi
+				sz="$(file_size_bytes "$target")"
 				if [ "${sz:-0}" -gt 98304 ]; then
 					json_init
 					json_add_boolean ok 1
