@@ -50,6 +50,17 @@
     --model_background: #ffffff;
     --model_text_color: #333333;
     --scrollbar_color:#d0d0d0;
+    color-scheme: light;
+    --background-color-high: #ffffff;
+    --background-color-medium: #f8fafc;
+    --background-color-low: #f1f4f5;
+    --text-color-high: #1e293b;
+    --text-color-medium: #475569;
+    --text-color-low: #64748b;
+    --border-color-high: #cbd5e1;
+    --border-color-medium: #e2e8f0;
+    --border-color-low: #f1f5f9;
+    --primary-color-high: #2563eb;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -79,7 +90,7 @@
     --input_border: 1px solid #4d4d4d;
     --mainleftbg_color: #000;
     --bttext_color: #fefefe;
-    --badgebg_color: #fefefe;
+    --badgebg_color: #2c2c2e;
     --badge_border: #3d3d40 1px solid;
     --progressbar_color: #6d6d6d;
     --progressbar: #5ea69b;
@@ -92,6 +103,17 @@
     --model_background: #2c2c2e;
     --model_text_color: #fefefe;
     --scrollbar_color:#4a4a4a;
+    color-scheme: dark;
+    --background-color-high: #1c1c1e;
+    --background-color-medium: #26262a;
+    --background-color-low: #121214;
+    --text-color-high: #f1f5f9;
+    --text-color-medium: #cbd5e1;
+    --text-color-low: #94a3b8;
+    --border-color-high: #475569;
+    --border-color-medium: #334155;
+    --border-color-low: #27272a;
+    --primary-color-high: #60a5fa;
   }
 }
 
@@ -2093,7 +2115,10 @@ body.modal-overlay-active #modal_overlay .modal.cbi-modal .cbi-section-node-tabb
 	right: 10000px;
 	bottom: 0;
 	left: -10000px;
-	overflow-y: scroll;
+	padding: 0 .75rem;
+	box-sizing: border-box;
+	overflow-y: auto;
+	overflow-x: hidden;
 	transition: opacity .125s ease-in;
 	opacity: 0;
 	background: rgba(0, 0, 0, .7);
@@ -2104,23 +2129,27 @@ body.modal-overlay-active #modal_overlay .modal.cbi-modal .cbi-section-node-tabb
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    width: 90%;
+    box-sizing: border-box;
+    width: min(720px, calc(100vw - 2rem));
     min-width: 270px;
-    max-width: 600px;
+    max-width: calc(100vw - 2rem);
     min-height: 32px;
-    margin: 5em auto;
+    margin: 1.5rem auto;
     padding: 1em;
-    border-radius: 5px !important;
+    border-radius: 8px;
     background: var(--model_background);
-    box-shadow: 0 2px 2px 0 rgb(0 0 0 / 16%), 0 0 2px 0 rgb(0 0 0 / 12%);
+    color: var(--model_text_color);
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
 }
 
 
 .modal > * {
 	line-height: normal;
 	flex-basis: 100%;
-	margin-bottom: .5em;
+	min-width: 0;
 	max-width: 100%;
+	box-sizing: border-box;
+	margin-bottom: .5em;
 }
 
 .modal > pre,
@@ -4532,34 +4561,24 @@ button.cbi-button {
     border-bottom-color: var(--active_color);
 }
 
-.modal {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    width: 90%;
-    max-width: 600px;
-    min-height: 32px;
-    margin: 5em auto;
-    padding: 1em;
-    border-radius: 8px;
-    background: var(--model_background);
-    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
-}
-
-.modal > * {
-    flex-basis: 100%;
-    margin-bottom: 0.5em;
-}
-
 .modal > h4 {
-    color: var(--text_color);
-    margin-bottom: 1em;
+    color: var(--model_text_color);
+    margin-top: 0;
+    margin-bottom: 0.75em;
 }
 
 .modal > .btn,
 .modal > .cbi-button {
     flex-basis: auto;
     margin: 0.25em;
+}
+
+#modal_overlay .modal input:not([type="checkbox"]):not([type="radio"]),
+#modal_overlay .modal select,
+#modal_overlay .modal textarea {
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
 }
 
 [data-page="admin-network-wireless"] #modal_overlay > .modal.cbi-modal {
