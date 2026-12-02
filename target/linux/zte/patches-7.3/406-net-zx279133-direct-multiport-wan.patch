@@ -5367,7 +5367,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	/*
 +	 * D-14 @ PC 7024..7031 (hook PC 606 no_pc: 607 -> 7024):
 +	 * Multi-port LAN ingress SMAC upload PLCR (CALL 2450, buckets 0x414+slot).
-+	 * On PC 561, SPR[10][2]==iswanport skips PC 598..606 on WAN ports; LAN
++	 * On PC 561, SPR[12][17]==iswanport skips PC 598..606 on WAN ports; LAN
 +	 * frames already verified SDT 9 SMAC HIT + port match at PC 598..606 with
 +	 * RES[4..7] live. Restores SPR[8][0]=0 at PC 7028 before PC 609 (CALL 1873
 +	 * -> PC 1882) and keeps PC 607 & PC 6896..7023 free for D-13 v2 L2BR.
@@ -5473,7 +5473,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +
 +	for (i = 0; i < 4; i++)
 +		block[i] = get_unaligned_be64(fw->data + 16 + (604 + i) * 8);
-+	/* PC 606: no_pc -> 7024 (D-14), yes_pc -> 1145 (CPU SMAC re-learn on LAN roam) */
++	/* PC 606: no_pc -> 7024 (D-14), yes_pc -> 1145 (RES[4][30] sa_drop; PC 605 punts roam) */
 +	block[2] = 0x01080db8023ccbc0ULL;
 +	ret = zx279133_ppu_hash_write(eth, 604, block);
 +	if (ret)
@@ -7051,7 +7051,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	0x01080dbc0d79b220ULL, /* 6898: SPR[12][17] (0x3220, SPA attr19 iswanport) ? pon_in : lan_in (ext) */
 +	0x0290da700005c405ULL, /* 6899: ZX279132 default: in_port != 0 -> oem_607 */
 +	0x0000000000000000ULL, /* 6900: ZX279132 align NOP (patched on ZX279133 for port 0/6) */
-+	0x0290da940005c422ULL, /* 6901: tag_cnt != 1 -> oem_607 */
++	0x0290da940005c442ULL, /* 6901: tag_cnt != 2 (1x 802.1Q tag) -> oem_607 */
 +	0x0000000000000000ULL, /* 6902: br0 wire_vid cbr (default inactive NOP) */
 +	0x0000000000000000ULL, /* 6903: br1 wire_vid cbr (default inactive NOP) */
 +	0x0000000000000000ULL, /* 6904: br2 wire_vid cbr (default inactive NOP) */
@@ -7147,9 +7147,9 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	0x04000018000001c9ULL, /* 6994: ST_PKT16 [new_L2+14] <- SPR[3][15:0] (pon_tci) */
 +	0x0102840000000520ULL, /* 6995: SPR[10][2] <- 0 (no policer) */
 +	0x01080daa80b58520ULL, /* 6996: -> PC 363 (TM USCH) */
-+	0x0690227024b724a5ULL, /* 6997: SPR[7] = da_port ^ in_port (OEM PC 605) */
-+	0x0104200000000528ULL, /* 6998: SPR[16][24:16] <- 0 (SSCH Q0, RAW guard for SPR[7]) */
-+	0x0108031b8dac4bc0ULL, /* 6999: da_port != in_port ? ok : punt CPU (hairpin) */
++	0x0690307024b6e0a5ULL, /* 6997: BREG in_port == da_port -> PC 1591 (hairpin CPU punt) */
++	0x0104200000000528ULL, /* 6998: SPR[16][24:16] <- 0 (SSCH Q0) */
++	0x0000000000000000ULL, /* 6999: NOP (hairpin check folded into PC 6997) */
 +	0x0290da1100042000ULL, /* 7000: in_tagged == 0 (untag -> untag) -> PC 7009 */
 +	0x029030a18006e007ULL, /* 7001: pkt_len < 64 (tag -> untag runt) -> punt CPU (keeps SPR[10][2]) */
 +	0x050180a400000527ULL, /* 7002: SPR[6][7:0] <- L2_off (OEM PC 869) */
@@ -7178,7 +7178,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +
 +/* Ext: PC 7032..7175 (144 words) */
 +static const u64 zx279133_l2br_d13_ext_tmpl[ZX279133_PPU_L2BR_D13_EXT_WORDS] = {
-+	0x0290dc940002a022ULL, /* 7032: tag_cnt == 1 -> tg_in */
++	0x0290dc940002a042ULL, /* 7032: tag_cnt == 2 (1x 802.1Q tag) -> tg_in */
 +	0x0290da940005c402ULL, /* 7033: tag_cnt != 0 (QinQ) -> oem_607 */
 +	0x01080dbd8db70520ULL, /* 7034: ut_in[0]: default jmp oem_607 (patched with packed port cbrs) */
 +	0x0000000000000000ULL, /* 7035: ut_in[1]: dynamic cbr / jmp slot */
@@ -7292,9 +7292,9 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	0x0000000000000000ULL, /* 7143: eg_lan_3[5]: dynamic port cbr / untag jmp */
 +	0x0000000000000000ULL, /* 7144: eg_lan_3[6]: dynamic port cbr / untag jmp */
 +	0x01080df50daa8520ULL, /* 7145: eg_lan_3[7]: fallback -> eg_lan_out_untag */
-+	0x0690227024b724a5ULL, /* 7146: eg_lan_out_tag: SPR[7] = da_port ^ in_port (OEM PC 605) */
-+	0x0104200000000528ULL, /* 7147: eg_lan_out_tag: SPR[16][24:16] <- 0 (SSCH Q0, RAW guard SPR[7]) */
-+	0x0108031b8df6cbc0ULL, /* 7148: eg_lan_out_tag: da_port != in_port ? ok : punt CPU (hairpin) */
++	0x0690307024b6e0a5ULL, /* 7146: eg_lan_out_tag: BREG in_port == da_port -> PC 1591 (hairpin) */
++	0x0104200000000528ULL, /* 7147: eg_lan_out_tag: SPR[16][24:16] <- 0 (SSCH Q0) */
++	0x0000000000000000ULL, /* 7148: eg_lan_out_tag: NOP (hairpin check folded into PC 7146) */
 +	0x0503c12580000525ULL, /* 7149: eg_lan_out_tag: SPR[15][5:0] <- da_port */
 +	0x0105d00000000524ULL, /* 7150: eg_lan_out_tag: SPR[23][12:8] <- 0 (no meter) */
 +	0x0102840000000520ULL, /* 7151: eg_lan_out_tag: SPR[10][2] <- 0 (clear policer_en) */
