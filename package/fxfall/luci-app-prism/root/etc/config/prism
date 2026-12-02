@@ -1,6 +1,7 @@
 config main 'config'
 	option enabled '0'
 	option mode 'rule'
+	option log_level 'warning'
 	option ipv6 '1'
 	option core_mode 'github'
 	option core_path '/etc/prism/core/mihomo'

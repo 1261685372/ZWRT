@@ -165,6 +165,7 @@ load_uci_cfg() {
 	config_load prism
 	config_get CFG_ENABLED config enabled "0"
 	config_get CFG_MODE config mode "rule"
+	config_get CFG_LOG_LEVEL config log_level "warning"
 	config_get CFG_IPV6 config ipv6 "1"
 	config_get CFG_CORE_MODE config core_mode "github"
 	config_get CFG_CORE_PATH config core_path "/etc/prism/core/mihomo"
@@ -459,6 +460,11 @@ write_runtime_yaml_to() {
 	local ui_url="${gh_pfx}https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip"
 
 	local out="${dst_yaml}.next.$$"
+	local log_lvl="warning"
+	case "${CFG_LOG_LEVEL:-warning}" in
+		silent|error|warning|info|debug) log_lvl="$CFG_LOG_LEVEL" ;;
+	esac
+
 	local crules_file="$RUNTIME_DIR/custom_rules.frag.$$"
 	cat > "$out" <<EOF
 mixed-port: ${CFG_MIXED_PORT}
@@ -466,7 +472,7 @@ allow-lan: true
 bind-address: "*"
 mode: ${CFG_MODE}
 ipv6: ${bool_v6}
-log-level: info
+log-level: ${log_lvl}
 unified-delay: true
 tcp-concurrent: true
 routing-mark: ${CFG_ROUTING_MARK}
