@@ -1963,7 +1963,8 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 
 	case OMCI_ACT_MIB_UPLOAD_NEXT: {
 		uint16_t seq;
-		uint8_t body[32];
+		uint8_t body[40];
+		size_t hdr;
 
 		if (payload_len < 2U) {
 			*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
@@ -1973,14 +1974,22 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		}
 		seq = get_be16(payload);
 		memset(body, 0, sizeof(body));
+		/*
+		 * The extended form prefixes the attributes with their length;
+		 * the baseline form starts straight at the class.  Both start
+		 * with the same class/instance/mask triple after that.
+		 */
+		hdr = (dev_id == 0x0bU) ? 2U : 0U;
 		if (seq < ctx->upload_count) {
 			const struct zte_omci_upload_rec *r = &ctx->upload_recs[seq];
-			size_t blen = 6U + r->val_len;
+			size_t blen = hdr + 6U + r->val_len;
 
-			put_be16(&body[0], r->class_id);
-			put_be16(&body[2], r->entity_id);
-			put_be16(&body[4], r->mask);
-			memcpy(&body[6], r->vals, r->val_len);
+			if (hdr)
+				put_be16(&body[0], (uint16_t)r->val_len);
+			put_be16(&body[hdr + 0U], r->class_id);
+			put_be16(&body[hdr + 2U], r->entity_id);
+			put_be16(&body[hdr + 4U], r->mask);
+			memcpy(&body[hdr + 6U], r->vals, r->val_len);
 			ctx->last_tx = (struct zte_pond_last_tx){
 				true, tci, class_id, entity_id, action, OMCI_RES_SUCCESS
 			};
@@ -1989,10 +1998,11 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 						       dev_id == 0x0bU ? blen : 32U,
 						       tx, tx_cap);
 		} else {
-			/* Out-of-range seq: empty ME class 0x0000 terminator */
+			/* End of MIB: an empty extended content, zero padding for
+			 * the fixed-size baseline message. */
 			*tx_len_out = format_omci_resp(tci, action, dev_id,
 						       class_id, entity_id, body,
-						       dev_id == 0x0bU ? 6U : 32U,
+						       dev_id == 0x0bU ? 0U : 32U,
 						       tx, tx_cap);
 		}
 		return 0;
@@ -2375,8 +2385,21 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		};
 
 		if (dev_id == 0x0bU) {
-			put_be16(&body[3U + vlen], opt_mask);
-			put_be16(&body[5U + vlen], unexec_mask);
+			/*
+			 * Extended Get response layout is
+			 *   result(1) | attribute mask(2) | optional-attribute
+			 *   mask(2) | execution mask(2) | values
+			 * i.e. the two extra masks sit BEFORE the values. The
+			 * baseline format instead pins them to fixed trailing
+			 * offsets, which is why this branch had them appended
+			 * after the values: an OLT that parses the extended form
+			 * then reads our first four value bytes as the masks and
+			 * every attribute is shifted by four.
+			 */
+			if (vlen > 0U)
+				memmove(&body[7], &body[3], vlen);
+			put_be16(&body[3], opt_mask);
+			put_be16(&body[5], unexec_mask);
 			*tx_len_out = format_omci_resp(tci, action, dev_id,
 						       class_id, entity_id,
 						       body, 7U + vlen, tx, tx_cap);
