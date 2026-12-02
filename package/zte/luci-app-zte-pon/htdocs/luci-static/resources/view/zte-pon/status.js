@@ -598,15 +598,45 @@ return view.extend({
 			])
 		]);
 
+		var isEpon = !!(drv.epon || (pond && pond.protocol === 'oam'));
+		var epon = drv.epon || {};
 		var tcontGemVlan = pond
 			? [pond.tcont_count || 0, pond.gem_port_count || 0, pond.vlan_rule_count || 0].join(' / ')
 			: '-';
 
-		var protoCard = E('section', { 'class': 'zpon-card' }, [
-			E('div', { 'class': 'zpon-card-header' }, [
-				E('h3', { 'class': 'zpon-card-title' }, _('Protocol & Reliability Counters'))
-			]),
-			E('div', { 'class': 'zpon-kv' }, [
+		var protoRows;
+		if (isEpon) {
+			var llidStr = epon.registered && epon.assigned_llid !== undefined && epon.assigned_llid !== 65535
+				? epon.assigned_llid + ' (0x' + Number(epon.assigned_llid).toString(16) + ')'
+				: '-';
+			var ctcStr = pond
+				? ((pond.oam_discovery_complete ? _('Complete') : _('Pending')) + ' · ' +
+				   (pond.oam_ctc_supported ? ('CTC ' + (pond.oam_ctc_version || '')) : (pond.oam_profile || 'ctc')))
+				: '-';
+			var churnStr = epon.churning_active
+				? (_('Active') + ' (idx=' + (epon.churning_key_idx || 0) + ', keys=' + api.fmtNum(epon.churning_keys_set) + ')')
+				: _('Inactive');
+			var fecStr = (epon.fec_rx_en ? 'RX:ON' : 'RX:OFF') + ' / ' + (epon.fec_tx_en ? 'TX:ON' : 'TX:OFF') +
+				' (' + _('corr') + '=' + api.fmtNum(epon.fec_corr_cwds) +
+				', ' + _('uncorr') + '=' + api.fmtNum(epon.fec_uncorr_blks) + ')';
+			protoRows = [
+				renderKvRow(_('Assigned LLID'), llidStr),
+				renderKvRow(_('MPCP GATE (Disc / Norm)'), api.fmtNum(epon.mpcp_rx_disgate) + ' / ' + api.fmtNum(epon.mpcp_rx_norgate)),
+				renderKvRow(_('MPCP Reg / Req / Ack / Rpt'),
+					[api.fmtNum(epon.mpcp_rx_register), api.fmtNum(epon.mpcp_tx_reg_req),
+					 api.fmtNum(epon.mpcp_tx_reg_ack), api.fmtNum(epon.mpcp_tx_report)].join(' / ')),
+				renderKvRow(_('OAM Discovery'), ctcStr),
+				renderKvRow(_('OAM RX / TX'), api.fmtNum(epon.rx_oam_cnt !== undefined ? epon.rx_oam_cnt : drv.omci_rx_cnt) + ' / ' +
+					api.fmtNum(epon.tx_oam_cnt !== undefined ? epon.tx_oam_cnt : drv.omci_tx_cnt)),
+				renderKvRow(_('Triple Churning'), churnStr),
+				renderKvRow(_('FEC / Codewords'), fecStr),
+				renderKvRow(_('DS Sync / LLID Ctrl'), (epon.dn_sync_reg || '-') + ' / ' + (epon.reg_state_reg || '-')),
+				renderKvRow(_('Hardware IRQs'), api.fmtNum(drv.irq_cnt)),
+				renderKvRow(_('MPCP NACK / Dereg / CRC32'),
+					[api.fmtNum(epon.mpcp_nack_cnt), api.fmtNum(epon.mpcp_dereg_cnt), api.fmtNum(epon.rx_crc32_errs)].join(' / '))
+			];
+		} else {
+			protoRows = [
 				renderKvRow(_('PLOAM RX / TX'), api.fmtNum(drv.ploam_rx_cnt) + ' / ' + api.fmtNum(drv.ploam_tx_cnt)),
 				renderKvRow(_('Last PLOAM ID'), drv.last_ploam_id),
 				renderKvRow(_('OMCI RX / TX'), api.fmtNum(drv.omci_rx_cnt) + ' / ' + api.fmtNum(drv.omci_tx_cnt)),
@@ -617,7 +647,14 @@ return view.extend({
 				renderKvRow(_('FIFO / O5 Recoveries'), api.fmtNum(drv.fifo_recoveries) + ' / ' + api.fmtNum(drv.o5_stall_recoveries)),
 				renderKvRow(_('T-CONT / GEM / VLAN Rules'), tcontGemVlan),
 				renderKvRow(_('OMCI Parse Errors'), pond ? api.fmtNum(pond.parse_errors) : '0')
-			])
+			];
+		}
+
+		var protoCard = E('section', { 'class': 'zpon-card' }, [
+			E('div', { 'class': 'zpon-card-header' }, [
+				E('h3', { 'class': 'zpon-card-title' }, _('Protocol & Reliability Counters'))
+			]),
+			E('div', { 'class': 'zpon-kv' }, protoRows)
 		]);
 
 		return E('div', { 'class': 'zpon-grid-2' }, [physCard, protoCard]);

@@ -577,10 +577,11 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 	is_epon = zte_mode_is_epon(info.pon_mode);
 
 	if (is_epon) {
-		bool link_ok = info.initialized && !info.rx_los && info.ds_synced;
+		bool mpcp_up = info.initialized && !info.rx_los &&
+			       info.onu_state >= 5U;
 		bool no_signal = info.rx_los || !info.ds_synced;
 
-		if (link_ok) {
+		if (mpcp_up) {
 			pon_mode = 2;
 			los_mode = 0;
 		} else if (no_signal) {
@@ -591,18 +592,46 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 			los_mode = 0;
 		}
 
-		if (link_ok && ctx->oam_fd < 0)
-			(void)zte_oam_open_socket(ctx);
-		if (!link_ok && ctx->channel_available) {
-			ctx->channel_available = false;
-			ctx->service_ready = false;
-			ctx->flow_count = 0;
-			zte_oam_reset_state(ctx);
-			snprintf(ctx->backend_state, sizeof(ctx->backend_state), "waiting_link");
-			push_datapath_to_kernel(ctx);
+		if (mpcp_up) {
+			if (ctx->oam_fd < 0)
+				(void)zte_oam_open_socket(ctx);
+			if (ctx->last_onu_state < 5U) {
+				zte_oam_reset_state(ctx);
+				ctx->auth_status = -1;
+				ctx->auth_status_dirty = false;
+				snprintf(ctx->backend_state,
+					 sizeof(ctx->backend_state),
+					 "oam_discovery");
+				zte_pond_log_event(
+					ctx, "state",
+					"EPON MPCP link up (llid_idx=%u), awaiting OAM discovery",
+					(unsigned int)info.onu_id);
+			} else if (!ctx->backend_state[0] ||
+				   strcmp(ctx->backend_state, "starting") == 0 ||
+				   strcmp(ctx->backend_state, "waiting_link") == 0) {
+				snprintf(ctx->backend_state,
+					 sizeof(ctx->backend_state),
+					 "oam_discovery");
+			}
+		} else {
+			if (ctx->channel_available || ctx->last_onu_state >= 5U ||
+			    ctx->oam_remote_seen) {
+				ctx->channel_available = false;
+				ctx->service_ready = false;
+				ctx->flow_count = 0;
+				ctx->auth_status = -1;
+				ctx->auth_status_dirty = false;
+				zte_oam_reset_state(ctx);
+				push_datapath_to_kernel(ctx);
+				zte_pond_log_event(ctx, "state",
+						   "EPON MPCP link down");
+			}
+			snprintf(ctx->backend_state, sizeof(ctx->backend_state),
+				 "waiting_link");
 		}
 		ctx->last_onu_state = info.onu_state;
-		net_mode = (ctx->channel_available &&
+		ctx->last_onu_id = info.onu_id;
+		net_mode = (mpcp_up &&
 			    (ctx->service_ready || info.service_ready)) ? 2 : 0;
 		pon_leds_apply(ctx, pon_mode, los_mode, net_mode);
 		return;
@@ -687,6 +716,12 @@ static void drain_omci_channel(struct zte_pond_ctx *ctx)
 		}
 		if (n == 0)
 			break;
+
+		if (zte_mode_is_epon(ctx->cfg.pon_mode)) {
+			zte_oam_process_frame(ctx, rx_buf, (size_t)n);
+			push_auth_state_to_kernel(ctx);
+			continue;
+		}
 
 		if (!ctx->channel_available) {
 			ctx->channel_available = true;
@@ -1086,7 +1121,7 @@ int main(int argc, char **argv)
 		if (sock_slot >= 0 && (pfds[sock_slot].revents & POLLIN))
 			handle_ipc_accept(ctx, pon_cfg_path);
 
-		if (ctx->oam_fd >= 0)
+		if (zte_mode_is_epon(ctx->cfg.pon_mode))
 			zte_oam_periodic(ctx, zte_mono_ms());
 	}
 

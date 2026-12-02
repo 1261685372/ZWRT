@@ -96,6 +96,69 @@ struct zte_pon_l2br_status {
 #define ZTE_PON_IOC_GET_L2BR		_IOR(ZTE_PON_IOC_MAGIC, 0x08, struct zte_pon_l2br_status)
 #endif
 
+#ifndef ZTE_PON_IOC_GET_EPON_INFO
+#define ZTE_PON_EPON_INFO_VERSION	1U
+#define ZTE_PON_EPON_CTRL_F_FEC_TX	(1U << 0)
+#define ZTE_PON_EPON_CTRL_F_FEC_RX	(1U << 1)
+#define ZTE_PON_EPON_CTRL_F_SILENCE	(1U << 2)
+#define ZTE_PON_EPON_CTRL_F_WAN_EN	(1U << 3)
+
+struct zte_pon_epon_churning {
+	__u8  llid_idx;
+	__u8  key_idx;
+	__u8  key_len;
+	__u8  mode;
+	__u8  key[16];
+};
+
+struct zte_pon_epon_ctrl {
+	__u32 flags;
+	__u8  fec_tx;
+	__u8  fec_rx;
+	__u8  wan_en;
+	__u8  reserved;
+	__u32 silence_sec;
+};
+
+struct zte_pon_epon_info {
+	__u32 version;
+	__u8  pon_mode;
+	__u8  llid_idx;
+	__u8  registered;
+	__u8  ds_sync;
+	__u8  fec_rx_en;
+	__u8  fec_tx_en;
+	__u8  churning_active;
+	__u8  churning_key_idx;
+	__u16 assigned_llid;
+	__u16 reserved;
+	__u8  mac_addr[6];
+	__u8  pad[2];
+	__u32 mpcp_rx_disgate;
+	__u32 mpcp_rx_norgate;
+	__u32 mpcp_rx_register;
+	__u32 mpcp_tx_reg_req;
+	__u32 mpcp_tx_reg_ack;
+	__u32 mpcp_tx_report;
+	__u32 fec_ok_blocks;
+	__u32 fec_corr_cwds;
+	__u32 fec_uncorr_blks;
+	__u32 rx_crc32_errs;
+	__u32 rx_oam_cnt;
+	__u32 tx_oam_cnt;
+	__u32 mpcp_nack_cnt;
+	__u32 mpcp_dereg_cnt;
+	__u32 churning_keys_set;
+	__u32 reg_state_reg;
+	__u32 dn_sync_reg;
+	__u32 los_reg;
+};
+
+#define ZTE_PON_IOC_SET_EPON_CHURNING	_IOW(ZTE_PON_IOC_MAGIC, 0x09, struct zte_pon_epon_churning)
+#define ZTE_PON_IOC_SET_EPON_CTRL	_IOW(ZTE_PON_IOC_MAGIC, 0x0a, struct zte_pon_epon_ctrl)
+#define ZTE_PON_IOC_GET_EPON_INFO	_IOR(ZTE_PON_IOC_MAGIC, 0x0b, struct zte_pon_epon_info)
+#endif
+
 #define ZTE_POND_VERSION		"2.0.0"
 #define ZTE_PON_SOCK_PATH		"/var/run/zte-pond.sock"
 #define ZTE_PON_FACTORY_CACHE		"/tmp/zte-pon-factory"
@@ -399,10 +462,17 @@ struct zte_pond_ctx {
 
 	/* EPON OAM state */
 	bool oam_remote_seen;
+	bool oam_remote_stable;
 	bool oam_discovery_complete;
 	bool oam_ctc_supported;
+	uint8_t oam_ctc_version;
 	uint8_t oam_olt_mac[6];
 	uint16_t oam_local_rev;
+	bool oam_churning_valid;
+	uint8_t oam_churning_last_req_idx;
+	uint8_t oam_churning_key_idx;
+	uint8_t oam_churning_key[9];
+	uint32_t oam_churning_cnt;
 	uint64_t next_oam_keepalive_ms;
 
 	/* Optional board-agnostic optical status LEDs (sysfs :pon / :los / :net) */

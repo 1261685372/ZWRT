@@ -224,6 +224,10 @@ return view.extend({
 		o.value('epon', _('1G-EPON (1.25G Symmetric)'));
 		o.value('10gepon_asym', _('10G-EPON Asymmetric (10G / 1G)'));
 		o.value('10gepon_sym', _('10G-EPON Symmetric (10G / 10G)'));
+		o.cfgvalue = function(section_id) {
+			var v = form.ListValue.prototype.cfgvalue.apply(this, arguments);
+			return (v === '10gepon' || v === 'xepon') ? '10gepon_asym' : v;
+		};
 		o.default = 'xgpon';
 		o.rmempty = false;
 

@@ -1229,6 +1229,10 @@ void zte_pond_format_status_json(const struct zte_pond_ctx *ctx,
 		   ctx->oam_discovery_complete ? "true" : "false");
 	sb_appendf(sb, ",\"oam_ctc_supported\":%s",
 		   ctx->oam_ctc_supported ? "true" : "false");
+	sb_appendf(sb, ",\"oam_ctc_version\":\"0x%02x\"",
+		   (unsigned int)ctx->oam_ctc_version);
+	sb_appendf(sb, ",\"oam_churning_cnt\":%u",
+		   (unsigned int)ctx->oam_churning_cnt);
 	sb_appendf(sb, ",\"loid_configured\":%s",
 		   ctx->cfg.loid[0] ? "true" : "false");
 

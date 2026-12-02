@@ -716,11 +716,12 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	struct zte_uci_cfg ucfg;
 	struct zte_pon_info info;
 	struct zte_pon_l2br_status l2st;
+	struct zte_pon_epon_info einfo;
 	struct pon_sysfs_extra ex;
 	struct pon_optical_telemetry opt;
 	struct pon_netdev_stat pon_nd, vlans[16];
 	struct zte_strbuf sb, pond_sb, dp_sb;
-	bool have_drv = false, have_l2br = false, have_pond, have_dp;
+	bool have_drv = false, have_l2br = false, have_epon = false, have_pond, have_dp;
 	char onu_id_buf[32], tag_hex[20];
 	size_t nvlan, i;
 	int fd;
@@ -730,10 +731,13 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 
 	memset(&info, 0, sizeof(info));
 	memset(&l2st, 0, sizeof(l2st));
+	memset(&einfo, 0, sizeof(einfo));
 	fd = open_pon_rdonly(dev_path, &info);
 	if (fd >= 0) {
 		have_drv = true;
 		have_l2br = (ioctl(fd, ZTE_PON_IOC_GET_L2BR, &l2st) == 0);
+		if (zte_mode_is_epon(info.pon_mode))
+			have_epon = (ioctl(fd, ZTE_PON_IOC_GET_EPON_INFO, &einfo) == 0);
 		close(fd);
 	} else {
 		info.pon_mode = ucfg.pon_mode;
@@ -752,7 +756,11 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	if (!have_dp)
 		have_dp = query_kernel_datapath_json(dev_path, &dp_sb);
 
-	if (!have_drv || info.onu_id >= 0x3feU)
+	if (have_epon && einfo.registered && einfo.assigned_llid != 0xffffU)
+		snprintf(onu_id_buf, sizeof(onu_id_buf), "%u (0x%04x)",
+			 (unsigned int)einfo.assigned_llid,
+			 (unsigned int)einfo.assigned_llid);
+	else if (!have_drv || info.onu_id >= 0x3feU)
 		snprintf(onu_id_buf, sizeof(onu_id_buf), "-");
 	else
 		snprintf(onu_id_buf, sizeof(onu_id_buf), "%u (0x%03x)",
@@ -838,6 +846,53 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	sb_put_json_str(&sb, info.loid[0] ? info.loid : ucfg.loid);
 	sb_puts(&sb, ",\"pon_tag\":");
 	sb_put_json_str(&sb, tag_hex);
+	if (have_epon) {
+		char mac_buf[24];
+
+		snprintf(mac_buf, sizeof(mac_buf),
+			 "%02x:%02x:%02x:%02x:%02x:%02x",
+			 einfo.mac_addr[0], einfo.mac_addr[1],
+			 einfo.mac_addr[2], einfo.mac_addr[3],
+			 einfo.mac_addr[4], einfo.mac_addr[5]);
+		sb_puts(&sb, ",\"epon\":{");
+		sb_appendf(&sb, "\"registered\":%s,\"ds_sync\":%s",
+			   einfo.registered ? "true" : "false",
+			   einfo.ds_sync ? "true" : "false");
+		sb_appendf(&sb, ",\"llid_idx\":%u,\"assigned_llid\":%u",
+			   (unsigned int)einfo.llid_idx,
+			   (unsigned int)einfo.assigned_llid);
+		sb_puts(&sb, ",\"mac_addr\":");
+		sb_put_json_str(&sb, mac_buf);
+		sb_appendf(&sb, ",\"fec_rx_en\":%s,\"fec_tx_en\":%s",
+			   einfo.fec_rx_en ? "true" : "false",
+			   einfo.fec_tx_en ? "true" : "false");
+		sb_appendf(&sb, ",\"churning_active\":%s,\"churning_key_idx\":%u,\"churning_keys_set\":%u",
+			   einfo.churning_active ? "true" : "false",
+			   (unsigned int)einfo.churning_key_idx,
+			   (unsigned int)einfo.churning_keys_set);
+		sb_appendf(&sb, ",\"mpcp_rx_disgate\":%u,\"mpcp_rx_norgate\":%u,\"mpcp_rx_register\":%u",
+			   (unsigned int)einfo.mpcp_rx_disgate,
+			   (unsigned int)einfo.mpcp_rx_norgate,
+			   (unsigned int)einfo.mpcp_rx_register);
+		sb_appendf(&sb, ",\"mpcp_tx_reg_req\":%u,\"mpcp_tx_reg_ack\":%u,\"mpcp_tx_report\":%u",
+			   (unsigned int)einfo.mpcp_tx_reg_req,
+			   (unsigned int)einfo.mpcp_tx_reg_ack,
+			   (unsigned int)einfo.mpcp_tx_report);
+		sb_appendf(&sb, ",\"fec_ok_blocks\":%u,\"fec_corr_cwds\":%u,\"fec_uncorr_blks\":%u,\"rx_crc32_errs\":%u",
+			   (unsigned int)einfo.fec_ok_blocks,
+			   (unsigned int)einfo.fec_corr_cwds,
+			   (unsigned int)einfo.fec_uncorr_blks,
+			   (unsigned int)einfo.rx_crc32_errs);
+		sb_appendf(&sb, ",\"rx_oam_cnt\":%u,\"tx_oam_cnt\":%u,\"mpcp_nack_cnt\":%u,\"mpcp_dereg_cnt\":%u",
+			   (unsigned int)einfo.rx_oam_cnt,
+			   (unsigned int)einfo.tx_oam_cnt,
+			   (unsigned int)einfo.mpcp_nack_cnt,
+			   (unsigned int)einfo.mpcp_dereg_cnt);
+		sb_appendf(&sb, ",\"reg_state_reg\":\"0x%08x\",\"dn_sync_reg\":\"0x%08x\",\"los_reg\":\"0x%08x\"}",
+			   (unsigned int)einfo.reg_state_reg,
+			   (unsigned int)einfo.dn_sync_reg,
+			   (unsigned int)einfo.los_reg);
+	}
 	sb_puts(&sb, "}");
 
 	/* Factory section (never expose loid_passwd in status JSON!) */
@@ -936,11 +991,12 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 	struct zte_uci_cfg ucfg;
 	struct zte_pon_info info;
 	struct zte_pon_l2br_status l2st;
+	struct zte_pon_epon_info einfo;
 	struct pon_sysfs_extra ex;
 	struct pon_optical_telemetry opt;
 	struct pon_netdev_stat pon_nd, vlans[16];
 	struct zte_strbuf pond_sb, dp_sb;
-	bool have_l2br;
+	bool have_l2br, have_epon = false;
 	size_t nvlan, i;
 	int fd;
 
@@ -956,7 +1012,10 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 		return 1;
 	}
 	memset(&l2st, 0, sizeof(l2st));
+	memset(&einfo, 0, sizeof(einfo));
 	have_l2br = (ioctl(fd, ZTE_PON_IOC_GET_L2BR, &l2st) == 0);
+	if (zte_mode_is_epon(info.pon_mode))
+		have_epon = (ioctl(fd, ZTE_PON_IOC_GET_EPON_INFO, &einfo) == 0);
 	close(fd);
 
 	load_sysfs_extra(ucfg.netdev, &ex);
@@ -979,19 +1038,60 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 	       (unsigned int)info.rx_los, (unsigned int)info.bosa_opsd,
 	       (unsigned int)info.pll_locked, (unsigned int)info.cdr_locked,
 	       (unsigned int)info.ds_synced, ex.serdes_sequence);
-	printf("ONU-ID / EqD       : %u (%#x) / %u\n",
-	       (unsigned int)info.onu_id, (unsigned int)info.onu_id,
-	       (unsigned int)info.eqd);
-	printf("Active SN / LOID   : %s / %s (auth=%s)\n",
-	       info.sn[0] ? info.sn : "-",
-	       info.loid[0] ? info.loid : "-",
-	       info.loid_auth_status == 0xffU ? "unreported" :
-	       zte_auth_meaning_str((int)info.loid_auth_status));
-	printf("PLOAM / OMCI Cnts  : PLOAM rx=%u tx=%u | OMCI rx=%u tx=%u ugem_tx=%u mic_ok=%u\n",
-	       (unsigned int)info.ploam_rx_cnt, (unsigned int)info.ploam_tx_cnt,
-	       (unsigned int)info.omci_rx_cnt, (unsigned int)info.omci_tx_cnt,
-	       (unsigned int)info.ugem_omcc_tx_pkts,
-	       (unsigned int)info.omci_mic_verified);
+	if (have_epon) {
+		printf("EPON LLID / Reg    : reg=%u llid_idx=%u assigned_llid=0x%04x mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
+		       (unsigned int)einfo.registered,
+		       (unsigned int)einfo.llid_idx,
+		       (unsigned int)einfo.assigned_llid,
+		       einfo.mac_addr[0], einfo.mac_addr[1], einfo.mac_addr[2],
+		       einfo.mac_addr[3], einfo.mac_addr[4], einfo.mac_addr[5]);
+		printf("EPON MPCP Cnts     : DisGate=%u NorGate=%u Reg=%u | RegReq=%u RegAck=%u Report=%u\n",
+		       (unsigned int)einfo.mpcp_rx_disgate,
+		       (unsigned int)einfo.mpcp_rx_norgate,
+		       (unsigned int)einfo.mpcp_rx_register,
+		       (unsigned int)einfo.mpcp_tx_reg_req,
+		       (unsigned int)einfo.mpcp_tx_reg_ack,
+		       (unsigned int)einfo.mpcp_tx_report);
+		printf("EPON Sync / FEC    : dn_sync=0x%x llid_ctr=0x%x los=0x%x | FEC rx=%u tx=%u ok=%u corr=%u uncorr=%u crc32=%u\n",
+		       (unsigned int)einfo.dn_sync_reg,
+		       (unsigned int)einfo.reg_state_reg,
+		       (unsigned int)einfo.los_reg,
+		       (unsigned int)einfo.fec_rx_en,
+		       (unsigned int)einfo.fec_tx_en,
+		       (unsigned int)einfo.fec_ok_blocks,
+		       (unsigned int)einfo.fec_corr_cwds,
+		       (unsigned int)einfo.fec_uncorr_blks,
+		       (unsigned int)einfo.rx_crc32_errs);
+		printf("EPON OAM / Crypt   : OAM rx=%u tx=%u | churning=%u (idx=%u, keys=%u) nack=%u dereg=%u\n",
+		       (unsigned int)einfo.rx_oam_cnt,
+		       (unsigned int)einfo.tx_oam_cnt,
+		       (unsigned int)einfo.churning_active,
+		       (unsigned int)einfo.churning_key_idx,
+		       (unsigned int)einfo.churning_keys_set,
+		       (unsigned int)einfo.mpcp_nack_cnt,
+		       (unsigned int)einfo.mpcp_dereg_cnt);
+	} else {
+		printf("ONU-ID / EqD       : %u (%#x) / %u\n",
+		       (unsigned int)info.onu_id, (unsigned int)info.onu_id,
+		       (unsigned int)info.eqd);
+		printf("Active SN / LOID   : %s / %s (auth=%s)\n",
+		       info.sn[0] ? info.sn : "-",
+		       info.loid[0] ? info.loid : "-",
+		       info.loid_auth_status == 0xffU ? "unreported" :
+		       zte_auth_meaning_str((int)info.loid_auth_status));
+		printf("PLOAM / OMCI Cnts  : PLOAM rx=%u tx=%u | OMCI rx=%u tx=%u ugem_tx=%u mic_ok=%u\n",
+		       (unsigned int)info.ploam_rx_cnt, (unsigned int)info.ploam_tx_cnt,
+		       (unsigned int)info.omci_rx_cnt, (unsigned int)info.omci_tx_cnt,
+		       (unsigned int)info.ugem_omcc_tx_pkts,
+		       (unsigned int)info.omci_mic_verified);
+	}
+	if (have_epon) {
+		printf("Active SN / LOID   : %s / %s (auth=%s)\n",
+		       info.sn[0] ? info.sn : "-",
+		       info.loid[0] ? info.loid : "-",
+		       info.loid_auth_status == 0xffU ? "unreported" :
+		       zte_auth_meaning_str((int)info.loid_auth_status));
+	}
 	printf("IRQ / Recoveries   : irq=%llu fifo_recov=%u o5_recov=%u deact=%u dis_sn=%u\n",
 	       (unsigned long long)ex.irq_cnt,
 	       (unsigned int)info.omci_fifo_recoveries,
