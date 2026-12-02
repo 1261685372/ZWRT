@@ -262,38 +262,102 @@ static void push_datapath_to_kernel(struct zte_pond_ctx *ctx)
 	ctx->datapath_dirty = false;
 }
 
-static void write_sysfs_str(const char *dir, const char *attr, const char *val)
+static void pon_leds_update_net(struct zte_pond_ctx *ctx);
+
+static bool write_sysfs_str(const char *dir, const char *attr, const char *val)
 {
 	char path[224];
 	int fd;
 	size_t len;
+	ssize_t n;
 
 	if (!dir || !*dir || !attr || !val)
-		return;
+		return false;
 	if ((size_t)snprintf(path, sizeof(path), "%s/%s", dir, attr) >= sizeof(path))
-		return;
+		return false;
 	fd = open(path, O_WRONLY | O_CLOEXEC);
 	if (fd < 0)
-		return;
+		return false;
 	len = strlen(val);
-	if (write(fd, val, len) < 0) {
-		/* Ignore best-effort LED sysfs write errors */
-	}
+	n = write(fd, val, len);
 	close(fd);
+	return n == (ssize_t)len;
 }
 
-static void find_led_dir_suffix(const char *suffix, char *out, size_t out_sz)
+static const char *led_classdev_name(const char *dir)
+{
+	const char *slash;
+
+	if (!dir || !*dir)
+		return "";
+	slash = strrchr(dir, '/');
+	return slash ? slash + 1 : dir;
+}
+
+static bool led_uevent_matches_of_node(const char *led_name, const char *role)
+{
+	char path[224];
+	char buf[512];
+	char suffix[48];
+	int fd;
+	ssize_t n;
+	size_t suf_len;
+	char *p;
+
+	if ((size_t)snprintf(path, sizeof(path), "/sys/class/leds/%s/uevent",
+			     led_name) >= sizeof(path))
+		return false;
+	if ((size_t)snprintf(suffix, sizeof(suffix), "/led-%s", role) >= sizeof(suffix))
+		return false;
+	suf_len = strlen(suffix);
+
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	n = read(fd, buf, sizeof(buf) - 1U);
+	close(fd);
+	if (n <= 0)
+		return false;
+	buf[n] = '\0';
+
+	p = buf;
+	while (*p) {
+		char *nl = strchr(p, '\n');
+		size_t len;
+
+		if (nl)
+			*nl = '\0';
+		len = strlen(p);
+		while (len > 0U && (p[len - 1U] == '\r' || p[len - 1U] == ' '))
+			p[--len] = '\0';
+		if (strncmp(p, "OF_FULLNAME=", 12U) == 0 &&
+		    len >= 12U + suf_len &&
+		    strcmp(p + (len - suf_len), suffix) == 0)
+			return true;
+		if (!nl)
+			break;
+		p = nl + 1;
+	}
+	return false;
+}
+
+static void find_led_dir_role(const char *role, char *out, size_t out_sz)
 {
 	DIR *dir;
 	struct dirent *ent;
+	char suffix[48];
 	size_t suf_len;
+	char fallback[160];
 
 	if (!out || out_sz == 0U)
 		return;
 	out[0] = '\0';
-	if (!suffix || !*suffix)
+	if (!role || !*role)
+		return;
+	if ((size_t)snprintf(suffix, sizeof(suffix), ":%s", role) >= sizeof(suffix))
 		return;
 	suf_len = strlen(suffix);
+	fallback[0] = '\0';
 
 	dir = opendir("/sys/class/leds");
 	if (!dir)
@@ -301,55 +365,208 @@ static void find_led_dir_suffix(const char *suffix, char *out, size_t out_sz)
 	while ((ent = readdir(dir)) != NULL) {
 		size_t nlen = strlen(ent->d_name);
 
-		if (ent->d_name[0] == '.' || nlen <= suf_len)
+		if (ent->d_name[0] == '.')
 			continue;
-		if (strcmp(ent->d_name + (nlen - suf_len), suffix) == 0) {
+		if (led_uevent_matches_of_node(ent->d_name, role)) {
 			if ((size_t)snprintf(out, out_sz, "/sys/class/leds/%s",
 					     ent->d_name) < out_sz)
 				break;
 			out[0] = '\0';
 		}
+		if (!fallback[0] && nlen > suf_len &&
+		    strcmp(ent->d_name + (nlen - suf_len), suffix) == 0) {
+			if ((size_t)snprintf(fallback, sizeof(fallback),
+					     "/sys/class/leds/%s",
+					     ent->d_name) >= sizeof(fallback))
+				fallback[0] = '\0';
+		}
 	}
 	closedir(dir);
+
+	if (!out[0] && fallback[0])
+		(void)snprintf(out, out_sz, "%s", fallback);
 }
 
 static void pon_leds_init(struct zte_pond_ctx *ctx)
 {
-	find_led_dir_suffix(":pon", ctx->led_pon_dir, sizeof(ctx->led_pon_dir));
-	find_led_dir_suffix(":los", ctx->led_los_dir, sizeof(ctx->led_los_dir));
+	find_led_dir_role("pon", ctx->led_pon_dir, sizeof(ctx->led_pon_dir));
+	find_led_dir_role("los", ctx->led_los_dir, sizeof(ctx->led_los_dir));
+	find_led_dir_role("net", ctx->led_net_dir, sizeof(ctx->led_net_dir));
 	ctx->led_pon_mode = -1;
 	ctx->led_los_mode = -1;
+	ctx->led_net_mode = -1;
+	ctx->led_pon_uci_owned = false;
+	ctx->led_los_uci_owned = false;
+	ctx->led_net_uci_owned = false;
+	ctx->next_led_own_check_ms = 0;
+}
+
+/*
+ * Yield any LED explicitly configured in /etc/config/system (via LuCI LED
+ * configuration or manual UCI `config led` + `option sysfs`), and re-claim it
+ * automatically if the user deletes that UCI section later.
+ */
+static void pon_leds_refresh_ownership(struct zte_pond_ctx *ctx,
+				       uint64_t now_ms, bool force)
+{
+	const char *pon_name = led_classdev_name(ctx->led_pon_dir);
+	const char *los_name = led_classdev_name(ctx->led_los_dir);
+	const char *net_name = led_classdev_name(ctx->led_net_dir);
+	FILE *fp;
+	char line[256];
+	bool in_led = false;
+
+	if (!pon_name[0] && !los_name[0] && !net_name[0])
+		return;
+	if (!force && now_ms < ctx->next_led_own_check_ms)
+		return;
+	ctx->next_led_own_check_ms = now_ms + 30000ULL;
+
+	ctx->led_pon_uci_owned = false;
+	ctx->led_los_uci_owned = false;
+	ctx->led_net_uci_owned = false;
+
+	fp = fopen("/etc/config/system", "re");
+	if (!fp)
+		return;
+
+	while (fgets(line, sizeof(line), fp)) {
+		char *p = line;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (*p == '\0' || *p == '#' || *p == '\n' || *p == '\r')
+			continue;
+
+		if (strncmp(p, "config", 6U) == 0 &&
+		    (p[6] == ' ' || p[6] == '\t')) {
+			p += 6;
+			while (*p == ' ' || *p == '\t')
+				p++;
+			in_led = (strncmp(p, "led", 3U) == 0 &&
+				  (p[3] == '\0' || p[3] == ' ' || p[3] == '\t' ||
+				   p[3] == '\n' || p[3] == '\r'));
+			continue;
+		}
+
+		if (!in_led)
+			continue;
+
+		if (strncmp(p, "option", 6U) == 0 &&
+		    (p[6] == ' ' || p[6] == '\t')) {
+			char *val;
+			char quote = '\0';
+			size_t vlen;
+
+			p += 6;
+			while (*p == ' ' || *p == '\t')
+				p++;
+			if (strncmp(p, "sysfs", 5U) != 0 ||
+			    (p[5] != ' ' && p[5] != '\t'))
+				continue;
+			p += 5;
+			while (*p == ' ' || *p == '\t')
+				p++;
+			if (*p == '\'' || *p == '"') {
+				quote = *p++;
+				val = p;
+				while (*p && *p != quote)
+					p++;
+				*p = '\0';
+			} else {
+				val = p;
+				while (*p && *p != ' ' && *p != '\t' &&
+				       *p != '\n' && *p != '\r' && *p != '#')
+					p++;
+				*p = '\0';
+			}
+			vlen = strlen(val);
+			if (vlen == 0U)
+				continue;
+			if (pon_name[0] && strcmp(val, pon_name) == 0)
+				ctx->led_pon_uci_owned = true;
+			if (los_name[0] && strcmp(val, los_name) == 0)
+				ctx->led_los_uci_owned = true;
+			if (net_name[0] && strcmp(val, net_name) == 0)
+				ctx->led_net_uci_owned = true;
+		}
+	}
+	fclose(fp);
+}
+
+static void pon_led_apply_one(struct zte_pond_ctx *ctx, const char *dir,
+			      int8_t want_mode, int8_t *cur_mode,
+			      bool uci_owned)
+{
+	if (!dir || !*dir)
+		return;
+	if (uci_owned) {
+		if (*cur_mode != -2) {
+			zte_pond_log_event(ctx, "led",
+					   "%s is UCI-configured, yielded",
+					   led_classdev_name(dir));
+			*cur_mode = -2;
+		}
+		return;
+	}
+	if (want_mode == *cur_mode)
+		return;
+
+	if (want_mode == 1) {
+		if (write_sysfs_str(dir, "trigger", "timer")) {
+			(void)write_sysfs_str(dir, "delay_on", "250");
+			(void)write_sysfs_str(dir, "delay_off", "250");
+		} else {
+			(void)write_sysfs_str(dir, "trigger", "none");
+			(void)write_sysfs_str(dir, "brightness", "1");
+		}
+	} else {
+		(void)write_sysfs_str(dir, "trigger", "none");
+		(void)write_sysfs_str(dir, "brightness",
+				      want_mode == 2 ? "1" : "0");
+	}
+	*cur_mode = want_mode;
 }
 
 static void pon_leds_apply(struct zte_pond_ctx *ctx, int8_t pon_mode,
-			   int8_t los_mode)
+			   int8_t los_mode, int8_t net_mode)
 {
-	if (ctx->led_los_dir[0] && los_mode != ctx->led_los_mode) {
-		write_sysfs_str(ctx->led_los_dir, "trigger", "none");
-		write_sysfs_str(ctx->led_los_dir, "brightness",
-				los_mode ? "1" : "0");
-		ctx->led_los_mode = los_mode;
-	}
+	bool want_change;
 
-	if (ctx->led_pon_dir[0] && pon_mode != ctx->led_pon_mode) {
-		if (pon_mode == 1) {
-			write_sysfs_str(ctx->led_pon_dir, "trigger", "timer");
-			write_sysfs_str(ctx->led_pon_dir, "delay_on", "250");
-			write_sysfs_str(ctx->led_pon_dir, "delay_off", "250");
-		} else {
-			write_sysfs_str(ctx->led_pon_dir, "trigger", "none");
-			write_sysfs_str(ctx->led_pon_dir, "brightness",
-					pon_mode == 2 ? "1" : "0");
-		}
-		ctx->led_pon_mode = pon_mode;
-	}
+	if (!ctx->led_pon_dir[0] && !ctx->led_los_dir[0] && !ctx->led_net_dir[0])
+		return;
+
+	want_change = (ctx->led_pon_dir[0] && pon_mode != ctx->led_pon_mode) ||
+		      (ctx->led_los_dir[0] && los_mode != ctx->led_los_mode) ||
+		      (ctx->led_net_dir[0] && net_mode != ctx->led_net_mode);
+	pon_leds_refresh_ownership(ctx, zte_mono_ms(), want_change);
+
+	pon_led_apply_one(ctx, ctx->led_pon_dir, pon_mode, &ctx->led_pon_mode,
+			  ctx->led_pon_uci_owned);
+	pon_led_apply_one(ctx, ctx->led_los_dir, los_mode, &ctx->led_los_mode,
+			  ctx->led_los_uci_owned);
+	pon_led_apply_one(ctx, ctx->led_net_dir, net_mode, &ctx->led_net_mode,
+			  ctx->led_net_uci_owned);
+}
+
+static void pon_leds_update_net(struct zte_pond_ctx *ctx)
+{
+	int8_t net_mode;
+
+	if (!ctx->led_net_dir[0])
+		return;
+	net_mode = (ctx->channel_available && ctx->service_ready) ? 2 : 0;
+	pon_leds_refresh_ownership(ctx, zte_mono_ms(),
+				   net_mode != ctx->led_net_mode);
+	pon_led_apply_one(ctx, ctx->led_net_dir, net_mode, &ctx->led_net_mode,
+			  ctx->led_net_uci_owned);
 }
 
 static void sync_kernel_state(struct zte_pond_ctx *ctx)
 {
 	struct zte_pon_info info;
 	bool is_epon;
-	int8_t los_mode, pon_mode;
+	int8_t los_mode, pon_mode, net_mode;
 
 	if (ctx->pon_fd < 0)
 		return;
@@ -359,12 +576,20 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 	ctx->last_state_seq = info.state_seq;
 	is_epon = zte_mode_is_epon(info.pon_mode);
 
-	los_mode = info.rx_los ? 1 : 0;
 	if (is_epon) {
 		bool link_ok = info.initialized && !info.rx_los && info.ds_synced;
+		bool no_signal = info.rx_los || !info.ds_synced;
 
-		pon_mode = link_ok ? 2 : ((info.initialized && !info.rx_los) ? 1 : 0);
-		pon_leds_apply(ctx, pon_mode, los_mode);
+		if (link_ok) {
+			pon_mode = 2;
+			los_mode = 0;
+		} else if (no_signal) {
+			pon_mode = 0;
+			los_mode = 1;
+		} else {
+			pon_mode = info.initialized ? 1 : 0;
+			los_mode = 0;
+		}
 
 		if (link_ok && ctx->oam_fd < 0)
 			(void)zte_oam_open_socket(ctx);
@@ -377,16 +602,30 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 			push_datapath_to_kernel(ctx);
 		}
 		ctx->last_onu_state = info.onu_state;
+		net_mode = (ctx->channel_available &&
+			    (ctx->service_ready || info.service_ready)) ? 2 : 0;
+		pon_leds_apply(ctx, pon_mode, los_mode, net_mode);
 		return;
 	}
 
-	if (info.onu_state == 5U)
+	/*
+	 * Judge optical loss from both SerDes rx_los and downstream frame sync:
+	 * with the fiber unplugged, ZX279133 SerDes CDR can lock onto noise so
+	 * rx_los stays 0 while ds_synced drops to 0.
+	 */
+	if (info.onu_state == 5U) {
 		pon_mode = 2;
-	else if (!info.rx_los && info.onu_state >= 2U && info.onu_state <= 4U)
-		pon_mode = 1;
-	else
+		los_mode = 0;
+	} else if (info.onu_state == 7U) {
 		pon_mode = 0;
-	pon_leds_apply(ctx, pon_mode, los_mode);
+		los_mode = (info.rx_los || !info.ds_synced) ? 1 : 2;
+	} else if (info.rx_los || !info.ds_synced) {
+		pon_mode = 0;
+		los_mode = 1;
+	} else {
+		pon_mode = 1;
+		los_mode = 0;
+	}
 
 	if (info.onu_state == 5U) {
 		if (!ctx->channel_available || ctx->last_onu_id != info.onu_id) {
@@ -422,6 +661,10 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 		ctx->last_onu_state = info.onu_state;
 		ctx->last_onu_id = info.onu_id;
 	}
+
+	net_mode = (ctx->channel_available &&
+		    (ctx->service_ready || info.service_ready)) ? 2 : 0;
+	pon_leds_apply(ctx, pon_mode, los_mode, net_mode);
 }
 
 static void drain_omci_channel(struct zte_pond_ctx *ctx)
@@ -748,7 +991,8 @@ int main(int argc, char **argv)
 			close(ctx->pon_fd);
 			ctx->pon_fd = -1;
 			ctx->channel_available = false;
-			pon_leds_apply(ctx, 0, 0);
+			ctx->service_ready = false;
+			pon_leds_apply(ctx, 0, 0, 0);
 			snprintf(ctx->backend_state, sizeof(ctx->backend_state), "disabled");
 		}
 
@@ -758,7 +1002,7 @@ int main(int argc, char **argv)
 
 		now_ms = zte_mono_ms();
 		ensure_ipc_server_alive(ctx, sock_path, now_ms);
-		if ((ctx->led_pon_dir[0] || ctx->led_los_dir[0]) &&
+		if ((ctx->led_pon_dir[0] || ctx->led_los_dir[0] || ctx->led_net_dir[0]) &&
 		    ctx->pon_fd >= 0 && now_ms >= ctx->next_led_poll_ms) {
 			ctx->next_led_poll_ms = now_ms + 1000ULL;
 			sync_kernel_state(ctx);
@@ -766,6 +1010,7 @@ int main(int argc, char **argv)
 		if (ctx->datapath_dirty) {
 			if (now_ms >= ctx->datapath_due_ms) {
 				push_datapath_to_kernel(ctx);
+				pon_leds_update_net(ctx);
 			} else {
 				int rem = (int)(ctx->datapath_due_ms - now_ms);
 
@@ -823,6 +1068,8 @@ int main(int argc, char **argv)
 				close(ctx->pon_fd);
 				ctx->pon_fd = -1;
 				ctx->channel_available = false;
+				ctx->service_ready = false;
+				pon_leds_apply(ctx, 0, 0, 0);
 			} else {
 				if (rev & POLLPRI)
 					sync_kernel_state(ctx);
@@ -843,7 +1090,7 @@ int main(int argc, char **argv)
 			zte_oam_periodic(ctx, zte_mono_ms());
 	}
 
-	pon_leds_apply(ctx, 0, 0);
+	pon_leds_apply(ctx, 0, 0, 0);
 	zte_oam_close_socket(ctx);
 	if (ctx->sock_fd >= 0) {
 		struct stat st;

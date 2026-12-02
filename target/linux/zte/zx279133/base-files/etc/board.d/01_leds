@@ -42,6 +42,34 @@ zte,zx279133-sr1010|zte,zx279133-sr1010-max)
 	ucidef_set_led_netdev "lan3" "LAN3" "sr1010:lan3" "$lan3_dev" "link"
 	ucidef_set_led_netdev "lan4" "LAN4" "sr1010:lan4" "$lan4_dev" "link"
 	;;
+*)
+	# Board-agnostic Ethernet socket LED discovery for direct-GE / PON ONUs:
+	# discover any DT-declared LED classdev whose function is lan1..lan4
+	# (either a SoC gpio-leds node like "green:lan2" or a PHY-attached LED
+	# like "14f02000.mdio:05:green:lan1").
+	for idx in 1 2 3 4; do
+		port="lan$idx"
+		led_path=""
+		for cand in /sys/class/leds/*:"$port"; do
+			[ -e "$cand" ] || continue
+			led_path="$cand"
+			break
+		done
+		[ -n "$led_path" ] || continue
+		led_sysfs="${led_path##*/}"
+		if [ -e "$led_path/device/phy_id" ]; then
+			# PHY-offloaded LEDs (e.g. RTL8221B/RTL8226): request the
+			# explicit per-speed set because Realtek PHYs latch
+			# LINK_10|LINK_100 after reset, causing plain "link" to fail
+			# with -EINVAL.
+			ucidef_set_led_netdev "$port" "LAN$idx" "$led_sysfs" "$port" \
+				"link_10 link_100 link_1000 link_2500 tx rx"
+		else
+			ucidef_set_led_netdev "$port" "LAN$idx" "$led_sysfs" "$port" \
+				"link tx rx"
+		fi
+	done
+	;;
 esac
 
 board_config_flush

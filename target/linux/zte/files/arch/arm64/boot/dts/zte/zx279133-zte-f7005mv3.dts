@@ -105,12 +105,11 @@
  * F7005MV3 (vid=5) GN28L97 optical BOSA laser TX power-down sits on gpio2.2
  * (p2-5), active-low (LOW = TX laser enabled, HIGH = TX disabled), verified
  * live to bring XG-PON O3 -> O5 (TX +2.24 dBm / 12.07 mA, OMCI ready, PPPoE
- * dial-up). Drop inherited SG350H opsd-gpios (gpio2.1); SerDes RX_LOS/CDR
- * reports optical signal directly.
+ * dial-up). No separate opsd-gpios pin is wired; SerDes RX_LOS/CDR reports
+ * optical signal directly.
  */
 &pon_port {
 	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
-	/delete-property/ opsd-gpios;
 };
 
 &spifc {

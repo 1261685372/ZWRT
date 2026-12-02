@@ -143,8 +143,7 @@
 		interrupts = <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&pon_ben_pins>;
-		txp-gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
-		opsd-gpios = <&gpio2 1 GPIO_ACTIVE_HIGH>;
+		/* Board-specific txp-gpios / opsd-gpios belong in each board .dts. */
 	};
 
 	direct_ge_ports: ge-ports {
@@ -176,8 +175,9 @@
 };
 
 /*
- * GPIO0 line 9 maps to p0-8 through gpio-ranges. ONU boards use p0-8
- * for the optical transmitter power enable (txp-gpios), so leave it to gpiolib.
+ * GPIO0 line 9 maps to p0-8 through gpio-ranges. ONU boards repurpose p0-8
+ * for board-specific GPIO functions (e.g. SG350H txp-gpios, HX5-9saLite
+ * led-power, F7005MV3/G7615AV5 I2C1 SCL), so leave it out of pwm_pins.
  */
 &pwm_pins {
 	pins = "p0-9", "p0-13";

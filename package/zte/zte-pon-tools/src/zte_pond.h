@@ -405,12 +405,18 @@ struct zte_pond_ctx {
 	uint16_t oam_local_rev;
 	uint64_t next_oam_keepalive_ms;
 
-	/* Optional board-agnostic optical status LEDs (sysfs leds suffix :pon / :los) */
+	/* Optional board-agnostic optical status LEDs (sysfs :pon / :los / :net) */
 	char led_pon_dir[160];
 	char led_los_dir[160];
+	char led_net_dir[160];
 	int8_t led_pon_mode;
 	int8_t led_los_mode;
+	int8_t led_net_mode;
+	bool led_pon_uci_owned;
+	bool led_los_uci_owned;
+	bool led_net_uci_owned;
 	uint64_t next_led_poll_ms;
+	uint64_t next_led_own_check_ms;
 
 	/* Event ring */
 	struct zte_pond_event events[ZTE_MAX_EVENTS];
