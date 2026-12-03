@@ -34,16 +34,17 @@ G7615 原厂 U-Boot 会忽略设备树中的 `#address-cells = <1>`，强制按 
 ## 三、TTL + TFTP 内存引导与自定义环境变量用法
 
 1. 电脑网线直连光猫，设静态 IP `192.168.1.100/24`，启动 TFTP 服务端（放行 UDP 69）并放入 `immortalwrt-zte-zx279133-zte_g7615-initramfs.itb`。
-2. 进入 U-Boot 命令行后，可直接单次 TFTP 内存引导：
+2. 进入 U-Boot 命令行后，先直接单次 TFTP 内存引导（**切勿执行 `saveenv`**，也不修改原厂 `mtdparts` / `bootcmd`）：
    ```text
    setenv ipaddr 192.168.1.1
    setenv serverip 192.168.1.100
+   setenv initrd_high 0x8f800000
    tftpboot 0x88000000 immortalwrt-zte-zx279133-zte_g7615-initramfs.itb
    bootm 0x88000000#conf@132SG
    ```
-3. 如需反复调试，可将上述命令保存为自定义宏变量 `owrt`（不会被原厂 `do_settings` 清除）：
+3. **仅在确认内存版已正常进入系统且需要反复调试时**，才可选将上述命令保存为自定义宏变量 `owrt`（不会被原厂 `do_settings` 清除，且不影响原厂重启自愈回原厂系统）：
    ```text
-   setenv owrt 'setenv ipaddr 192.168.1.1; setenv serverip 192.168.1.100; tftpboot 0x88000000 immortalwrt-zte-zx279133-zte_g7615-initramfs.itb; bootm 0x88000000#conf@132SG'
+   setenv owrt 'setenv ipaddr 192.168.1.1; setenv serverip 192.168.1.100; setenv initrd_high 0x8f800000; tftpboot 0x88000000 immortalwrt-zte-zx279133-zte_g7615-initramfs.itb; bootm 0x88000000#conf@132SG'
    saveenv
    ```
    后续进入 U-Boot 后只需执行 `run owrt` 即可一键 TFTP 引导内存版。

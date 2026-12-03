@@ -16,7 +16,7 @@
 
 > [!CAUTION]
 > **旧分区版（`8M + 145M @ 0x6700000`）用户必读**：
-> 此前刷过旧版小分区的机器，**严禁在旧系统内直接执行 `sysupgrade` 升级到当前 249 MiB 大分区版本**！必须重新接入 TTL 进入 U-Boot，按本文第 2~4 步更新环境变量并通过 `initramfs.itb` 一次性切换。
+> 此前刷过旧版小分区的机器，**严禁在旧系统内直接执行 `sysupgrade` 升级到当前 249 MiB 大分区版本**！必须重新接入 TTL 进入 U-Boot，按本文第 2~4 步先通过 `initramfs.itb` 刷入新版固件，再在升级重启时进入 U-Boot 更新并保存 249 MiB 分区环境变量。
 
 ---
 
@@ -31,32 +31,21 @@
 
 ---
 
-## 三、TTL + TFTP 完整刷机步骤
+## 三、TTL + TFTP 完整刷机步骤（先内存升级，后改 U-Boot 环境变量）
 
-### 第 1 步：中断进入 U-Boot 并留档原厂环境
+### 第 1 步：中断进入 U-Boot 并留档原厂环境（暂不修改 `env`）
 
 1. 打开串口终端，给光猫通电。
 2. `bootdelay=1`，通电瞬间连续快速按 **回车 / 空格 / `Ctrl+C`** 打断至 `=>` 或 `ZTE>` 提示符。
-3. 先保存原厂环境变量与分区表日志备查：
+3. 先保存原厂环境变量与分区表日志备查（**此处切勿修改或执行 `saveenv`**）：
    ```text
    printenv
    mtd list
    ```
 
-### 第 2 步：设置 249 MiB 大分区环境变量并保存
+### 第 2 步：不改环境变量，先 TFTP 加载并启动内存版固件
 
-依次执行以下命令（注意单引号完整复制）：
-
-```text
-setenv mtdparts 'mtdparts=spi-nand0:256m@0x0(whole flash),3m@0x0(u-boot),2m@0x300000(others),2m@0x500000(parameter tags),16m@0x700000(kernel),233m@0x1700000(ubi)'
-setenv bootcmd 'mtd read kernel 0x88000000; bootm 0x88000000#config-1'
-mtd list
-saveenv
-```
-
-*(等价裸片偏移写法：`setenv bootcmd 'mtd read spi-nand0 0x88000000 0x700000 0x1000000; bootm 0x88000000#config-1'`)*
-
-### 第 3 步：TFTP 加载并启动内存版固件
+*(ZWRT 内核固定按设备树分区表挂载，不依赖 U-Boot `mtdparts`；此处临时设置 IP 仅对当次会话生效，**请勿执行 `saveenv`**。若内存版异常，直接断电重启即可无损回原厂。)*
 
 ```text
 setenv ipaddr 192.168.1.1
@@ -66,11 +55,11 @@ tftpboot 0x88000000 immortalwrt-zte-zx279133-zte_f7005mv3-initramfs.itb
 bootm 0x88000000#config-1
 ```
 
-等待跑码完成进入内存版 ImmortalWrt，建议先备份前 3 个只读原厂分区（`mtd0`/`mtd1`/`mtd2`）。
+等待跑码完成进入内存版 ImmortalWrt，确认网口可正常访问后，先执行 `cat /proc/mtd` 核对分区并备份前 3 个只读原厂分区（`mtd0`/`mtd1`/`mtd2`）。
 
-### 第 4 步：格式化 `mtd4` UBI 并刷入正式固件
+### 第 3 步：在内存版中格式化 `mtd4` UBI 并刷入正式固件
 
-将 `immortalwrt-zte-zx279133-zte_f7005mv3-squashfs-sysupgrade.bin` 上传至光猫 `/tmp/`（可通过 `scp` 或先打开 LuCI），随后在串口或 SSH 中执行：
+将 `immortalwrt-zte-zx279133-zte_f7005mv3-squashfs-sysupgrade.bin` 上传至光猫 `/tmp/`（可通过 `scp` 或先打开 LuCI），核对 `grep '"ubi"' /proc/mtd` 为 `mtd4` 后在串口或 SSH 中执行：
 
 ```bash
 ubidetach -m 4 2>/dev/null || true
@@ -78,7 +67,21 @@ ubiformat /dev/mtd4 -y
 sysupgrade -n /tmp/immortalwrt-zte-zx279133-zte_f7005mv3-squashfs-sysupgrade.bin
 ```
 
-刷写完成后光猫会自动重启并直接引导进入正式系统；后续日常升级可直接在 LuCI **系统 → 备份与升级** 上传 `squashfs-sysupgrade.bin`。
+### 第 4 步：升级重启时中断进入 U-Boot，设置并保存 249 MiB 大分区环境变量
+
+`sysupgrade` 刷写完成后会自动触发重启；**在串口出现 U-Boot 启动提示的瞬间立即连按回车 / 空格 / `Ctrl+C` 打断进入 U-Boot**，依次执行以下命令设置并保存 `mtdparts` 与 `bootcmd`（注意单引号完整复制）：
+
+```text
+setenv mtdparts 'mtdparts=spi-nand0:256m@0x0(whole flash),3m@0x0(u-boot),2m@0x300000(others),2m@0x500000(parameter tags),16m@0x700000(kernel),233m@0x1700000(ubi)'
+setenv bootcmd 'mtd read kernel 0x88000000; bootm 0x88000000#config-1'
+mtd list
+saveenv
+reset
+```
+
+*(等价裸片偏移写法：`setenv bootcmd 'mtd read spi-nand0 0x88000000 0x700000 0x1000000; bootm 0x88000000#config-1'`)*
+
+执行 `reset` 后光猫将直接引导进入正式系统；后续日常升级可直接在 LuCI **系统 → 备份与升级** 上传 `squashfs-sysupgrade.bin`。
 
 ---
 

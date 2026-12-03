@@ -41,10 +41,10 @@ versioninfo=U-Boot V3.0.0P1N8 20251103223611 0x4700000 0x01 0x83 0x83 0x540000
 
 1. **严禁替换或刷写 `mtd0`（`u-boot`）**：由于 SoC 已熔断开启 `133s` 硬件安全启动，BootROM 上电必校验 `0x000000` 处的 `"133s"` 加密头。**绝对禁止**刷入任何未签名的第三方或旧版明文 U-Boot（如社区流传的 `ZTE-MAX.mtd0.bootloader.bin`），否则上电即死砖，只能拆焊 SPI-NAND 用编程器回写本机备份的 `mtd01_u-boot.bin`。
 2. **为什么不能走原厂 `zxboot`**：原厂 `bootcmd=zxboot` 会读取 `kernel1`（`0x01700000`）或 `kernel2`（`0x04700000`）的 `0x99999999` 容器并强制校验 `+0x200` 处的 `133s`（`V03.00.0022`）RSA 签名与 AES 密文，开源固件无法通过 `zxboot` 验签。
-3. **为什么采用“先纯内存引导验证、后改环境刷机”流程**：
+3. **为什么采用“先纯内存引导并完成升级、最后改环境”流程**：
    - 在同架构 `133s` 已实测机型（如 `F7005MV3`）上，原厂 U-Boot 的标准 `bootm` 命令未接入 `zxboot` 专有验签链，将 `bootcmd` 改为 `mtd read kernel 0x88000000; bootm 0x88000000#config-1` 即可直接引导裸 FIT 镜像。
    - 但本机搭载的 **`U-Boot V3.0.0P1N8`（`2025-11-03`）主程序本体处于 `133s` 加密态**，静态逆向无法在脱离真机的情况下提前断言该版本是否新增了：① 串口打断口令锁、② `bootm` 命令裁剪/FIT 验签、或 ③ 重启自动将 `bootcmd` 重置回 `zxboot` 的自愈逻辑。
-   - 因此，**首次上机务必严格按下方“先 TFTP 纯内存启动验证 → 备份全分区 → 验证 `saveenv` 重启持久化 → 最后写闪存”的零风险顺序操作**。
+   - 因此，**首次上机务必严格按下方“先 TFTP 纯内存启动验证 → 备份全分区 → 在内存版刷入正式固件 → 最后在升级重启时进入 U-Boot 修改并保存环境变量”的顺序操作**（确保在内存版未验证正常及正式包未刷入前，绝不提前改写原厂 `env`）。
 
 ---
 
@@ -64,9 +64,9 @@ versioninfo=U-Boot V3.0.0P1N8 20251103223611 0x4700000 0x01 0x83 0x83 0x540000
 
 ---
 
-## 三、零风险分步刷机流程（先内存验证，后持久化）
+## 三、零风险分步刷机流程（先内存升级，后改 U-Boot 环境变量）
 
-### 第 1 步：通电打断 `bootdelay=1` 并核查 U-Boot 命令集
+### 第 1 步：通电打断 `bootdelay=1` 并核查 U-Boot 命令集（暂不修改 `env`）
 
 1. 打开串口终端，给光猫上电。原厂 `bootdelay=1` 窗口为 1 秒，上电瞬间连续快速敲击 **回车 / 空格 / `Ctrl+C`** 中断自动引导，进入 `=>` 或 `ZTE>` 提示符。
 2. 执行以下命令并完整保存串口日志：
@@ -77,13 +77,13 @@ versioninfo=U-Boot V3.0.0P1N8 20251103223611 0x4700000 0x01 0x83 0x83 0x540000
    ```
    - **判定检查**：
      - 若串口无法打断或提示输入密码：说明 `V3.0.0P1N8` 锁死了控制台输入，请勿强行操作，可在原厂系统中通过临时 Telnet 开门工具检查 `fw_setenv` / 双分区状态并反馈日志。
-     - 若 `help bootm` 正常输出帮助信息，继续第 2 步进行**零闪存写入**的内存引导测试。
+     - 若 `help bootm` 正常输出帮助信息，继续第 2 步进行**零闪存写入、零环境变量保存**的内存引导测试。
 
-### 第 2 步：不改任何闪存，先用 TFTP 测试 `initramfs.itb` 纯内存启动
+### 第 2 步：不改任何闪存与环境变量，先用 TFTP 测试 `initramfs.itb` 纯内存启动
 
 > **内存地址安全说明**：内核入口为 `0x80200000`，原厂 `fdt_high=84000000` 会将设备树安全重定位至 `0x84000000` 下方；将 FIT 镜像下载至 `0x88000000` 可完全避开内核解压区、`0x8f800000`（IPsec 预留）、`0x91000000`（32 MiB PON NPU `se-ddr`）与 `0x9ff70000`（EL3 `secmon`）。
 
-在 U-Boot 中直接执行（暂不执行 `saveenv`）：
+在 U-Boot 中直接执行（**切勿执行 `saveenv`**）：
 
 ```text
 setenv ipaddr 192.168.1.1
@@ -94,8 +94,8 @@ bootm 0x88000000#config-1
 ```
 
 - **异常排查**：
-  - 若 `bootm` 报错提示 RSA / FIT Signature 校验失败：说明 `V3.0.0P1N8` 对 `bootm` 也启用了验签，此时断电重启即可无损回到原厂系统，切勿修改闪存。
-  - 若极少数情况下卡在 `Starting kernel ...` 之后的 initrd 解压阶段，可在 U-Boot 中补充一行 `setenv initrd_high 0x8f000000` 后重新执行 `tftpboot` 与 `bootm`。
+  - 若 `bootm` 报错提示 RSA / FIT Signature 校验失败，或内存版网口无法访问：此时闪存与 U-Boot `env` 均未发生任何改动，直接断电重启即可 100% 无损回到原厂系统，并提供完整 TTL 启动日志反馈。
+  - 若极少数情况下卡在 `Starting kernel ...` 之后的 initrd 解压阶段，可在 U-Boot 中补充一行 `setenv initrd_high 0x8f800000` 后重新执行 `tftpboot` 与 `bootm`。
 
 ### 第 3 步：在内存版 ImmortalWrt 中核验硬件并完整备份原厂分区
 
@@ -127,30 +127,9 @@ bootm 0x88000000#config-1
      - 若 `MMD 7 reg 2` 返回 `0x84b9`（中兴自研 `ZX279051`）：只需将 `zx279133-zte-f7015uv3b.dts` 中 `ethernet-phy@1` 的 `compatible` 改为 `"ethernet-phy-id0000.84b9"` 重新编译即可驱动；
      - 若 `MMD 1 reg 2/3` 返回 `0x937c` / `0x4050`（景略 `JL4201`）：请提交 Issue 附上寄存器输出以便补充专用 PHY 驱动。
 
-### 第 4 步：写入 U-Boot 环境变量并验证重启持久化
+### 第 4 步：在内存版中格式化 `ubi`（`mtd7`）并刷入正式持久化固件
 
-确认第 2~3 步内存版运行正常、备份已拷回电脑后，执行 `reboot` 重启并再次打断进入 U-Boot，设置本机专用 `mtdparts` 与 `bootcmd` 并保存至 `0x280000`：
-
-```text
-setenv mtdparts 'mtdparts=spi-nand0:256m@0x0(whole flash),3m@0x0(u-boot),2m@0x300000(others),2m@0x500000(parameter tags),2m@0x700000(wlan),8m@0x900000(usercfg),6m@0x1100000(preplugin),16m@0x1700000(kernel),216m@0x2700000(ubi),1m@0xff00000(bbt_reserved)'
-setenv bootcmd 'mtd read kernel 0x88000000; bootm 0x88000000#config-1'
-mtd list
-saveenv
-```
-
-*(等价裸片偏移写法：`setenv bootcmd 'mtd read spi-nand0 0x88000000 0x1700000 0x1000000; bootm 0x88000000#config-1'`；若 `mtd list` 不可用请以 `nand read` / 实际设备名为准。)*
-
-**关键持久化复核**：执行 `reset` 让机器冷重启一次并立即按键打断回 U-Boot，输入 `printenv bootcmd`：
-- 确认 `bootcmd` 仍保持为我们刚保存的 `mtd read kernel 0x88000000; bootm 0x88000000#config-1`（未被 U-Boot 自动还原为 `zxboot`）。
-- 确认无误后，再次通过 TFTP 进入内存版系统准备写盘：
-  ```text
-  tftpboot 0x88000000 immortalwrt-zte-zx279133-zte_f7015uv3b-initramfs.itb
-  bootm 0x88000000#config-1
-  ```
-
-### 第 5 步：格式化 `ubi`（`mtd7`）并刷入正式持久化固件
-
-在内存版 ImmortalWrt 中，将 `immortalwrt-zte-zx279133-zte_f7015uv3b-squashfs-sysupgrade.bin` 上传至 `/tmp/`，核对 `grep '"ubi"' /proc/mtd` 为 `mtd7` 后执行：
+确认第 2~3 步内存版网口/硬件运行正常、原厂备份已拷回电脑后，将 `immortalwrt-zte-zx279133-zte_f7015uv3b-squashfs-sysupgrade.bin` 上传至 `/tmp/`，核对 `grep '"ubi"' /proc/mtd` 为 `mtd7` 后执行：
 
 ```bash
 ubidetach -m 7 2>/dev/null || true
@@ -158,7 +137,23 @@ ubiformat /dev/mtd7 -y
 sysupgrade -n /tmp/immortalwrt-zte-zx279133-zte_f7015uv3b-squashfs-sysupgrade.bin
 ```
 
-`sysupgrade` 会自动将裸 FIT 内核写入 `mtd6`（`kernel @ 0x01700000`），并在 `mtd7`（`ubi @ 0x02700000`）创建 `ubi0:rootfs` 与动态叠加层 `ubi0:rootfs_data`，完成后自动重启进入正式系统。后续日常升级直接在 LuCI **系统 → 备份与升级** 上传 `squashfs-sysupgrade.bin` 即可。
+`sysupgrade` 会自动将裸 FIT 内核写入 `mtd6`（`kernel @ 0x01700000`），并在 `mtd7`（`ubi @ 0x02700000`）创建 `ubi0:rootfs` 与动态叠加层 `ubi0:rootfs_data`，完成后自动触发重启。
+
+### 第 5 步：升级重启时打断进入 U-Boot，修改并保存环境变量
+
+在 `sysupgrade` 触发重启的瞬间，立即在串口连续快速敲击 **回车 / 空格 / `Ctrl+C`** 打断进入 U-Boot，设置本机专用 `mtdparts` 与 `bootcmd` 并保存至 `0x280000`：
+
+```text
+setenv mtdparts 'mtdparts=spi-nand0:256m@0x0(whole flash),3m@0x0(u-boot),2m@0x300000(others),2m@0x500000(parameter tags),2m@0x700000(wlan),8m@0x900000(usercfg),6m@0x1100000(preplugin),16m@0x1700000(kernel),216m@0x2700000(ubi),1m@0xff00000(bbt_reserved)'
+setenv bootcmd 'mtd read kernel 0x88000000; bootm 0x88000000#config-1'
+mtd list
+saveenv
+reset
+```
+
+*(等价裸片偏移写法：`setenv bootcmd 'mtd read spi-nand0 0x88000000 0x1700000 0x1000000; bootm 0x88000000#config-1'`；若 `mtd list` 不可用请以 `nand read` / 实际设备名为准。)*
+
+执行 `reset` 后即由新 `bootcmd` 自动引导正式系统（若重启后未能自动进入系统，请再次按键打断回 U-Boot 执行 `printenv bootcmd` 检查该批次 U-Boot 是否将 `bootcmd` 自动重置回 `zxboot`，如遇重置请附上完整 `printenv` 提交 Issue）。后续日常升级直接在 LuCI **系统 → 备份与升级** 上传 `squashfs-sysupgrade.bin` 即可。
 
 ---
 

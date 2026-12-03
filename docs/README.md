@@ -8,6 +8,7 @@
 > 2. **串口参数全机型统一**：波特率 `115200`、数据位 `8`、停止位 `1`、无校验（`8N1`）、硬件与软件流控全部关闭（`None`）。
 > 3. **严禁擦写原厂只读与光校准分区**：如 `boot` / `u-boot`、`others`、`parameter tags`、`GN25L95_datas`、`wlan`、`usercfg`、`bbt_reserved` 等（各机型偏移各不相同，**严禁跨机型套用 U-Boot `mtdparts` 或 `nand` 擦写命令**）。
 > 4. **先备份再刷写**：进入内存版 `initramfs.itb` 后，请务必先用 `cat /proc/mtd` 核对分区并备份全部只读/校准分区，留存原厂恢复手段。
+> 5. **U-Boot 环境变量（`mtdparts` / `bootcmd`）一律放在内存版刷完正式包之后修改**：所有需改 `env` 的 `nand-ubi` 机型，首次上机请先在**不修改、不保存（不执行 `saveenv`）**原厂 `env` 的前提下 TFTP 引导 `initramfs.itb`；待内存版验证正常、完成备份并执行 `sysupgrade -n` 刷入正式固件触发重启时，再中断进入 U-Boot 修改并 `saveenv` 保存环境变量（避免内存版异常时因提前改掉 `zxboot` 导致无法回原厂）。
 
 ---
 

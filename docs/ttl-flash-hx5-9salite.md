@@ -31,7 +31,7 @@
 
 ### 第 1 步：中断进入 U-Boot 并 TFTP 引导内存版
 
-进入 U-Boot 提示符后，确认或临时设置 IP，加载 `initramfs.itb`：
+进入 U-Boot 提示符后，确认或临时设置 IP（无需 `saveenv`），加载 `initramfs.itb`：
 
 ```text
 setenv ipaddr 192.168.1.1
