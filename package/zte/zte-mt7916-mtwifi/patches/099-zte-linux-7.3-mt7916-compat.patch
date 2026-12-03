@@ -1,0 +1,175 @@
+--- a/mt_wifi_ap/Makefile
++++ b/mt_wifi_ap/Makefile
+@@ -3040,3 +3040,5 @@
+ MODULE_FLAGS=$(EXTRA_CFLAGS)
+ export MODULE_FLAGS
+ obj-m+=$(SRC_EMBEDDED_DIR)/plug_in/
++
++ccflags-y += $(EXTRA_CFLAGS)
+--- a/mt_wifi/include/os/rt_linux.h
++++ b/mt_wifi/include/os/rt_linux.h
+@@ -1700,5 +1700,36 @@
+ VOID os_module_init(VOID);
+ VOID os_module_exit(VOID);
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 18, 0)
++#ifndef netif_rx_ni
++#define netif_rx_ni(skb) netif_rx(skb)
++#endif
++#endif
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
++#ifndef from_timer
++#define from_timer(var, callback_timer, timer_fieldname) \
++	timer_container_of(var, callback_timer, timer_fieldname)
++#endif
++#endif
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
++#ifndef strncpy
++static inline char *mt_wifi_compat_strncpy(char *dest, const char *src, size_t count)
++{
++	char *tmp = dest;
++
++	while (count) {
++		if ((*tmp = *src) != 0)
++			src++;
++		tmp++;
++		count--;
++	}
++	return dest;
++}
++#define strncpy mt_wifi_compat_strncpy
++#endif
++#endif
++
+ #endif /* __RT_LINUX_H__ */
+ 
+--- a/mt_wifi/include/common/debug.h
++++ b/mt_wifi/include/common/debug.h
+@@ -203,6 +203,10 @@
+ 	} while (0)
+ 
+ #ifdef DBG_ENHANCE
++struct _RTMP_ADAPTER;
++void mtwf_dbg_prt(struct _RTMP_ADAPTER *pAd, const UINT32 dbgCat,
++	const UINT32 dbgLvl, const INT8 *pFunc, const UINT32 line,
++	const INT8 *pFmt, ...);
+ #define MTWF_DBG(pAd, Category, SubCategory, Level, ...)	\
+ 	do {	\
+ 		if (((0x1 << Category) & DebugCategory)	\
+--- a/mt_wifi/os/linux/rt_linux.c
++++ b/mt_wifi/os/linux/rt_linux.c
+@@ -380,7 +380,11 @@
+ 	OUT BOOLEAN *pCancelled)
+ {
+ 	if (timer_pending(pTimer))
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
++		*pCancelled = timer_delete_sync(pTimer);
++#else
+ 		*pCancelled = del_timer_sync(pTimer);
++#endif
+ 	else
+ 		*pCancelled = TRUE;
+ }
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -53,7 +53,8 @@
+ #if !defined(CONFIG_PROPRIETARY_DRIVER) || defined(CONFIG_DBG_OOM)
+ MODULE_LICENSE("GPL");
+ #else
+-MODULE_LICENSE("Proprietary");
++MODULE_LICENSE("Dual BSD/GPL");
++MODULE_DESCRIPTION("MediaTek MT7916 Wireless Driver");
+ #endif
+ 
+ #ifdef OS_ABL_SUPPORT
+--- a/mt_wifi/os/linux/ap_ioctl.c
++++ b/mt_wifi/os/linux/ap_ioctl.c
+@@ -25,7 +25,7 @@
+ */
+ #define RTMP_MODULE_OS
+ 
+-/*#include "rt_config.h" */
++#include "rt_config.h"
+ #include "rtmp_comm.h"
+ #include "rt_os_util.h"
+ #include "rt_os_net.h"
+--- a/mt_wifi/os/linux/sta_ioctl.c
++++ b/mt_wifi/os/linux/sta_ioctl.c
+@@ -32,7 +32,7 @@
+ #include "rtmp_comm.h"
+ #include "rt_os_util.h"
+ #include "rt_os_net.h"
+-/*#include	"rt_config.h" */
++#include "rt_config.h"
+ 
+ #ifdef DBG
+ extern int   DebugLevel;
+--- a/mt_wifi/embedded/ap/ap_cfg.c
++++ b/mt_wifi/embedded/ap/ap_cfg.c
+@@ -29996,7 +29996,11 @@
+ 		else
+ 			BandIdx = BAND0;
+ 
++#ifdef MGMT_TXPWR_CTRL
+ 		Tx_Pwr = (ad->ApCfg.MgmtTxPwr[BandIdx] + ad->ApCfg.EpaFeGain[BandIdx] + (wdev->TxPwrDelta)) / 2;
++#else
++		Tx_Pwr = 20;
++#endif
+ 
+ 		return Tx_Pwr;
+ 	}
+--- a/mt_wifi/embedded/ap/ap_mbss_inf.c
++++ b/mt_wifi/embedded/ap/ap_mbss_inf.c
+@@ -43,7 +43,7 @@
+ 
+ #ifdef MBSS_SUPPORT
+ 
+-/*#include "rt_config.h" */
++#include "rt_config.h"
+ #include "rtmp_comm.h"
+ #include "rt_os_util.h"
+ #include "rt_os_net.h"
+--- a/mt_wifi/embedded/common/hif_pci.c
++++ b/mt_wifi/embedded/common/hif_pci.c
+@@ -4955,6 +4955,10 @@
+ #if LINUX_VERSION_CODE > KERNEL_VERSION(4, 3, 0)
+ 		if (rx_ring->buf_type == DYNAMIC_PAGE_ALLOC) {
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
++			page_frag_cache_drain(&rx_ring->rx_page);
++			NdisZeroMemory(&rx_ring->rx_page, sizeof(rx_ring->rx_page));
++#else
+ 			if (rx_ring->rx_page.va) {
+ 				struct page *page;
+ 
+@@ -4962,6 +4966,7 @@
+ 				rx_page_frag_cache_drain(page, rx_ring->rx_page.pagecnt_bias);
+ 				NdisZeroMemory(&rx_ring->rx_page, sizeof(rx_ring->rx_page));
+ 			}
++#endif
+ 		}
+ #endif
+ 
+--- a/mt_wifi/embedded/common/txs.c
++++ b/mt_wifi/embedded/common/txs.c
+@@ -26,6 +26,8 @@
+  */
+ 
+ #include	"rt_config.h"
++#include "mac/mac_mt/fmac/mt_fmac.h"
++#include "mac/mac_mt/fmac/fmac_txd.h"
+ 
+ /**** TxS Call Back Functions ****/
+ #ifdef CFG_TDLS_SUPPORT
+--- a/mt_wifi/embedded/mcu/andes_core.c
++++ b/mt_wifi/embedded/mcu/andes_core.c
+@@ -18,6 +18,7 @@
+ 	andes_core.c
+ */
+ #include "rt_config.h"
++#include "mac/mac_mt/fmac/mt_fmac.h"
+ 
+ #ifdef DBG_STARVATION
+ static void andes_starv_timeout_handle(struct starv_dbg *starv, struct starv_log_entry *entry)
