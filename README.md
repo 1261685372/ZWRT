@@ -8,7 +8,7 @@
 
 > [!WARNING]
 > **Wi-Fi 机型测试声明（未经过实际机器测试，欢迎反馈）**
-> - 本仓库中所有带 Wi-Fi 硬件的 PON 机型（**ZTE ZXHN G7615**、**ZTE ZXHN G7615AV5**、**Skyworth SK-D849N CU**、**ZTE ZXHN F7615UV3b**）均处于**【测试】**阶段，**尚未经过实际机器测试**，欢迎有真机的开发者提交 Issue 反馈（建议附 `lspci`、`dmesg | grep -E 'pcie|woe|wifi|mt79'`、`/sys/kernel/debug/zx279133/*/wifi_vports` 与校准提取日志）。
+> - 本仓库中所有带 Wi-Fi 硬件的 PON 机型（**ZTE ZXHN G7615**、**ZTE ZXHN G7615AV5**、**Skyworth SK-D849N CU**、**ZTE ZXHN F7615UV3b**、**ZTE ZXHN G7615V2**）均处于**【测试】**阶段，**尚未经过实际机器测试**，欢迎有真机的开发者提交 Issue 反馈（建议附 `lspci`、`dmesg | grep -E 'pcie|woe|wifi|mt79'`、`/sys/kernel/debug/zx279133/*/wifi_vports` 与校准提取日志）。
 > - **ZTE ZXHN G7615** 因社区正在推进 webuboot 跳转方案、当前闪存分区划分尚不能直接通用，**已暂时取消 `sysupgrade.bin` 生成**（当前仅用于 `initramfs.itb` 内存引导测试）。
 > - 全部 Wi-Fi 机型底层已统一预留 PCIe RC、32 MiB `woe-ddr`、只读 `wlan` 校准提取（`zte-mtwifi-support`）及 `D-15` NPU 无线硬件快转接口，支持 **`mt76`（开源 `mac80211`）** 与 **`mtwifi`（MTK `mt_wifi 7.6.7.3`）** 两种驱动二选一编译：
 >   - **方式 A — 开源 `mt76`（`kmod-mt7915e`）**：在 `.config` 追加 `CONFIG_PACKAGE_kmod-mt7915e=y`、`CONFIG_PACKAGE_kmod-mt7916-firmware=y`、`CONFIG_PACKAGE_wpad-openssl=y`、`CONFIG_PACKAGE_zte-mtwifi-support=y`（或在 `make menuconfig` → `Kernel modules` → `Wireless Drivers` 勾选 `kmod-mt7915e` 与 `kmod-mt7916-firmware`），再执行 `make defconfig && make -j$(nproc)`。
@@ -44,6 +44,7 @@
 | **Skyworth SK-D849N CU**<br>*([测试 / 未实机验证]，中国联通 ONU，vid=2/TDY09)* | `skyworth_sk-d849n-cu` | ZX279133 (双核 A53)<br>512 MiB（含 32 MiB WOE 预留） | 10G XG-PON/10G-EPON 光口（`GN28L95`/`UX3361` BOSA，自动读取 `wlan` / `parameter tags` 校准）+ 1× 2.5G (`RTL8221B-VB-CG` @ MDIO1 PHY5) + 3× 1G + 双 USB + MT7916 Wi-Fi 6（可选 `mt76`/`mtwifi`） | 256 MiB SPI-NAND，保留原厂分区序与偏移：`22 MiB` `kernel` + `224 MiB` 共享动态 UBI（`u-boot`/`parameter tags`/`others`/`wlan` 只读保留） | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
 | **Skyworth SK-D840N**<br>*(中国移动无 Wi-Fi ONU，vid=5/TDY0A)* | `skyworth_sk-d840n` | ZX279133 (双核 A53)<br>512 MiB | 10G XG-PON/GPON/10G-EPON 自适应光口（`UX3361` 等多 BOSA 自适应，自动读取 `wlan` / `usercfg` / `parameter tags` 校准）+ 1× 2.5G (`RTL8226`/`RTL8221B` @ MDIO1 PHY5) + 3× 1G + 双 USB | 256 MiB SPI-NAND（`GD5F2GM7UExxG` / `Unim` / `Winbond` 等多批次）：`32 MiB` `zxboot` `kernel1` 纯 FIT 槽（`conf@133`）+ `196 MiB` 拼接共享动态 UBI（`boot`/`others`/`parameter tags`/`usercfg`/`middleware`/`wlan` 只读保留） | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
 | **ZTE ZXHN F7615UV3b**<br>*([测试 / 未实机验证]，中国联通 FTTR 主网关，vid=63)* | `zte_f7615uv3b` | ZX279133 (双核 A53)<br>512 MiB（含 32 MiB WOE 预留） | 10G XG-PON/GPON/10G-EPON 自适应光口（`GN28L97` 等多 BOSA 自适应，I2C1 自动读取 `parameter tags` / `usercfg` 校准）+ 1× 2.5G (`RTL8221B`/`RTL8226B` @ MDIO0 PHY1) + 3× 1G + 双 USB + MT7916 Wi-Fi 6（可选 `mt76`/`mtwifi`；下行 FTTR mini-OLT 暂未适配） | 256 MiB SPI-NAND：`16 MiB` `kernel`（`@ 0x1700000`）+ `216 MiB` 共享动态 UBI（前 23 MiB 原厂校准分区与尾部 1 MiB BBT 只读保留） | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
+| **ZTE ZXHN G7615V2**<br>*([测试 / 未实机验证]，中国联通 FTTR 主网关，vid=77)* | `zte_g7615v2` | ZX279133 (双核 A53)<br>512 MiB（含 32 MiB WOE 预留） | 10G XG-PON/GPON/10G-EPON 自适应光口（`GN28L97` 等多 BOSA 自适应，I2C0 自动读取 `parameter tags` / `usercfg` 校准）+ 1× 2.5G (`RTL8226B`/`RTL8221B` @ MDIO0 PHY1) + 3× 1G + 双 USB + MT7916 Wi-Fi 6（可选 `mt76`/`mtwifi`；下行 FTTR mini-OLT 暂未适配） | 256 MiB SPI-NAND：`16 MiB` `kernel`（`@ 0x1700000`）+ `216 MiB` 共享动态 UBI（前 23 MiB 原厂校准分区与尾部 1 MiB BBT 只读保留） | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
 
 ---
 
@@ -55,14 +56,14 @@
 
 | 类别 | 软件包 / 插件 | 适用机型 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **NPU 核心驱动** | `kmod-zte-npu`、`kmod-zte-fnoffload`、`kmod-npu-tun` | 全部 10 机型 | NPU 硬件转发、flowtable 卸载与 XDP 加速 TUN 驱动（替代 `kmod-tun`） |
+| **NPU 核心驱动** | `kmod-zte-npu`、`kmod-zte-fnoffload`、`kmod-npu-tun` | 全部 11 机型 | NPU 硬件转发、flowtable 卸载与 XDP 加速 TUN 驱动（替代 `kmod-tun`） |
 | **板级网络驱动** | `kmod-zte-rtl8372n` | SR1010 / SR1010 Max | RTL8372N DSA 交换机与 10G Conduit 驱动 |
-| **板级光口驱动** | `kmod-zte-direct-ge`、`kmod-zte-npu-pon` | SG350H / HX5-9saLite / F7005MV3 / G7615 / G7615AV5 / SK-D849N CU / SK-D840N / F7615UV3b | 直连千兆口与原生 PON 光口驱动 |
-| **核心控制与加密** | `zte-core`、`zx-sec-ctl`、`libopenssl-devcrypto`、`kmod-tls` | 全部 10 机型 | C11 多合一控制工具（`/dev/zx279133-ctl` 二进制 `ioctl`）、BTTL SEC/kTLS 硬件加速 |
-| **NPU SQM / DPI** | `npu-qos`、`sqm-npu-policy`、`luci-app-zte-sqm` | 全部 10 机型 | NPU Smart SQM v5、ZOAF v2 应用识别/限速/配额、客户端行为统计与 `autorate` |
-| **原生 PON 管理** | `zte-pon-tools`、`luci-app-zte-pon` | SG350H / HX5-9saLite / F7005MV3 / G7615 / G7615AV5 / SK-D849N CU / SK-D840N / F7615UV3b | PON O1–O5 状态、光功率 DDM、BOSA 校准、OMCI、SN/MAC 修改与脱敏诊断导出 |
+| **板级光口驱动** | `kmod-zte-direct-ge`、`kmod-zte-npu-pon` | SG350H / HX5-9saLite / F7005MV3 / G7615 / G7615AV5 / SK-D849N CU / SK-D840N / F7615UV3b / G7615V2 | 直连千兆口与原生 PON 光口驱动 |
+| **核心控制与加密** | `zte-core`、`zx-sec-ctl`、`libopenssl-devcrypto`、`kmod-tls` | 全部 11 机型 | C11 多合一控制工具（`/dev/zx279133-ctl` 二进制 `ioctl`）、BTTL SEC/kTLS 硬件加速 |
+| **NPU SQM / DPI** | `npu-qos`、`sqm-npu-policy`、`luci-app-zte-sqm` | 全部 11 机型 | NPU Smart SQM v5、ZOAF v2 应用识别/限速/配额、客户端行为统计与 `autorate` |
+| **原生 PON 管理** | `zte-pon-tools`、`luci-app-zte-pon` | SG350H / HX5-9saLite / F7005MV3 / G7615 / G7615AV5 / SK-D849N CU / SK-D840N / F7615UV3b / G7615V2 | PON O1–O5 状态、光功率 DDM、BOSA 校准、OMCI、SN/MAC 修改与脱敏诊断导出 |
 | **双槽切换管理** | `zte-fwslot`、`zte-sr1010-shared-overlay`、`luci-app-zte-fwslot` | SR1010（双槽） | SR1010 原厂/ImmortalWrt 双槽切换与 `Plugin/.owrt` 共享叠加层（`SR1010 Max` 仅保留 `zte-fwslot`） |
-| **基础 LuCI 与系统** | `luci-base`、`luci-mod-admin-full`、`luci-app-firewall`、`luci-theme-design`、`luci-theme-bootstrap`、`luci-app-cpufreq`、`autocore`、`firewall4` | 全部 10 机型 | 完整 LuCI Web 管理（默认 Design 主题与中文界面）、防火墙、CPU 调频与硬件流表状态 |
+| **基础 LuCI 与系统** | `luci-base`、`luci-mod-admin-full`、`luci-app-firewall`、`luci-theme-design`、`luci-theme-bootstrap`、`luci-app-cpufreq`、`autocore`、`firewall4` | 全部 11 机型 | 完整 LuCI Web 管理（默认 Design 主题与中文界面）、防火墙、CPU 调频与硬件流表状态 |
 
 ### 2. 仓库内置可选插件（`make menuconfig` 按需勾选）
 
@@ -112,7 +113,7 @@ sudo apt install -y ack antlr3 asciidoc autoconf automake autopoint binutils bis
 make menuconfig
 # Target System -> ZTE SoCs
 # Subtarget     -> ZX279133 based boards
-# Target Profile -> 选择 SR1010 / SR1010 Max / SG350H / HX5-9saLite / F7005MV3 / G7615 / G7615AV5 / SK-D849N CU / SK-D840N / F7615UV3b
+# Target Profile -> 选择 SR1010 / SR1010 Max / SG350H / HX5-9saLite / F7005MV3 / G7615 / G7615AV5 / SK-D849N CU / SK-D840N / F7615UV3b / G7615V2
 # （可选）Target Images -> ramdisk 以同时生成 initramfs.itb
 
 make download -j$(nproc)
@@ -127,7 +128,7 @@ CONFIG_TARGET_zte=y
 CONFIG_TARGET_zte_zx279133=y
 CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
 EOF
-# 可替换为: zte_zxslc-sr1010 | zte_zxslc-sr1010-max | star_sg350h | cmdc_hx5-9salite | zte_f7005mv3 | zte_g7615 | zte_g7615av5 | skyworth_sk-d849n-cu | skyworth_sk-d840n | zte_f7615uv3b
+# 可替换为: zte_zxslc-sr1010 | zte_zxslc-sr1010-max | star_sg350h | cmdc_hx5-9salite | zte_f7005mv3 | zte_g7615 | zte_g7615av5 | skyworth_sk-d849n-cu | skyworth_sk-d840n | zte_f7615uv3b | zte_g7615v2
 
 make defconfig
 make -j$(nproc)
