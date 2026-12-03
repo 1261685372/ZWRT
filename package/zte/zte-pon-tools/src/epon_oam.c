@@ -871,24 +871,35 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 
 		/*
 		 * Step 1-2: OLT in Local Evaluating (Flags BIT(4)=0, e.g. 0x0008).
-		 * Per IEEE 802.3ah Clause 57.3.2.1 (Passive OAM) & OEM oamkernel.ko:
+		 * Per IEEE 802.3ah Clause 57.3.2.1 (Passive OAM) & OEM oamkernel.ko
+		 * (Discovery_init @ 0x1d50, oam_pdu_process @ 0x1f74..0x1f90 &
+		 *  0x2140..0x21d4, oam_state_machine @ 0x182c..0x18f0):
 		 *  - Mirror OLT Local Evaluating (BIT(3)) into Remote Evaluating (BIT(5));
-		 *  - Since peer_local was received and local_satisfied=TRUE, advertise
-		 *    Local Stable (BIT(4)) + Remote Evaluating (BIT(5)) = 0x0030 with
-		 *    State=0x00 (FWD) and echoed Remote Info TLV.
-		 * Replying 0x0008 (Remote Evaluating=0, Local Stable=0) traps the OLT in
-		 * SEND_LOCAL_REMOTE until its ~10s discovery timeout forces MPCP deregister.
+		 *  - On OLT ACTIVE_SEND_LOCAL (rx_flags=0x0008, Remote bits=0), reply
+		 *    0x0028 (Local Evaluating + Remote Evaluating, State=0x06) matching
+		 *    OEM oamkernel.ko so the OLT advances to SEND_LOCAL_REMOTE_OK
+		 *    (0x0030) -> SEND_ANY (0x0050);
+		 *  - If an OLT explicitly pauses in SEND_LOCAL_REMOTE (rx_flags=0x0028,
+		 *    Remote Evaluating set) waiting for ONU Local Stable, advance to
+		 *    0x0030 (Local Stable + Remote Evaluating, State=0x00);
+		 *  - Increment Local Info Revision on every discovery reply (matching
+		 *    OEM oam_local_info_tlv @ 0xb3c..0xb44).
 		 */
 		if (!(rx_flags & 0x0010U)) {
-			uint16_t tx_flags = 0x0010U |
-					    ((rx_flags & 0x0008U) ? 0x0020U : 0U);
+			uint16_t remote_bits = (rx_flags & 0x0008U) ? 0x0020U : 0U;
+			uint16_t local_bits = (rx_flags & 0x0020U) ? 0x0010U : 0x0008U;
+			uint16_t tx_flags = local_bits | remote_bits;
 
 			if (ctx->oam_remote_stable || ctx->oam_discovery_complete) {
 				ctx->oam_remote_stable = false;
 				ctx->oam_discovery_complete = false;
 				ctx->oam_ctc_supported = false;
 				ctx->oam_ctc_version = 0;
-				ctx->oam_local_rev++;
+				ctx->channel_available = false;
+				ctx->oam_churning_valid = false;
+				ctx->oam_churning_last_req_idx = 0xffU;
+				ctx->auth_status = -1;
+				ctx->auth_status_dirty = false;
 				snprintf(ctx->backend_state,
 					 sizeof(ctx->backend_state),
 					 "oam_discovery");
@@ -897,7 +908,14 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 					"OLT restarted OAM discovery (rx_flags=0x%04x), replying 0x%04x",
 					(unsigned int)rx_flags,
 					(unsigned int)tx_flags);
+			} else if (!ctx->backend_state[0] ||
+				   strcmp(ctx->backend_state, "starting") == 0 ||
+				   strcmp(ctx->backend_state, "waiting_link") == 0) {
+				snprintf(ctx->backend_state,
+					 sizeof(ctx->backend_state),
+					 "oam_discovery");
 			}
+			ctx->oam_local_rev++;
 			oam_send_info_pdu(ctx, tx_flags, peer_local, 0, 0);
 			ctx->next_oam_keepalive_ms = zte_mono_ms() + 1000ULL;
 			return;

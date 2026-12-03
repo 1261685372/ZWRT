@@ -1067,8 +1067,7 @@ int main(int argc, char **argv)
 
 		now_ms = zte_mono_ms();
 		ensure_ipc_server_alive(ctx, sock_path, now_ms);
-		if ((ctx->led_pon_dir[0] || ctx->led_los_dir[0] || ctx->led_net_dir[0]) &&
-		    ctx->pon_fd >= 0 && now_ms >= ctx->next_led_poll_ms) {
+		if (ctx->pon_fd >= 0 && now_ms >= ctx->next_led_poll_ms) {
 			ctx->next_led_poll_ms = now_ms + 1000ULL;
 			sync_kernel_state(ctx);
 		}
