@@ -57,6 +57,51 @@ INDEX0_single_sku_path=/etc/wireless/mt7916/mt7916-sku.dat
 INDEX0_bf_sku_path=/etc/wireless/mt7916/mt7916-sku-bf.dat
 EOF
 	fi
+
+	# Seed minimal DBDC profiles (E2pAccessMode=2) when mtwifi-cfg is absent
+	if [ ! -s /etc/wireless/mt7916/mt7916.dbdc.b0.dat ]; then
+		cat > /etc/wireless/mt7916/mt7916.dbdc.b0.dat <<'EOF'
+Default
+DBDC_MODE=1
+E2pAccessMode=2
+CountryCode=CN
+CountryRegion=1
+CountryRegionABand=0
+BssidNum=1
+SSID1=ImmortalWrt-2.4G
+WirelessMode=16
+Channel=0
+AutoChannelSelect=3
+HT_BW=1
+VHT_BW=0
+TxPower=100
+WmmCapable=1
+RED_Enable=1
+SKUenable=0
+EOF
+	fi
+
+	if [ ! -s /etc/wireless/mt7916/mt7916.dbdc.b1.dat ]; then
+		cat > /etc/wireless/mt7916/mt7916.dbdc.b1.dat <<'EOF'
+Default
+DBDC_MODE=1
+E2pAccessMode=2
+CountryCode=CN
+CountryRegion=1
+CountryRegionABand=0
+BssidNum=1
+SSID1=ImmortalWrt-5G
+WirelessMode=17
+Channel=0
+AutoChannelSelect=3
+HT_BW=1
+VHT_BW=2
+TxPower=100
+WmmCapable=1
+RED_Enable=1
+SKUenable=0
+EOF
+	fi
 }
 
 boot_hook_add preinit_main zte_mtwifi_stage_caldata
