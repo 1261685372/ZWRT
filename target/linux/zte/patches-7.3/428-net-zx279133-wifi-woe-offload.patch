@@ -1656,7 +1656,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -5718,6 +5718,193 @@
+@@ -5718,6 +5718,207 @@
  	return 0;
  }
  
@@ -1748,19 +1748,33 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +					  bool woe_hw_active)
 +{
 +	u64 blk4840[4];
-+	unsigned int i;
++	u64 target = woe_hw_active ? ZX279133_PPU_PC4842_ORIG :
++				     ZX279133_PPU_PC4842_HOOK;
++	u32 gate;
++	int ret;
 +
 +	if (!eth || !eth->ppu_wifi_d15_loaded)
 +		return 0;
-+	for (i = 0; i < 4; i++) {
-+		int ret = zx279133_ppu_instruction_read(eth, 4840 + i,
-+							&blk4840[i]);
-+		if (ret)
-+			return ret;
++
++	mutex_lock(&eth->np_ind_lock);
++	gate = readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG);
++	if (gate & ZX279133_PPU_CORE_AGCLK)
++		writel(gate & ~ZX279133_PPU_CORE_AGCLK,
++		       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
++
++	ret = zx279133_ppu_instruction_read(eth, 4840, blk4840);
++	if (!ret && blk4840[2] != target) {
++		blk4840[2] = target;
++		ret = zx279133_ppu_hash_write(eth, 4840, blk4840);
 +	}
-+	blk4840[2] = woe_hw_active ? ZX279133_PPU_PC4842_ORIG :
-+				     ZX279133_PPU_PC4842_HOOK;
-+	return zx279133_ppu_hash_write(eth, 4840, blk4840);
++
++	if (gate & ZX279133_PPU_CORE_AGCLK)
++		writel((readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG) &
++			~ZX279133_PPU_CORE_AGCLK) |
++		       (gate & ZX279133_PPU_CORE_AGCLK),
++		       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
++	mutex_unlock(&eth->np_ind_lock);
++	return ret;
 +}
 +
 +int zx279133_np_wifi_port_setup(struct zx279133_eth *eth, u8 vport, bool wan)
@@ -1850,7 +1864,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  static int zx279133_ppu_sqm_write_checked(struct zx279133_eth *eth, u32 pc_base,
  					  const u64 blk[4], unsigned int slot,
  					  u64 expected)
-@@ -7205,6 +7392,9 @@
+@@ -7205,6 +7406,9 @@
  		ret = zx279133_ppu_sqm_ext_prepare(eth, fw);
  		if (ret)
  			goto out_gate;
@@ -1860,7 +1874,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	}
  	p = fw->data + 8 * inst_num + 16;
  	end = fw->data + fw->size;
-@@ -7323,6 +7513,7 @@
+@@ -7323,6 +7527,7 @@
  {
  	eth->ppu_mcode_prepared = false;
  	eth->ppu_sqm_ext_loaded = false;
