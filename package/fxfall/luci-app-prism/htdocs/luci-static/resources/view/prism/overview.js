@@ -18,7 +18,7 @@ var callStatus = rpc.declare({
 var callAction = rpc.declare({
 	object: 'luci.prism',
 	method: 'action',
-	params: [ 'name' ],
+	params: [ 'name', 'arg', 'proxy' ],
 	expect: { '': {} }
 });
 
@@ -188,10 +188,11 @@ function formatCoreSummaryText(st) {
 function formatGeodataSummaryText(st) {
 	st = st || {};
 	var parts = [
-		'MMDB: ' + (st.geodata_mmdb ? _('已就绪') : _('缺失')),
-		'GeoIP: ' + (st.geodata_geoip ? _('已就绪') : _('缺失')),
-		'GeoSite: ' + (st.geodata_geosite ? _('已就绪') : _('缺失'))
+		'MMDB (geoip.metadb): ' + (st.geodata_mmdb ? _('已就绪') : _('缺失')),
+		'GeoSite: ' + (st.geodata_geosite ? _('已就绪') : _('按需'))
 	];
+	if (st.geodata_geoip)
+		parts.splice(1, 0, 'GeoIP.dat: ' + _('旧版冗余'));
 	if (st.geodata_bytes > 0)
 		parts.push(_('共 ') + formatBytes(st.geodata_bytes));
 	return _('地理规则库状态：') + parts.join(' ｜ ');
@@ -347,11 +348,11 @@ return view.extend({
 			uci.set('prism', 'config', 'enabled', valStr);
 		};
 
-		var runAct = function(actName, label) {
+		var runAct = function(actName, label, arg, proxy) {
 			ui.showModal(_('正在执行'), [
 				E('p', { 'class': 'spinning' }, label)
 			]);
-			return callAction(actName).then(function(res) {
+			return callAction(actName, arg || '', proxy || '').then(function(res) {
 				ui.hideModal();
 				if (res && res.ok === false) {
 					ui.addNotification(null, E('p', _('操作失败：') + (res.error || actName)), 'danger');
@@ -361,11 +362,11 @@ return view.extend({
 					else if (actName === 'stop')
 						syncEnabledFlagDom('0');
 					else if (actName === 'download_ui')
-						ui.addNotification(null, E('p', _('本地控制面板 UI 已下载并安装完成。')), 'info');
+						ui.addNotification(null, E('p', _('精简无字体本地控制面板 UI（') + ((res && res.ui_type) || 'metacubexd') + _('）已下载并安装完成。')), 'info');
 					else if (actName === 'update_chnroute')
 						ui.addNotification(null, E('p', _('中国大陆 IPv4 地址库已更新（共 ') + (res.count || 0) + _(' 条）。')), 'info');
 					else if (actName === 'update_geodata')
-						ui.addNotification(null, E('p', _('地理规则库更新完成（成功 ') + (res.updated || 0) + _(' 项') + (res.failed ? _('，未成功：') + res.failed : '') + _('）。')), 'info');
+						ui.addNotification(null, E('p', _('精简地理规则库更新完成（成功 ') + (res.updated || 0) + _(' 项') + (res.failed ? _('，未成功：') + res.failed : '') + _('）。')), 'info');
 				}
 				return refreshStatusNow();
 			}).catch(function(err) {
@@ -413,7 +414,11 @@ return view.extend({
 			}, _('清空 Fake-IP 缓存')),
 			E('button', {
 				'class': 'btn cbi-button cbi-button-neutral',
-				'click': function() { runAct('download_ui', _('正在下载并安装 MetaCubeXD 本地控制面板 UI...')); }
+				'click': function() {
+					var uiSel = document.getElementById('widget.cbid.prism.config.ui_type');
+					var uiType = (uiSel && uiSel.value) ? uiSel.value : (uci.get('prism', 'config', 'ui_type') || 'metacubexd');
+					runAct('download_ui', _('正在下载并安装精简无字体本地控制面板 UI...'), uiType);
+				}
 			}, _('下载面板 UI')),
 			dashBtnEl
 		]);
@@ -894,8 +899,14 @@ return view.extend({
 		optGhChan.default = 'stable';
 
 		var optGhProxy = s.taboption('core', form.Value, 'github_proxy', _('GitHub 加速前缀 (可选)'),
-			_('用于加速下载核心、控制面板 UI 与 GeoIP/GeoSite 数据库（例如 https://gh-proxy.com）。'));
+			_('用于加速下载核心、控制面板 UI 与 geoip.metadb / GeoSite 数据库（例如 https://gh-proxy.com）。'));
 		optGhProxy.optional = true;
+
+		var optUiType = s.taboption('core', form.ListValue, 'ui_type', _('本地控制面板 UI（精简无字体）'),
+			_('默认使用 MetaCubeXD 官方 .tgz 精简包（原生 tar 解压，免 unzip，自动剔除内置字体，占用 <= 3 MiB）；Zashboard 使用无字体版 dist-no-fonts.zip。'));
+		optUiType.value('metacubexd', _('MetaCubeXD（精简无字体 .tgz，免 unzip，推荐）'));
+		optUiType.value('zashboard', _('Zashboard（无字体版 dist-no-fonts.zip）'));
+		optUiType.default = 'metacubexd';
 
 		o = s.taboption('core', form.Value, 'plugin_repo', _('插件更新 GitHub 仓库 (预留接口)'));
 		o.optional = true;
@@ -1059,15 +1070,24 @@ return view.extend({
 				'class': 'btn cbi-button cbi-button-neutral',
 				'click': function(ev) {
 					ev.preventDefault();
-					runAct('update_geodata', _('正在更新 GeoIP-Lite / GeoIP / GeoSite 地理规则数据库...'));
+					runAct('update_geodata', _('正在更新精简地理库 (geoip.metadb，按需更新 GeoSite.dat 并清理旧版 GeoIP.dat)...'));
 				}
-			}, _('更新 GeoIP / GeoSite 库'));
+			}, _('更新精简地理库 (metadb)'));
 
 			var btnUi = E('button', {
 				'class': 'btn cbi-button cbi-button-neutral',
 				'click': function(ev) {
 					ev.preventDefault();
-					runAct('download_ui', _('正在下载并安装 MetaCubeXD 本地控制面板 UI...'));
+					var args = readGhFormArgs();
+					var uiType = 'metacubexd';
+					try {
+						var fvUi = optUiType.formvalue(sid);
+						if (fvUi != null && String(fvUi).trim() !== '')
+							uiType = String(fvUi).trim();
+						else if (optUiType.cfgvalue(sid))
+							uiType = String(optUiType.cfgvalue(sid)).trim();
+					} catch (e) {}
+					runAct('download_ui', _('正在下载并安装精简无字体本地控制面板 UI (') + uiType + ')...', uiType, args.proxy);
 				}
 			}, _('下载本地控制面板 UI'));
 

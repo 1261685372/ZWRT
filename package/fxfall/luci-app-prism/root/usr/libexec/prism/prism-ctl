@@ -187,6 +187,11 @@ load_uci_cfg() {
 	config_get CFG_GH_REPO config github_repo "v62p7w24s9-pixel/mihomo-zte"
 	config_get CFG_GH_CHANNEL config github_channel "stable"
 	config_get CFG_GH_PROXY config github_proxy ""
+	config_get CFG_UI_TYPE config ui_type "metacubexd"
+	case "$CFG_UI_TYPE" in
+		zashboard) ;;
+		*) CFG_UI_TYPE="metacubexd" ;;
+	esac
 	config_get CFG_PLUGIN_REPO config plugin_repo ""
 	config_get CFG_STORAGE config storage_dir "/etc/prism"
 	config_get CFG_RSVD_MEM config use_reserved_mem "1"
@@ -356,12 +361,56 @@ EOF
 	fi
 }
 
+strip_ui_fonts() {
+	local dir="${1:-}"
+	[ -d "$dir" ] || return 0
+	find "$dir" -type f \( \
+		-name '*.woff2' -o -name '*.WOFF2' \
+		-o -name '*.woff' -o -name '*.WOFF' \
+		-o -name '*.ttf' -o -name '*.TTF' \
+		-o -name '*.otf' -o -name '*.OTF' \
+	\) -exec rm -f {} \; 2>/dev/null || true
+}
+
+resolve_ui_url() {
+	local ui_type="${1:-$CFG_UI_TYPE}" proxy="${2:-$CFG_GH_PROXY}" base_url
+	case "$ui_type" in
+		zashboard)
+			base_url="https://github.com/Zephyruso/zashboard/releases/latest/download/dist-no-fonts.zip"
+			;;
+		*)
+			base_url="https://github.com/MetaCubeX/metacubexd/releases/latest/download/compressed-dist.tgz"
+			;;
+	esac
+	apply_github_proxy "$proxy" "$base_url"
+}
+
+profile_uses_geosite() {
+	local f="${1:-$CFG_PROFILE}"
+	[ -s "$f" ] || return 1
+	grep -v '^[[:space:]]*#' "$f" 2>/dev/null | grep -Eiq '(geosite:|geosite,)'
+}
+
 hydrate_reserved_mem() {
 	load_uci_cfg
 	mkdir -p "$RUNTIME_DIR" "$CFG_STORAGE/profiles" "$CFG_STORAGE/core" "$CFG_STORAGE/store" "$CFG_STORAGE/ui" "$CFG_STORAGE/geodata"
 
 	[ -L "$RUNTIME_DIR/ui" ] || rm -rf "$RUNTIME_DIR/ui" 2>/dev/null || true
 	ln -sfn "$CFG_STORAGE/ui" "$RUNTIME_DIR/ui"
+	strip_ui_fonts "$CFG_STORAGE/ui"
+
+	if [ ! -s "$CFG_STORAGE/geodata/geoip.metadb" ] && [ -s "$CFG_STORAGE/geodata/geoip-lite.metadb" ]; then
+		mv -f "$CFG_STORAGE/geodata/geoip-lite.metadb" "$CFG_STORAGE/geodata/geoip.metadb" 2>/dev/null || true
+	fi
+	if [ -s "$CFG_STORAGE/geodata/geoip.metadb" ]; then
+		rm -f "$CFG_STORAGE/geodata/geoip-lite.metadb" "$RUNTIME_DIR/geoip-lite.metadb" 2>/dev/null || true
+	fi
+	if [ ! -s "$CFG_STORAGE/geodata/GeoSite.dat" ] && [ -s "$CFG_STORAGE/geodata/geosite.dat" ]; then
+		mv -f "$CFG_STORAGE/geodata/geosite.dat" "$CFG_STORAGE/geodata/GeoSite.dat" 2>/dev/null || true
+	fi
+	if [ -s "$CFG_STORAGE/geodata/GeoSite.dat" ]; then
+		rm -f "$CFG_STORAGE/geodata/geosite.dat" "$RUNTIME_DIR/geosite.dat" 2>/dev/null || true
+	fi
 
 	local gf base
 	for gf in "$CFG_STORAGE/geodata"/*.metadb "$CFG_STORAGE/geodata"/*.mmdb "$CFG_STORAGE/geodata"/*.dat; do
@@ -398,11 +447,17 @@ hydrate_reserved_mem() {
 flush_reserved_mem() {
 	load_uci_cfg
 	mkdir -p "$CFG_STORAGE/store" "$CFG_STORAGE/geodata"
+	strip_ui_fonts "$CFG_STORAGE/ui"
 
 	local rf base
 	for rf in "$RUNTIME_DIR"/*.metadb "$RUNTIME_DIR"/*.mmdb "$RUNTIME_DIR"/*.dat; do
 		[ -f "$rf" ] && [ ! -L "$rf" ] && [ -s "$rf" ] || continue
 		base="$(basename "$rf")"
+		case "$base" in
+			geoip.dat|GeoIP.dat|geoip-lite.metadb|ASN.mmdb|GeoLite2-ASN.mmdb)
+				[ "$CFG_OVERRIDE" = "1" ] && continue
+				;;
+		esac
 		cp -f "$rf" "$CFG_STORAGE/geodata/$base.tmp" && mv -f "$CFG_STORAGE/geodata/$base.tmp" "$CFG_STORAGE/geodata/$base"
 		ln -sfn "$CFG_STORAGE/geodata/$base" "$rf"
 	done
@@ -479,7 +534,8 @@ write_runtime_yaml_to() {
 	if [ -n "$CFG_GH_PROXY" ]; then
 		gh_pfx="${CFG_GH_PROXY%/}/"
 	fi
-	local ui_url="${gh_pfx}https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip"
+	local ui_url
+	ui_url="$(resolve_ui_url "$CFG_UI_TYPE" "$CFG_GH_PROXY")"
 
 	local out="${dst_yaml}.next.$$"
 	local log_lvl="warning"
@@ -501,6 +557,7 @@ log-level: ${log_lvl}
 unified-delay: true
 tcp-concurrent: true
 routing-mark: ${CFG_ROUTING_MARK}
+geodata-mode: false
 external-controller: 0.0.0.0:${CFG_CTRL_PORT}
 external-ui: ui
 external-ui-url: "${ui_url}"
@@ -591,7 +648,8 @@ EOF
 	fi
 
 	local has_geosite=0
-	if [ -s "$CFG_STORAGE/geodata/geosite.dat" ] || [ -s "$RUNTIME_DIR/geosite.dat" ]; then
+	if [ -s "$CFG_STORAGE/geodata/GeoSite.dat" ] || [ -s "$CFG_STORAGE/geodata/geosite.dat" ] || \
+	   [ -s "$RUNTIME_DIR/GeoSite.dat" ] || [ -s "$RUNTIME_DIR/geosite.dat" ]; then
 		has_geosite=1
 	fi
 
@@ -675,6 +733,7 @@ EOF
 			    key == "routing-mark" || key == "interface-name" || key == "external-controller" || key == "secret" ||
 			    key == "external-ui" || key == "external-ui-url" || key == "external-ui-name" ||
 			    key == "external-controller-cors" || key == "geox-url" ||
+			    key == "geodata-mode" || key == "geo-auto-update" ||
 			    key == "profile" || key == "tun" || key == "sniffer" || key == "dns") {
 				skip = 1
 				next
@@ -1473,28 +1532,40 @@ cmd_update_chnroute() {
 }
 
 cmd_update_geodata() {
+	local req_mode="${1:-}"
 	load_uci_cfg
 	mkdir -p "$RUNTIME_DIR" "$CFG_STORAGE/geodata"
-	local gh_pfx="" mmdb_url geoip_url geosite_url
+	local gh_pfx="" mmdb_url geosite_url
 	if [ -n "$CFG_GH_PROXY" ]; then
 		gh_pfx="${CFG_GH_PROXY%/}/"
 		mmdb_url="${gh_pfx}https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip-lite.metadb"
-		geoip_url="${gh_pfx}https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat"
 		geosite_url="${gh_pfx}https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
 	else
 		mmdb_url="https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip-lite.metadb"
-		geoip_url="https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat"
 		geosite_url="https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat"
 	fi
 
+	# Always remove legacy redundant geoip.dat/GeoIP.dat and old geoip-lite.metadb name
+	rm -f "$CFG_STORAGE/geodata/geoip.dat" "$CFG_STORAGE/geodata/GeoIP.dat" \
+		"$CFG_STORAGE/geodata/geoip-lite.metadb" \
+		"$RUNTIME_DIR/geoip.dat" "$RUNTIME_DIR/GeoIP.dat" "$RUNTIME_DIR/geoip-lite.metadb" 2>/dev/null || true
+
+	local items="geoip.metadb|$mmdb_url"
+	if [ "$req_mode" = "all" ] || profile_uses_geosite "$CFG_PROFILE"; then
+		items="$items GeoSite.dat|$geosite_url"
+	fi
+
 	local item name url tmp ok_cnt=0 fail_list=""
-	for item in "geoip-lite.metadb|$mmdb_url" "geoip.dat|$geoip_url" "geosite.dat|$geosite_url"; do
+	for item in $items; do
 		name="${item%%|*}"
 		url="${item#*|}"
 		tmp="$RUNTIME_DIR/${name}.tmp.$$"
 		if fetch_url "$url" "$tmp" "prism-geodata/1.0" 2>/dev/null && [ "$(file_size_bytes "$tmp")" -gt 4096 ]; then
 			mv -f "$tmp" "$CFG_STORAGE/geodata/$name"
 			ln -sfn "$CFG_STORAGE/geodata/$name" "$RUNTIME_DIR/$name"
+			if [ "$name" = "GeoSite.dat" ]; then
+				rm -f "$CFG_STORAGE/geodata/geosite.dat" "$RUNTIME_DIR/geosite.dat" 2>/dev/null || true
+			fi
 			ok_cnt=$((ok_cnt + 1))
 		else
 			rm -f "$tmp"
@@ -1506,7 +1577,7 @@ cmd_update_geodata() {
 		json_error "failed to download geodata files (${fail_list:-network error})"
 		return 1
 	fi
-	log_msg "updated geodata files (ok=$ok_cnt${fail_list:+, failed=$fail_list})"
+	log_msg "updated slim geodata files (ok=$ok_cnt${fail_list:+, failed=$fail_list})"
 	json_init
 	json_add_boolean ok 1
 	json_add_int updated "$ok_cnt"
@@ -2297,50 +2368,113 @@ cmd_download_core_status() {
 	cat "$CORE_DL_STATUS_FILE"
 }
 
+extract_ui_archive() {
+	local arc="$1" ui_type="$2" dst_ui="$3"
+	local tmp_dir="$RUNTIME_DIR/ui_extract.$$" src_dir="" cand=""
+	rm -rf "$tmp_dir"
+	mkdir -p "$tmp_dir"
+
+	case "$ui_type" in
+		zashboard)
+			if ! command -v unzip >/dev/null 2>&1; then
+				rm -rf "$tmp_dir"
+				UI_EXTRACT_ERR="unzip not installed for Zashboard .zip; switch UI type to MetaCubeXD (.tgz) or restart Prism so Mihomo auto-extracts dist-no-fonts.zip"
+				return 1
+			fi
+			if ! unzip -qo "$arc" -d "$tmp_dir" 2>/dev/null; then
+				rm -rf "$tmp_dir"
+				UI_EXTRACT_ERR="unzip failed for Zashboard archive"
+				return 1
+			fi
+			;;
+		*)
+			if ! tar -xzf "$arc" -C "$tmp_dir" 2>/dev/null; then
+				rm -rf "$tmp_dir"
+				UI_EXTRACT_ERR="tar -xzf failed for MetaCubeXD archive"
+				return 1
+			fi
+			;;
+	esac
+
+	if [ -f "$tmp_dir/index.html" ]; then
+		src_dir="$tmp_dir"
+	elif [ -f "$tmp_dir/dist/index.html" ]; then
+		src_dir="$tmp_dir/dist"
+	elif [ -f "$tmp_dir/metacubexd-gh-pages/index.html" ]; then
+		src_dir="$tmp_dir/metacubexd-gh-pages"
+	else
+		for cand in "$tmp_dir"/*/index.html; do
+			if [ -f "$cand" ]; then
+				src_dir="$(dirname "$cand")"
+				break
+			fi
+		done
+	fi
+
+	if [ -z "$src_dir" ] || [ ! -f "$src_dir/index.html" ]; then
+		rm -rf "$tmp_dir"
+		UI_EXTRACT_ERR="extracted archive missing index.html"
+		return 1
+	fi
+
+	strip_ui_fonts "$src_dir"
+	rm -rf "$dst_ui"
+	mkdir -p "$dst_ui"
+	cp -r "$src_dir"/. "$dst_ui/" || {
+		rm -rf "$tmp_dir"
+		UI_EXTRACT_ERR="failed to copy extracted UI files"
+		return 1
+	}
+	rm -rf "$tmp_dir"
+	return 0
+}
+
 cmd_download_ui() {
+	local req_ui_type="${1:-}" req_proxy="${2:-}"
 	load_uci_cfg
 	mkdir -p "$RUNTIME_DIR" "$CFG_STORAGE/ui"
-	local base_url="https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip"
-	local dl_url="$base_url"
-	if [ -n "$CFG_GH_PROXY" ]; then
-		dl_url="${CFG_GH_PROXY%/}/${base_url}"
+
+	local ui_type="${req_ui_type:-$CFG_UI_TYPE}"
+	case "$ui_type" in
+		zashboard) ;;
+		*) ui_type="metacubexd" ;;
+	esac
+	local use_proxy="$CFG_GH_PROXY"
+	if [ -n "$req_proxy" ]; then
+		use_proxy="$(normalize_github_proxy "$req_proxy" 2>/dev/null || printf '%s' "$req_proxy")"
 	fi
-	local tmp_zip="$RUNTIME_DIR/ui.zip.$$" tmp_dir="$RUNTIME_DIR/ui_extract.$$"
-	rm -rf "$tmp_zip" "$tmp_dir"
-	if ! fetch_url "$dl_url" "$tmp_zip" "prism-ui/1.0" 2>/dev/null; then
-		rm -f "$tmp_zip"
-		json_error "failed to download MetaCubeXD UI archive (try configuring GitHub proxy)"
+
+	if [ "$ui_type" = "zashboard" ] && ! command -v unzip >/dev/null 2>&1; then
+		json_error "unzip not installed for Zashboard .zip; switch UI type to MetaCubeXD (.tgz, no unzip needed) or restart Prism so Mihomo extracts dist-no-fonts.zip automatically"
 		return 1
 	fi
-	mkdir -p "$tmp_dir"
-	if command -v unzip >/dev/null 2>&1; then
-		unzip -qo "$tmp_zip" -d "$tmp_dir" 2>/dev/null || {
-			rm -rf "$tmp_zip" "$tmp_dir"
-			json_error "unzip failed"
-			return 1
-		}
-	else
-		rm -rf "$tmp_zip" "$tmp_dir"
-		json_error "unzip not installed; restart Prism so Mihomo extracts UI automatically or use online dashboard"
+
+	local dl_url tmp_arc ext="tgz" ui_label="MetaCubeXD"
+	if [ "$ui_type" = "zashboard" ]; then
+		ext="zip"
+		ui_label="Zashboard"
+	fi
+	dl_url="$(resolve_ui_url "$ui_type" "$use_proxy")"
+	tmp_arc="$RUNTIME_DIR/ui.${ext}.$$"
+	rm -f "$tmp_arc"
+	if ! fetch_url "$dl_url" "$tmp_arc" "prism-ui/1.0" 2>/dev/null; then
+		rm -f "$tmp_arc"
+		json_error "failed to download ${ui_label} UI archive (try configuring GitHub proxy)"
 		return 1
 	fi
-	rm -f "$tmp_zip"
-	local src_dir="$tmp_dir"
-	if [ -d "$tmp_dir/metacubexd-gh-pages" ]; then
-		src_dir="$tmp_dir/metacubexd-gh-pages"
-	fi
-	if [ ! -f "$src_dir/index.html" ]; then
-		rm -rf "$tmp_dir"
-		json_error "extracted archive missing index.html"
+
+	UI_EXTRACT_ERR=""
+	if ! extract_ui_archive "$tmp_arc" "$ui_type" "$CFG_STORAGE/ui"; then
+		rm -f "$tmp_arc"
+		json_error "${UI_EXTRACT_ERR:-UI extraction failed}"
 		return 1
 	fi
-	rm -rf "$CFG_STORAGE/ui"/*
-	cp -r "$src_dir"/* "$CFG_STORAGE/ui/"
-	rm -rf "$tmp_dir"
+	rm -f "$tmp_arc"
 	ln -sfn "$CFG_STORAGE/ui" "$RUNTIME_DIR/ui"
-	log_msg "installed MetaCubeXD control panel UI to $CFG_STORAGE/ui"
+	log_msg "installed slim ${ui_label} control panel UI to $CFG_STORAGE/ui"
 	json_init
 	json_add_boolean ok 1
+	json_add_string ui_type "$ui_type"
 	json_add_string path "$CFG_STORAGE/ui"
 	json_dump
 	echo ""
@@ -2423,13 +2557,17 @@ cmd_status() {
 	local cn4_cnt=0 cn6_cnt=0 nft_active=0 mmdb_ok=0 geoip_ok=0 geosite_ok=0 geodata_bytes=0 gf
 	[ -s "$CFG_STORAGE/cn_ipv4.txt" ] && cn4_cnt="$(wc -l < "$CFG_STORAGE/cn_ipv4.txt" | tr -d ' ')"
 	[ -s "$CFG_STORAGE/cn_ipv6.txt" ] && cn6_cnt="$(wc -l < "$CFG_STORAGE/cn_ipv6.txt" | tr -d ' ')"
-	if [ -s "$CFG_STORAGE/geodata/geoip-lite.metadb" ] || [ -s "$CFG_STORAGE/geodata/Country.mmdb" ] || [ -s "$RUNTIME_DIR/geoip-lite.metadb" ]; then
+	if [ -s "$CFG_STORAGE/geodata/geoip.metadb" ] || [ -s "$CFG_STORAGE/geodata/Country.mmdb" ] || \
+	   [ -s "$CFG_STORAGE/geodata/geoip.db" ] || [ -s "$CFG_STORAGE/geodata/geoip-lite.metadb" ] || \
+	   [ -s "$RUNTIME_DIR/geoip.metadb" ] || [ -s "$RUNTIME_DIR/Country.mmdb" ]; then
 		mmdb_ok=1
 	fi
-	if [ -s "$CFG_STORAGE/geodata/geoip.dat" ] || [ -s "$RUNTIME_DIR/geoip.dat" ]; then
+	if [ -s "$CFG_STORAGE/geodata/GeoIP.dat" ] || [ -s "$CFG_STORAGE/geodata/geoip.dat" ] || \
+	   [ -s "$RUNTIME_DIR/GeoIP.dat" ] || [ -s "$RUNTIME_DIR/geoip.dat" ]; then
 		geoip_ok=1
 	fi
-	if [ -s "$CFG_STORAGE/geodata/geosite.dat" ] || [ -s "$RUNTIME_DIR/geosite.dat" ]; then
+	if [ -s "$CFG_STORAGE/geodata/GeoSite.dat" ] || [ -s "$CFG_STORAGE/geodata/geosite.dat" ] || \
+	   [ -s "$RUNTIME_DIR/GeoSite.dat" ] || [ -s "$RUNTIME_DIR/geosite.dat" ]; then
 		geosite_ok=1
 	fi
 	for gf in "$CFG_STORAGE/geodata"/*.metadb "$CFG_STORAGE/geodata"/*.mmdb "$CFG_STORAGE/geodata"/*.dat; do
@@ -2452,6 +2590,7 @@ cmd_status() {
 	json_add_boolean nft_active "$nft_active"
 	json_add_boolean ctrl_listening "$ctrl_up"
 	json_add_boolean ui_installed "$ui_ok"
+	json_add_string ui_type "$CFG_UI_TYPE"
 	json_add_boolean geodata_mmdb "$mmdb_ok"
 	json_add_boolean geodata_geoip "$geoip_ok"
 	json_add_boolean geodata_geosite "$geosite_ok"
@@ -2496,14 +2635,14 @@ case "${1:-status}" in
 	apply-profile) cmd_apply_profile "${2:-}" "${3:-}" "${4:-0}" ;;
 	validate-profile) cmd_validate_profile "${2:-}" ;;
 	update-chnroute) cmd_update_chnroute ;;
-	update-geodata) cmd_update_geodata ;;
+	update-geodata) cmd_update_geodata "${2:-}" ;;
 	check-update) cmd_check_update "${2:-}" "${3:-}" "${4:-}" ;;
 	download-core) cmd_download_core "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
 	download-core-start) cmd_download_core_start "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
 	download-core-worker) cmd_download_core_worker "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
 	download-core-status) cmd_download_core_status ;;
 	install-core) cmd_install_core "${2:-}" "${3:-}" "${4:-0}" ;;
-	download-ui) cmd_download_ui ;;
+	download-ui) cmd_download_ui "${2:-}" "${3:-}" ;;
 	diag) cmd_diag ;;
 	status) cmd_status ;;
 	*)

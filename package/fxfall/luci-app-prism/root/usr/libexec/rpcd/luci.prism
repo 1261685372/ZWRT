@@ -6,7 +6,7 @@ if [ "$1" = "list" ]; then
 	cat <<'EOF'
 {
 	"status": {},
-	"action": { "name": "str" },
+	"action": { "name": "str", "arg": "str", "proxy": "str" },
 	"get_profile": { "path": "str" },
 	"save_profile": { "path": "str", "content": "str" },
 	"apply_staged_profile": { "path": "str", "reload": true },
@@ -73,6 +73,8 @@ case "$1" in
 			action)
 				read_input_json
 				json_get_var act name
+				json_get_var act_arg arg
+				json_get_var act_proxy proxy
 				json_cleanup
 				case "$act" in
 					start|restart|reload)
@@ -111,10 +113,17 @@ case "$1" in
 						"$CTL" update-chnroute
 						;;
 					update_geodata)
-						"$CTL" update-geodata
+						case "$act_arg" in
+							all) "$CTL" update-geodata all ;;
+							*) "$CTL" update-geodata ;;
+						esac
 						;;
 					download_ui)
-						"$CTL" download-ui
+						case "$act_arg" in
+							metacubexd|zashboard) ;;
+							*) act_arg="" ;;
+						esac
+						"$CTL" download-ui "$act_arg" "$act_proxy"
 						;;
 					clear_logs)
 						"$CTL" clear-logs

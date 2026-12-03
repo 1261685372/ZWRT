@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-prism
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=15
+PKG_RELEASE:=16
 PKG_LICENSE:=MIT
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
@@ -27,7 +27,8 @@ endef
 
 define Package/luci-app-prism/conffiles
 /etc/config/prism
-/etc/prism/
+/etc/prism/cn_ipv4.txt
+/etc/prism/cn_ipv6.txt
 endef
 
 define Build/Prepare
@@ -65,6 +66,7 @@ define Package/luci-app-prism/install
 	$(LN) /var/run/prism/fw4-output.nft $(1)/usr/share/nftables.d/chain-pre/output/95-prism.nft
 
 	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
+	$(INSTALL_DATA) ./root/lib/upgrade/prism.sh $(1)/lib/upgrade/prism.sh
 	$(INSTALL_DATA) ./root/lib/upgrade/keep.d/prism $(1)/lib/upgrade/keep.d/prism
 
 	$(INSTALL_DIR) $(1)/etc/prism/core $(1)/etc/prism/profiles $(1)/etc/prism/store $(1)/etc/prism/ui $(1)/etc/prism/geodata

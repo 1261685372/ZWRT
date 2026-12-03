@@ -1,1 +1,4 @@
-/etc/prism/
+/etc/prism/profiles/
+/etc/prism/ui/
+/etc/prism/core/
+/etc/prism/geodata/
