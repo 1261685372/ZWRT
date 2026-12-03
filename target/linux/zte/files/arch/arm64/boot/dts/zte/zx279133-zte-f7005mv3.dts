@@ -10,17 +10,98 @@
  */
 /dts-v1/;
 
+#include <dt-bindings/leds/common.h>
+
 #include "zx279133-xgpon-onu.dtsi"
 
 / {
 	model = "ZTE ZXHN F7005MV3";
 	compatible = "zte,f7005mv3", "zte,zx279133";
 
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
 	reserved-memory {
 		/* EL3 Secure Monitor / PSCI resident region (OEM patch=9ff70000) */
 		secmon_reserved: buffer@9ff70000 {
 			reg = <0x0 0x9ff70000 0x0 0x00090000>;
 			no-map;
+		};
+	};
+
+	/*
+	 * Front-panel active-low LEDs (F7005MV3 HW V3.0, vid=5):
+	 *  - LAN1..4 (gpio4.2..5) match OEM bspdriver.ko:mux_config_lanled
+	 *    (0x42..0x45) and are auto-discovered by /etc/board.d/01_leds.
+	 *  - Power (gpio2.6), PON (gpio3.14), USB1 (gpio2.5) and USB2 (gpio0.6)
+	 *    are hardware-verified via sysfs; zte-pond auto-discovers led-pon
+	 *    via OF_FULLNAME=/leds/led-pon (and :pon suffix).
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			function = LED_FUNCTION_POWER;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio2 6 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led-pon {
+			function = "pon";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio3 14 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-usb1 {
+			function = "usb1";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio2 5 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>;
+			default-state = "off";
+		};
+
+		led-usb2 {
+			function = "usb2";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb3_port1>;
+			default-state = "off";
+		};
+
+		led-lan1 {
+			function = "lan1";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan2 {
+			function = "lan2";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan3 {
+			function = "lan3";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan4 {
+			function = "lan4";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
 		};
 	};
 };
