@@ -6,14 +6,16 @@
 #    256 MiB SPI-NAND (16 MiB raw FIT kernel @ 0x01700000 + 216 MiB shared
 #    dynamic UBI @ 0x02700000, preserving u-boot/others/parameter tags/wlan/
 #    usercfg/preplugin and the top 1 MiB SPI-NAND BBT region read-only).
-#  - 1x 2.5G RTL8226B/RTL8221B (C45 @ MDIO0 PHY1) + 3x 1G + dual USB.
+#  - 1x 2.5G RTL8226B/RTL8221B (C45 @ MDIO0 PHY1; alternate ZX279051 BOM uses
+#    ethernet-phy-id0000.84b9) + 3x 1G + dual USB.
 #  - Upstream adaptive XG-PON/GPON/XGS-PON/1G-EPON/10G-EPON interface on SoC
 #    I2C0 pads (gpio0.7/0.8), with multi-BOSA calibration (1028B
 #    bob_GN28L96_gpon.bin for GN28L97, plus UX336x/GN28L95/EEPROM auto-probe)
 #    loaded automatically from "parameter tags" / "wlan" / "usercfg" by
 #    zte-pon-calibrate.
 #  - MediaTek MT7916 Wi-Fi 6 (192 KiB 0x7916 caldata in "wlan") supports
-#    optional mt76 or mtwifi packages; FTTR downstream mini-OLT is unadapted.
+#    optional mt76 or mtwifi packages; FTTR downstream mini-OLT and VoIP POTS
+#    are unadapted.
 
 define Device/zte_g7615v2
   $(Device/zte-xgpon-onu-nand-ubi)

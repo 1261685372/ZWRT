@@ -24,7 +24,10 @@
  *                0x02700000..0x0ff00000  ubi           216 MiB (linux,ubi: rootfs + rootfs_data)
  *                0x0ff00000..0x10000000  bbt_reserved    1 MiB (RO, excluded by OEM plugin_data)
  *  - Ethernet: 1x 2.5GbE Realtek RTL8226B / RTL8221B (C45 @ MDIO0 PHY 1 -> XMAC0/XPCS0,
- *              rlt8226b.ko .data+0x0 hDevice = 0x1_00000000 -> lan1)
+ *              rlt8226b.ko .data+0x0 hDevice = 0x1_00000000, plat_132.ko
+ *              xmac_phy_id = 0x01010101 -> lan1; if an alternate BOM batch ships
+ *              ZTE ZX279051 [kmodule/zx279051.ko, MMD 7.2 = 0x84b9], switch
+ *              ethernet-phy@1 compatible to "ethernet-phy-id0000.84b9")
  *              3x 1GbE internal GE PHYs 0xb..0xd (@ MDIO0 -> SMAC1..3 -> lan2..lan4)
  *  - Upstream PON: Multi-protocol (XG-PON / GPON / XGS-PON / 1G-EPON / 10G-EPON) &
  *              multi-BOSA adaptive optical interface on inherited &pon_i2c
@@ -41,9 +44,10 @@
  *              extracted read-only by zte-mtwifi-support; PCIe0/PCIe1 RC &
  *              32 MiB WOE offload window @ 0x93000000 enabled).
  *  - Unadapted subsystems:
- *              * FTTR downstream optical port (OEM netdev "mini-olt", UX3326 /
- *                TSO40421 / TSO40201 on I2C1): no open-source mini-OLT driver in
- *                ZWRT; omitted without placeholder bindings.
+ *              * FTTR downstream optical port (OEM netdev "mini-olt" via external
+ *                FPGA + UX3326 / TSO40421 / TSO40201 on I2C1 and internal switch
+ *                PORT2MINIOLT) and VoIP POTS (tdm.ko / voip_codec.ko / dsp_dev.ko):
+ *                no open-source drivers in ZWRT; omitted without placeholder bindings.
  *              * Front-panel LEDs / buttons: OEM encrypted kernel holds the
  *                vid=77 GPIO table; left undescribed to avoid colliding with
  *                pon_i2c (gpio0.7/0.8) or BOSA txp (gpio2.2) until probed on
@@ -105,8 +109,12 @@
 &mdio0 {
 	/*
 	 * Realtek RTL8226B / RTL8221B 2.5GbE PHY at MDIO0 C45 address 1
-	 * (rlt8226b.ko .data+0x0 = 0x1_00000000). Do NOT attach gpio0.8 as a
-	 * bus reset here: on G7615V2, p0-7 (gpio0.8) is inherited &pon_i2c SDA.
+	 * (rlt8226b.ko .data+0x0 = 0x1_00000000, plat_132.ko xmac_phy_id =
+	 * 0x01010101; if an alternate BOM ships ZTE ZX279051 [MMD 7 reg 2 =
+	 * 0x84b9], replace compatible with "ethernet-phy-id0000.84b9").
+	 * Do NOT attach gpio0.8 as a bus reset here: on G7615V2, p0-7
+	 * (gpio0.8) is inherited &pon_i2c SDA, and U-Boot already releases PHY
+	 * reset before handing off to Linux.
 	 */
 	rtl8221b: ethernet-phy@1 {
 		compatible = "ethernet-phy-ieee802.3-c45";
