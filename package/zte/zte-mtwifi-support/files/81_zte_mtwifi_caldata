@@ -1,0 +1,56 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+zte_mtwifi_has_pcie_wifi() {
+	local st
+	for st in /proc/device-tree/soc/pcie@*/status; do
+		[ -r "$st" ] || continue
+		case "$(tr -d '\0\r\n' < "$st")" in
+		okay|ok) return 0 ;;
+		esac
+	done
+	return 1
+}
+
+zte_mtwifi_stage_caldata() {
+	local stage="/tmp/zte-mtwifi/MT7916_EEPROM.bin"
+	local sz_hex
+
+	zte_mtwifi_has_pcie_wifi || return 0
+	[ -x /usr/sbin/zte-wlan-caldata ] || return 0
+	grep -q '"wlan"' /proc/mtd 2>/dev/null || return 0
+
+	mkdir -p /tmp/zte-mtwifi /lib/firmware/e2p /etc/wireless/mt7916
+	if [ ! -s "$stage" ]; then
+		/usr/sbin/zte-wlan-caldata -o "$stage" >/dev/null 2>&1 || return 0
+	fi
+
+	ln -sf "$stage" /lib/firmware/MT7916_EEPROM.bin
+	ln -sf "$stage" /lib/firmware/e2p/MT7916_EEPROM.bin
+	[ -e /etc/wireless/mt7916/MT7916_EEPROM.bin ] || \
+		ln -sf "$stage" /etc/wireless/mt7916/MT7916_EEPROM.bin
+
+	if [ ! -s /etc/wireless/l1profile.dat ]; then
+		sz_hex=$(printf "0x%x" "$(wc -c < "$stage" | tr -d ' ')")
+		cat > /etc/wireless/l1profile.dat <<EOF
+Default
+INDEX0=MT7916
+INDEX0_profile_path=/etc/wireless/mt7916/mt7916.dbdc.b0.dat;/etc/wireless/mt7916/mt7916.dbdc.b1.dat
+INDEX0_init_script=/lib/wifi/mtwifi.lua;/lib/wifi/mtwifi.lua
+INDEX0_init_compatible=mtwifi;mtwifi
+INDEX0_EEPROM_offset=0x0
+INDEX0_EEPROM_size=${sz_hex}
+INDEX0_EEPROM_name=e2p/MT7916_EEPROM.bin
+INDEX0_main_ifname=ra0;rax0
+INDEX0_ext_ifname=ra;rax
+INDEX0_wds_ifname=wds;wdsx
+INDEX0_apcli_ifname=apcli;apclix
+INDEX0_mesh_ifname=mesh;meshx
+INDEX0_nvram_zone=dev1;dev2
+INDEX0_single_sku_path=/etc/wireless/mt7916/mt7916-sku.dat
+INDEX0_bf_sku_path=/etc/wireless/mt7916/mt7916-sku-bf.dat
+EOF
+	fi
+}
+
+boot_hook_add preinit_main zte_mtwifi_stage_caldata

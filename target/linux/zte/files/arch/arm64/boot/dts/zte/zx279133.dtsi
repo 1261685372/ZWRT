@@ -683,4 +683,110 @@
 		#size-cells = <0>;
 		status = "disabled";
 	};
+
+	msi0: msi-controller@1f000000 {
+		compatible = "zte,zx279133-msi", "zte,msi-1.0-zxic-133",
+			     "zte,msi-1.0-zxic";
+		reg = <0x0 0x1f000000 0x0 0x400000>,
+		      <0x0 0x15204000 0x0 0x1000>,
+		      <0x0 0x10e00000 0x0 0x4>;
+		reg-names = "dbi", "phy", "vector_slave";
+		msi-controller;
+		#msi-cells = <0>;
+		num-vectors = <32>;
+		msi_num = <67 68 69 70 71 72 73 74
+			   75 76 77 78 79 80 81 82
+			   83 84 85 86 87 88 89 90
+			   91 92 93 94 95 96 97 98>;
+		status = "disabled";
+	};
+
+	pcie0: pcie@15200000 {
+		compatible = "zte,zx279133-pcie", "zte,ZX279133-pcie";
+		device_type = "pci";
+		#address-cells = <3>;
+		#size-cells = <2>;
+		#interrupt-cells = <1>;
+		linux,pci-domain = <0>;
+		msi-parent = <&msi0>;
+		bus-range = <0x00 0x7f>;
+		num-lanes = <1>;
+		max-link-speed = <2>;
+		reg = <0x0 0x15200000 0x0 0x2000>,
+		      <0x0 0x15204000 0x0 0x1000>,
+		      <0x0 0x1f000000 0x0 0x400000>,
+		      <0x0 0x2f800000 0x0 0x800000>,
+		      <0x0 0x10e00000 0x0 0x4>,
+		      <0x0 0x10e00000 0x0 0x10000>,
+		      <0x0 0x10e10000 0x0 0x10000>;
+		reg-names = "csr", "phy", "dbi", "config", "msi", "sys", "top";
+		ranges = <0x01000000 0x0 0x2f000000 0x0 0x2f000000 0x0 0x00100000>,
+			 <0x02000000 0x0 0x20000000 0x0 0x20000000 0x0 0x0f000000>;
+		dma-ranges = <0x42000000 0x0 0x80000000 0x0 0x80000000 0x0 0x40000000>;
+		dma-coherent;
+		interrupts = <GIC_SPI 105 IRQ_TYPE_EDGE_RISING>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &gic 0 0 GIC_SPI 113 IRQ_TYPE_LEVEL_HIGH>,
+				<0 0 0 2 &gic 0 0 GIC_SPI 112 IRQ_TYPE_LEVEL_HIGH>,
+				<0 0 0 3 &gic 0 0 GIC_SPI 111 IRQ_TYPE_LEVEL_HIGH>,
+				<0 0 0 4 &gic 0 0 GIC_SPI 110 IRQ_TYPE_LEVEL_HIGH>;
+		status = "disabled";
+	};
+
+	msi1: msi-controller@1f400000 {
+		compatible = "zte,zx279133-msi", "zte,msi-1.0-zxic-133",
+			     "zte,msi-1.0-zxic";
+		reg = <0x0 0x1f400000 0x0 0x400000>,
+		      <0x0 0x15204000 0x0 0x1000>,
+		      <0x0 0x10e00004 0x0 0x4>;
+		reg-names = "dbi", "phy", "vector_slave";
+		msi-controller;
+		#msi-cells = <0>;
+		num-vectors = <32>;
+		msi_num = <118 119 120 121 122 123 124 125
+			   126 127 128 129 130 131 132 133
+			   134 135 136 137 138 139 140 141
+			   142 143 144 145 146 147 148 149>;
+		status = "disabled";
+	};
+
+	pcie1: pcie@15202000 {
+		compatible = "zte,zx279133-pcie", "zte,ZX279133-pcie";
+		device_type = "pci";
+		#address-cells = <3>;
+		#size-cells = <2>;
+		#interrupt-cells = <1>;
+		linux,pci-domain = <1>;
+		msi-parent = <&msi1>;
+		bus-range = <0x00 0x7f>;
+		num-lanes = <1>;
+		max-link-speed = <2>;
+		reg = <0x0 0x15202000 0x0 0x2000>,
+		      <0x0 0x15204000 0x0 0x1000>,
+		      <0x0 0x1f400000 0x0 0x400000>,
+		      <0x0 0x3f800000 0x0 0x800000>,
+		      <0x0 0x10e00004 0x0 0x4>,
+		      <0x0 0x10e00000 0x0 0x10000>,
+		      <0x0 0x10e10000 0x0 0x10000>;
+		reg-names = "csr", "phy", "dbi", "config", "msi", "sys", "top";
+		ranges = <0x01000000 0x0 0x3f000000 0x0 0x3f000000 0x0 0x00100000>,
+			 <0x02000000 0x0 0x30000000 0x0 0x30000000 0x0 0x0f000000>;
+		dma-ranges = <0x42000000 0x0 0x80000000 0x0 0x80000000 0x0 0x40000000>;
+		dma-coherent;
+		interrupts = <GIC_SPI 156 IRQ_TYPE_EDGE_RISING>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &gic 0 0 GIC_SPI 164 IRQ_TYPE_LEVEL_HIGH>,
+				<0 0 0 2 &gic 0 0 GIC_SPI 163 IRQ_TYPE_LEVEL_HIGH>,
+				<0 0 0 3 &gic 0 0 GIC_SPI 162 IRQ_TYPE_LEVEL_HIGH>,
+				<0 0 0 4 &gic 0 0 GIC_SPI 161 IRQ_TYPE_LEVEL_HIGH>;
+		status = "disabled";
+	};
+
+	woe: woe@19240000 {
+		compatible = "zte,zx279133-woe", "zte,zx279133-woe-ddr";
+		reg = <0x0 0x19240000 0x0 0x40000>;
+		interrupts = <GIC_SPI 172 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 173 IRQ_TYPE_LEVEL_HIGH>;
+		status = "disabled";
+	};
 };

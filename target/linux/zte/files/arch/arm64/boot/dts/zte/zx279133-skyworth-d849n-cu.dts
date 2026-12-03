@@ -34,6 +34,16 @@
 	};
 
 	reserved-memory {
+		/*
+		 * Keep se_ddr_reserved uniformly at 0x91000000 (inherited from
+		 * zx279133-xgpon-onu.dtsi) and carve out 32 MiB at 0x93000000
+		 * for Wi-Fi WOE hardware acceleration (woe@19240000).
+		 */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+
 		secmon_reserved: buffer@9ff70000 {
 			reg = <0x0 0x9ff70000 0x0 0x00090000>;
 			no-map;
@@ -312,4 +322,25 @@
 			};
 		};
 	};
+};
+
+&msi0 {
+	status = "okay";
+};
+
+&pcie0 {
+	status = "okay";
+};
+
+&msi1 {
+	status = "okay";
+};
+
+&pcie1 {
+	status = "okay";
+};
+
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
 };

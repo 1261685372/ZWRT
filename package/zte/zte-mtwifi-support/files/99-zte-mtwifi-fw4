@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# mtkfeeds mtwifi.lua attaches ra*/rax*/apcli* directly via brctl without
+# firing a netifd interface event; schedule a single debounced fw4 reload
+# when flow_offloading is enabled so nftables hardware flowtable `ft` binds
+# the newly enslaved WLAN netdevs automatically.
+
+[ "$ACTION" = "add" ] || exit 0
+
+case "$INTERFACE" in
+ra[0-9]*|rax[0-9]*|rai[0-9]*|rae[0-9]*|apcli[0-9]*|apclix[0-9]*|apclii[0-9]*)
+	;;
+*)
+	exit 0
+	;;
+esac
+
+[ -x /sbin/fw4 ] || exit 0
+[ "$(uci -q get firewall.@defaults[0].flow_offloading)" = "1" ] || exit 0
+
+(
+	mkdir /tmp/zte-mtwifi-fw4.lock 2>/dev/null || exit 0
+	trap 'rmdir /tmp/zte-mtwifi-fw4.lock 2>/dev/null' EXIT INT TERM
+	sleep 4
+	/etc/init.d/firewall enabled 2>/dev/null && fw4 reload >/dev/null 2>&1
+) >/dev/null 2>&1 &
+
+exit 0

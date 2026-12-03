@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=12
+
+start() {
+	if [ -r /lib/preinit/81_zte_mtwifi_caldata ]; then
+		boot_hook_add() { :; }
+		. /lib/preinit/81_zte_mtwifi_caldata
+		zte_mtwifi_stage_caldata
+	fi
+}

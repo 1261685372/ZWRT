@@ -1,0 +1,93 @@
+From: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
+Subject: [PATCH] net: core: add static-key WiFi NPU direct offload ingress hook
+
+Provide a zero-overhead static-key hook in __netif_receive_skb_core() and a
+1-bit sk_buff punt marker (zte_wifi_punted) inside the existing bitfield byte
+so NPU drivers can steer unicast data frames from third-party WLAN netdevs
+(such as mtkfeeds mtwifi) directly into hardware offload while returning slow
+missed frames to the Linux bridge/conntrack path without loops.
+
+Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
+---
+--- a/include/linux/skbuff.h
++++ b/include/linux/skbuff.h
+@@ -1032,6 +1032,7 @@
+ #endif
+ 	__u8			unreadable:1;
+ 	__u8			tc_depth:2;
++	__u8			zte_wifi_punted:1;
+ #if defined(CONFIG_NET_SCHED) || defined(CONFIG_NET_XGRESS)
+ 	__u16			tc_index;	/* traffic control index */
+ #endif
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -5804,4 +5804,9 @@
+ 		atomic_long_add((VAL), &(DEV)->stats.__##FIELD)
+ #define DEV_STATS_READ(DEV, FIELD) atomic_long_read(&(DEV)->stats.__##FIELD)
+ 
++DECLARE_STATIC_KEY_FALSE(zte_wifi_offload_needed_key);
++typedef bool (*zte_wifi_offload_rx_hook_t)(struct sk_buff *skb);
++int zte_wifi_offload_set_rx_hook(zte_wifi_offload_rx_hook_t hook);
++void zte_wifi_offload_clear_rx_hook(zte_wifi_offload_rx_hook_t hook);
++
+ #endif	/* _LINUX_NETDEVICE_H */
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -6100,6 +6100,39 @@
+ 	return 0;
+ }
+ 
++DEFINE_STATIC_KEY_FALSE(zte_wifi_offload_needed_key);
++EXPORT_SYMBOL_GPL(zte_wifi_offload_needed_key);
++
++static zte_wifi_offload_rx_hook_t __rcu zte_wifi_offload_rx_hook __read_mostly;
++static DEFINE_MUTEX(zte_wifi_offload_hook_lock);
++
++int zte_wifi_offload_set_rx_hook(zte_wifi_offload_rx_hook_t hook)
++{
++	int ret = 0;
++
++	if (!hook)
++		return -EINVAL;
++	mutex_lock(&zte_wifi_offload_hook_lock);
++	if (rcu_access_pointer(zte_wifi_offload_rx_hook) &&
++	    rcu_access_pointer(zte_wifi_offload_rx_hook) != hook)
++		ret = -EBUSY;
++	else
++		rcu_assign_pointer(zte_wifi_offload_rx_hook, hook);
++	mutex_unlock(&zte_wifi_offload_hook_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zte_wifi_offload_set_rx_hook);
++
++void zte_wifi_offload_clear_rx_hook(zte_wifi_offload_rx_hook_t hook)
++{
++	mutex_lock(&zte_wifi_offload_hook_lock);
++	if (rcu_access_pointer(zte_wifi_offload_rx_hook) == hook)
++		RCU_INIT_POINTER(zte_wifi_offload_rx_hook, NULL);
++	mutex_unlock(&zte_wifi_offload_hook_lock);
++	synchronize_rcu();
++}
++EXPORT_SYMBOL_GPL(zte_wifi_offload_clear_rx_hook);
++
+ static int __netif_receive_skb_core(struct sk_buff **pskb, bool pfmemalloc,
+ 				    struct packet_type **ppt_prev)
+ {
+@@ -6128,6 +6161,17 @@
+ 		skb_reset_transport_header(skb);
+ #endif
+ 	skb_reset_mac_len(skb);
++
++	if (static_branch_unlikely(&zte_wifi_offload_needed_key) &&
++	    !skb->zte_wifi_punted) {
++		zte_wifi_offload_rx_hook_t wifi_hook =
++			rcu_dereference(zte_wifi_offload_rx_hook);
++
++		if (wifi_hook && wifi_hook(skb)) {
++			ret = NET_RX_SUCCESS;
++			goto out;
++		}
++	}
+ 
+ 	pt_prev = NULL;
+ 

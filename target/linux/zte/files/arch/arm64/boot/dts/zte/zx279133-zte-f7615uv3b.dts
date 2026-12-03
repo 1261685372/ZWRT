@@ -10,8 +10,8 @@
  *              ttyAMA0 @ 115200 (earlyprintk=pl011,0x10d0d000, vid=63)
  *  - Memory:   512 MiB DDR @ 0x80000000:
  *                * 0x8f800000..0x8fa00000  ipsec_reserved    2 MiB (BTTL SEC)
- *                * 0x91000000..0x93000000  woe_ddr_reserved 32 MiB (OEM Wi-Fi WOE offload)
- *                * 0x93000000..0x95000000  se_ddr_reserved  32 MiB (NPU SE-DDR Slice 0..6)
+ *                * 0x91000000..0x93000000  se_ddr_reserved  32 MiB (unified PON NPU SE-DDR)
+ *                * 0x93000000..0x95000000  woe_ddr_reserved 32 MiB (Wi-Fi WOE offload)
  *                * 0x9ff70000..0xa0000000  secmon_reserved 576 KiB (EL3 patch=9ff70000)
  *  - Flash:    256 MiB SPI-NAND on &spifc (128 KiB eraseblock). Stock layout:
  *                0x00000000..0x00300000  u-boot          3 MiB (RO)
@@ -39,9 +39,8 @@
  *                open-source mini-OLT driver in ZWRT; omitted without
  *                placeholder bindings.
  *              * MediaTek MT7916 Wi-Fi 6: factory 192 KiB caldata in "wlan"
- *                is preserved read-only and the 32 MiB WOE hardware offload
- *                window (0x91000000) is pre-reserved; ZX279133 PCIe RC is not
- *                yet enabled.
+ *                is preserved read-only, PCIe0/PCIe1 RC & 32 MiB WOE offload
+ *                window (0x93000000) are enabled for mtkfeeds mtwifi.
  *              * Front-panel LEDs / buttons: OEM encrypted kernel holds the
  *                vid=63 GPIO table; left undescribed to avoid colliding with
  *                pon_i2c (gpio0.9/0.10) or BOSA txp (gpio2.2) until probed on
@@ -51,28 +50,18 @@
 
 #include "zx279133-xgpon-onu.dtsi"
 
-/*
- *zx279133-xgpon-onu.dtsi reclaims OEM's 0x91000000 carveout in-place for
- * se_ddr_reserved on non-Wi-Fi ONUs. Delete that node first so 0x91000000 can
- * stay reserved for Wi-Fi WOE hardware acceleration while NPU SE-DDR moves to
- * a non-overlapping 32 MiB window at 0x93000000.
- */
-/delete-node/ &se_ddr_reserved;
-
 / {
 	model = "ZTE ZXHN F7615UV3b";
 	compatible = "zte,f7615uv3b", "zte,zxhn-f7615uv3b", "zte,f7615uv3",
 		     "zte,zx279133";
 
 	reserved-memory {
-		/* OEM ZX279133 Wi-Fi offload engine (woe@19240000) fixed 32 MiB window. */
-		woe_ddr_reserved: buffer@91000000 {
-			reg = <0x0 0x91000000 0x0 0x02000000>;
-			no-map;
-		};
-
-		/* Relocated 32 MiB NPU SE-DDR window (4 KiB aligned, < 4 GiB, non-overlapping). */
-		se_ddr_reserved: buffer@93000000 {
+		/*
+		 * Keep se_ddr_reserved uniformly at 0x91000000 (inherited from
+		 * zx279133-xgpon-onu.dtsi) across all PON models, and carve out a
+		 * dedicated 32 MiB window at 0x93000000 for Wi-Fi WOE (woe@19240000).
+		 */
+		woe_ddr_reserved: buffer@93000000 {
 			reg = <0x0 0x93000000 0x0 0x02000000>;
 			no-map;
 		};
@@ -153,9 +142,6 @@
 
 &nppt {
 	label = "lan1";
-	memory-region = <&bmu_reserved>, <&se_hash_reserved>, <&idm_reserved>,
-			<&se_ddr_reserved>;
-	memory-region-names = "bmu", "se-hash", "idm", "se-ddr";
 	phy-handle = <&rtl8221b>;
 };
 
@@ -263,4 +249,25 @@
 			};
 		};
 	};
+};
+
+&msi0 {
+	status = "okay";
+};
+
+&pcie0 {
+	status = "okay";
+};
+
+&msi1 {
+	status = "okay";
+};
+
+&pcie1 {
+	status = "okay";
+};
+
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
 };
