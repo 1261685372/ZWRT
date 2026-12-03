@@ -4,12 +4,21 @@
 [ -z "$FIRMWARE" ] && exit 0
 
 case "$FIRMWARE" in
-MT7916_EEPROM.bin|e2p/MT7916_EEPROM.bin|mt7916_eeprom.bin|mediatek/mt7916_eeprom.bin)
+MT7916_EEPROM.bin|e2p/MT7916_EEPROM.bin)
 	target="/lib/firmware/$FIRMWARE"
 	if [ ! -s "$target" ] && [ -x /usr/sbin/zte-wlan-caldata ]; then
 		mkdir -p /tmp/zte-mtwifi "$(dirname "$target")"
 		if /usr/sbin/zte-wlan-caldata -o /tmp/zte-mtwifi/MT7916_EEPROM.bin >/dev/null 2>&1; then
 			ln -sf /tmp/zte-mtwifi/MT7916_EEPROM.bin "$target"
+		fi
+	fi
+	;;
+mt7916_eeprom.bin|mediatek/mt7916_eeprom.bin)
+	target="/lib/firmware/$FIRMWARE"
+	if [ ! -s "$target" ] && [ -x /usr/sbin/zte-wlan-caldata ]; then
+		mkdir -p /tmp/zte-mtwifi "$(dirname "$target")"
+		if /usr/sbin/zte-wlan-caldata -e /tmp/zte-mtwifi/mt7916_eeprom.bin >/dev/null 2>&1; then
+			ln -sf /tmp/zte-mtwifi/mt7916_eeprom.bin "$target"
 		fi
 	fi
 	;;

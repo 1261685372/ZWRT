@@ -212,7 +212,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +#endif /* _ZX279133_WIFI_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -0,0 +1,770 @@
+@@ -0,0 +1,778 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 unified WLAN vport & WLTBL hardware offload manager
@@ -347,8 +347,16 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	     !strcmp(dev->dev.type->name, "wlan"))) {
 +		u8 b = 0U;
 +
-+		if (strstr(n, "phy1") || zx279133_wifi_match_prefix_digits(n, "wlan", 15))
-+			b = (strstr(n, "phy1") || !strcmp(n, "wlan1")) ? 1U : 0U;
++		/*
++		 * Distinguish 5GHz/6GHz secondary band on mac80211/mt76 across
++		 * multi-phy (phy1-ap*, wlan1*), single-wiphy multi-radio
++		 * (phy0.1-ap*, dev_port & 1), and multi-BSS (wlan1-1) naming.
++		 */
++		if (strstr(n, "phy1") || strstr(n, "phy2") ||
++		    strstr(n, ".1-") || strstr(n, ".2-") ||
++		    !strncmp(n, "wlan1", 5) || !strncmp(n, "wlan2", 5) ||
++		    (dev->dev_port & 1U))
++			b = 1U;
 +		if (band_hint)
 +			*band_hint = b;
 +		if (bss_hint)

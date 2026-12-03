@@ -533,6 +533,7 @@ int main(int argc, char **argv)
 {
 	const char *in_path = NULL;
 	const char *out_path = NULL;
+	const char *mt76_eeprom_path = NULL;
 	const char *jffs2_name = "caldata";
 	char auto_mtd[300];
 	uint8_t *part_buf = NULL;
@@ -540,7 +541,7 @@ int main(int argc, char **argv)
 	size_t part_len = 0, cal_len = 0;
 	int opt, ret = 1;
 
-	while ((opt = getopt(argc, argv, "i:o:n:")) != -1) {
+	while ((opt = getopt(argc, argv, "i:o:e:n:")) != -1) {
 		switch (opt) {
 		case 'i':
 			in_path = optarg;
@@ -548,19 +549,23 @@ int main(int argc, char **argv)
 		case 'o':
 			out_path = optarg;
 			break;
+		case 'e':
+			mt76_eeprom_path = optarg;
+			break;
 		case 'n':
 			jffs2_name = optarg;
 			break;
 		default:
 			fprintf(stderr,
-				"Usage: %s [-i mtd_or_file] [-n jffs2_name] -o out_file\n",
+				"Usage: %s [-i mtd_or_file] [-n jffs2_name] [-o full_caldata] [-e mt76_4k_eeprom]\n",
 				argv[0]);
 			return 2;
 		}
 	}
 
-	if (!out_path) {
-		fprintf(stderr, "zte-wlan-caldata: missing -o <out_file>\n");
+	if (!out_path && !mt76_eeprom_path) {
+		fprintf(stderr,
+			"zte-wlan-caldata: missing -o <full_caldata> or -e <mt76_4k_eeprom>\n");
 		return 2;
 	}
 
@@ -599,10 +604,22 @@ int main(int argc, char **argv)
 		else
 			cal_len = cap;
 
-		if (write_atomic(out_path, part_buf, cal_len) == 0) {
-			printf("zte-wlan-caldata: extracted raw EEPROM (%zu bytes, id=0x%02x%02x) -> %s\n",
-			       cal_len, part_buf[1], part_buf[0], out_path);
-			ret = 0;
+		ret = 0;
+		if (out_path) {
+			if (write_atomic(out_path, part_buf, cal_len) == 0) {
+				printf("zte-wlan-caldata: extracted raw EEPROM (%zu bytes, id=0x%02x%02x) -> %s\n",
+				       cal_len, part_buf[1], part_buf[0], out_path);
+			} else {
+				ret = 1;
+			}
+		}
+		if (ret == 0 && mt76_eeprom_path) {
+			if (write_atomic(mt76_eeprom_path, part_buf, 4096) == 0) {
+				printf("zte-wlan-caldata: extracted mt76 4K EEPROM (id=0x%02x%02x) -> %s\n",
+				       part_buf[1], part_buf[0], mt76_eeprom_path);
+			} else {
+				ret = 1;
+			}
 		}
 		free(part_buf);
 		return ret;
@@ -614,7 +631,7 @@ int main(int argc, char **argv)
 		cal_buf = extract_jffs2_file(part_buf, part_len,
 					     "MT7916_EEPROM.bin", &cal_len);
 
-	if (!cal_buf || !is_mtk_eeprom_magic(cal_buf, cal_len)) {
+	if (!cal_buf || cal_len < 4096 || !is_mtk_eeprom_magic(cal_buf, cal_len)) {
 		fprintf(stderr,
 			"zte-wlan-caldata: no valid MT7916 caldata found in %s\n",
 			in_path);
@@ -623,10 +640,22 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	if (write_atomic(out_path, cal_buf, cal_len) == 0) {
-		printf("zte-wlan-caldata: extracted JFFS2 %s (%zu bytes, id=0x%02x%02x) -> %s\n",
-		       jffs2_name, cal_len, cal_buf[1], cal_buf[0], out_path);
-		ret = 0;
+	ret = 0;
+	if (out_path) {
+		if (write_atomic(out_path, cal_buf, cal_len) == 0) {
+			printf("zte-wlan-caldata: extracted JFFS2 %s (%zu bytes, id=0x%02x%02x) -> %s\n",
+			       jffs2_name, cal_len, cal_buf[1], cal_buf[0], out_path);
+		} else {
+			ret = 1;
+		}
+	}
+	if (ret == 0 && mt76_eeprom_path) {
+		if (write_atomic(mt76_eeprom_path, cal_buf, 4096) == 0) {
+			printf("zte-wlan-caldata: extracted mt76 4K EEPROM from JFFS2 %s (id=0x%02x%02x) -> %s\n",
+			       jffs2_name, cal_buf[1], cal_buf[0], mt76_eeprom_path);
+		} else {
+			ret = 1;
+		}
 	}
 
 	free(cal_buf);

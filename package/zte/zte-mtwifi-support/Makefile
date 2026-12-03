@@ -16,15 +16,16 @@ define Package/zte-mtwifi-support
   CATEGORY:=Utilities
   DEPENDS:=@TARGET_zte +zlib
   DEFAULT:=y if TARGET_zte
-  TITLE:=Read-only MT7916 WLAN caldata extractor & mtwifi staging for ZTE ONUs
+  TITLE:=Read-only MT7916 WLAN caldata extractor & mt76/mtwifi staging for ZTE ONUs
 endef
 
 define Package/zte-mtwifi-support/description
   Extracts factory MediaTek MT7916 calibration data (raw or JFFS2 caldata with
   strict CRC32 verification) read-only from the stock "wlan" MTD partition,
-  stages MT7916_EEPROM.bin plus default /etc/wireless/l1profile.dat, and
-  refreshes firewall4 hardware flowtable bindings for mtkfeeds mtwifi (mt_wifi)
-  on Wi-Fi-enabled ZX279133 / ZX279132 boards.
+  stages both the 4 KiB EEPROM slice for mainline mac80211/mt76 (mt7915e) and
+  the full MT7916_EEPROM.bin plus /etc/wireless/l1profile.dat for mtkfeeds
+  mtwifi (mt_wifi), and refreshes firewall4 hardware flowtable bindings on
+  Wi-Fi-enabled ZX279133 / ZX279132 boards.
 endef
 
 define Build/Prepare

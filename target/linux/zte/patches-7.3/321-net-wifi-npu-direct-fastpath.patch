@@ -91,3 +91,30 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  
  	pt_prev = NULL;
  
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1950,12 +1950,22 @@
+ 	 */
+ 	if (cmd == FLOW_BLOCK_UNBIND)
+ 		nf_flow_table_gc_cleanup(flowtable, NULL);
+-	if (dev->netdev_ops->ndo_setup_tc)
++	if (dev->netdev_ops->ndo_setup_tc) {
+ 		err = nf_flow_table_offload_cmd(&bo, flowtable, dev, cmd,
+ 						&extack);
+-	else
++		/*
++		 * Allow indirect hardware flowtable offload (e.g. ZTE NPU WiFi
++		 * fastpath) to bind cfg80211/mac80211/mt76 netdevs whose
++		 * ndo_setup_tc returns -EOPNOTSUPP when no WED/TC driver is
++		 * attached.
++		 */
++		if (err == -EOPNOTSUPP)
++			err = nf_flow_table_indr_offload_cmd(&bo, flowtable,
++							     dev, cmd, &extack);
++	} else {
+ 		err = nf_flow_table_indr_offload_cmd(&bo, flowtable, dev, cmd,
+ 						     &extack);
++	}
+ 	if (err < 0)
+ 		return err;
+ 
