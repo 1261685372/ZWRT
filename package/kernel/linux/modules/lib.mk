@@ -89,10 +89,10 @@ $(eval $(call KernelPackage,lib-crc16))
 define KernelPackage/lib-crc32c
   SUBMENU:=$(LIB_MENU)
   TITLE:=CRC32 support
-  KCONFIG:=CONFIG_LIBCRC32C
+  KCONFIG:=CONFIG_LIBCRC32C@lt6.18
   DEPENDS:=+kmod-crypto-crc32c
-  FILES:=$(LINUX_DIR)/lib/libcrc32c.ko
-  AUTOLOAD:=$(call AutoProbe,libcrc32c)
+  FILES:=$(if $(K618),,$(LINUX_DIR)/lib/libcrc32c.ko)
+  AUTOLOAD:=$(if $(K618),,$(call AutoProbe,libcrc32c))
 endef
 
 define KernelPackage/lib-crc32c/description

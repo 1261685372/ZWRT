@@ -22,7 +22,7 @@ define KernelPackage/zte-mt7916-mtwifi
   SUBMENU:=Wireless Drivers
   TITLE:=MediaTek MT7916 DBDC PCIe mtwifi driver (7.6.7.3, experimental)
   DEPENDS:=@TARGET_zte @PCI_SUPPORT +zte-mtwifi-support
-  CONFLICTS:=kmod-mt7915e
+  CONFLICTS:=kmod-mt7915e kmod-cfg80211
   KCONFIG:= \
 	CONFIG_CFG80211=m \
 	CONFIG_NL80211_TESTMODE=n \
@@ -39,8 +39,10 @@ define KernelPackage/zte-mt7916-mtwifi
 	CONFIG_WEXT_PROC=y \
 	CONFIG_WEXT_SPY=y \
 	CONFIG_WEXT_PRIV=y
-  FILES:=$(PKG_BUILD_DIR)/mt_wifi_ap/mt_wifi.ko
-  AUTOLOAD:=$(call AutoProbe,mt_wifi)
+  FILES:= \
+	$(LINUX_DIR)/net/wireless/cfg80211.ko \
+	$(PKG_BUILD_DIR)/mt_wifi_ap/mt_wifi.ko
+  AUTOLOAD:=$(call AutoProbe,cfg80211 mt_wifi)
 endef
 
 define KernelPackage/zte-mt7916-mtwifi/description
