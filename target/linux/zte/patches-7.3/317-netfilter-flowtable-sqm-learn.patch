@@ -1082,7 +1082,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
  
 --- a/net/netfilter/nf_flow_table_sqm.c
 +++ b/net/netfilter/nf_flow_table_sqm.c
-@@ -0,0 +1,8708 @@
+@@ -0,0 +1,8724 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * NPU-SQM v5: 1000-slot PPU SRAM L3/L4/L7 DPI integration (D-07 + D-11),
@@ -4832,15 +4832,18 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +
 +	if (!pending_custom_l7 && !is_whitelisted &&
 +	    mac_pol != NF_SQM_MAC_POL_VIP &&
++	    !nf_sqm_is_web_port(peer_port) && !nf_sqm_is_web_port(lan_port) &&
 +	    nf_sqm_port_lookup_locked(sqm, family, &lan_ip, lan_port, now)) {
 +		u8 lq = 7, lfl = NF_SQM_F_BT | NF_SQM_F_FAST;
 +		u16 lmeta = ect_flag | NF_SQM_TAG_BITS(NF_SQM_TAG_LEARNED);
 +
 +		nf_sqm_client_mark_bt_locked(sqm, family, &lan_ip,
 +					     NF_SQM_SRC_BT_DHT, now);
-+		cat_id = NF_SQM_CAT_P2P;
-+		if (!app_id)
-+			app_id = NF_SQM_APP_BT_DHT_UTP;
++		/* Heuristic port reuse only demotes queue to Q7; never forge NF_SQM_CAT_P2P for L7 block */
++		if (!cat_id && !app_id) {
++			cat_id = NF_SQM_CAT_DOWN;
++			app_id = NF_SQM_APP_CDN_BULK;
++		}
 +		nf_sqm_apply_mac_pol_mark(mac_pol, mac_pol_q, &lq, &lfl, &lmeta);
 +		if (mac_slot)
 +			nf_sqm_mac_acct_locked(sqm, mac_slot, !pkt_from_lan,
@@ -5037,8 +5040,12 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		}
 +		if ((dscp == 8 || dscp == 1) && !is_whitelisted &&
 +		    mac_pol != NF_SQM_MAC_POL_VIP) {
-+			nf_sqm_ct_tag_save(sqm, ct, mac_slot, mac_gen, NF_SQM_CAT_P2P,
-+					   NF_SQM_APP_BT_TCP);
++			if (!cat_id && !app_id) {
++				cat_id = NF_SQM_CAT_DOWN;
++				app_id = NF_SQM_APP_CDN_BULK;
++			}
++			nf_sqm_ct_tag_save(sqm, ct, mac_slot, mac_gen, cat_id,
++					   app_id);
 +			WRITE_ONCE(ct->mark,
 +				   nf_sqm_encode_final_mark(
 +					   7, NF_SQM_F_BT | NF_SQM_F_FAST,
@@ -5508,9 +5515,11 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +					q = 7;
 +					flags |= NF_SQM_F_BT;
 +					fin_meta |= NF_SQM_TAG_BITS(NF_SQM_TAG_LEARNED);
-+					cat_id = NF_SQM_CAT_P2P;
-+					if (!app_id)
-+						app_id = NF_SQM_APP_BT_TCP;
++					/* Client-level P2P heuristic demotes queue only; do not pollute cat_id to NF_SQM_CAT_P2P */
++					if (!cat_id && !app_id) {
++						cat_id = NF_SQM_CAT_DOWN;
++						app_id = NF_SQM_APP_CDN_BULK;
++					}
 +				} else if (avg_len >= 1100) {
 +					q = 6;
 +					fin_meta |= NF_SQM_M_CANDIDATE |
@@ -6324,9 +6333,11 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		spin_unlock_bh(&sqm->lock);
 +
 +		if (is_swarm) {
-+			WRITE_ONCE(flow->sqm_cat_id, NF_SQM_CAT_P2P);
-+			if (!READ_ONCE(flow->sqm_app_id))
-+				WRITE_ONCE(flow->sqm_app_id, NF_SQM_APP_BT_TCP);
++			if (!READ_ONCE(flow->sqm_cat_id) &&
++			    !READ_ONCE(flow->sqm_app_id)) {
++				WRITE_ONCE(flow->sqm_cat_id, NF_SQM_CAT_DOWN);
++				WRITE_ONCE(flow->sqm_app_id, NF_SQM_APP_CDN_BULK);
++			}
 +			WRITE_ONCE(flow->ct->mark,
 +				   nf_sqm_encode_final_mark(
 +					   7, NF_SQM_F_BT,
@@ -6369,9 +6380,11 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		}
 +
 +		if (p2p_active) {
-+			WRITE_ONCE(flow->sqm_cat_id, NF_SQM_CAT_P2P);
-+			if (!READ_ONCE(flow->sqm_app_id))
-+				WRITE_ONCE(flow->sqm_app_id, NF_SQM_APP_BT_TCP);
++			if (!READ_ONCE(flow->sqm_cat_id) &&
++			    !READ_ONCE(flow->sqm_app_id)) {
++				WRITE_ONCE(flow->sqm_cat_id, NF_SQM_CAT_DOWN);
++				WRITE_ONCE(flow->sqm_app_id, NF_SQM_APP_CDN_BULK);
++			}
 +			WRITE_ONCE(flow->ct->mark,
 +				   nf_sqm_encode_final_mark(
 +					   7, NF_SQM_F_BT,
@@ -6971,10 +6984,13 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +			}
 +			if (demote) {
 +				spin_unlock_bh(&sqm->lock);
-+				WRITE_ONCE(flow->sqm_cat_id, NF_SQM_CAT_P2P);
-+				if (!READ_ONCE(flow->sqm_app_id))
++				if (!READ_ONCE(flow->sqm_cat_id) &&
++				    !READ_ONCE(flow->sqm_app_id)) {
++					WRITE_ONCE(flow->sqm_cat_id,
++						   NF_SQM_CAT_DOWN);
 +					WRITE_ONCE(flow->sqm_app_id,
-+						   NF_SQM_APP_BT_TCP);
++						   NF_SQM_APP_CDN_BULK);
++				}
 +				WRITE_ONCE(flow->ct->mark,
 +					   nf_sqm_encode_final_mark(
 +						   7, NF_SQM_F_BT,

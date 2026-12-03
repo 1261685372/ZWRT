@@ -4180,6 +4180,25 @@ static void sync_dnsmasq_sets(bool enable_dns, const struct zc_buf *dnsmasq_rule
 		restart_dnsmasq_if_live();
 }
 
+static void sqm_resolve_oaf_mode(const struct zc_uci_sec *wan,
+				 bool *en_builtin, bool *en_custom)
+{
+	const char *m = zc_uci_get(wan, "oaf_mode", "");
+	if (!m || !*m)
+		m = zc_uci_get(wan, "mode", "");
+
+	if (m && strcasecmp(m, "custom_only") == 0) {
+		*en_builtin = false;
+		*en_custom = true;
+	} else if (m && strcasecmp(m, "builtin_only") == 0) {
+		*en_builtin = true;
+		*en_custom = false;
+	} else {
+		*en_builtin = zc_uci_get_bool(wan, "enable_oaf_sigs", true);
+		*en_custom = zc_uci_get_bool(wan, "enable_custom_oaf", true);
+	}
+}
+
 static int cmd_oaf_reload(void)
 {
 	struct zc_uci_doc doc;
@@ -4199,8 +4218,7 @@ static int cmd_oaf_reload(void)
 			   strcasecmp(zc_uci_get(wan, "profile", "smart"),
 				      "balanced") != 0;
 		if (is_smart) {
-			en_builtin = zc_uci_get_bool(wan, "enable_oaf_sigs", true);
-			en_custom = zc_uci_get_bool(wan, "enable_custom_oaf", true);
+			sqm_resolve_oaf_mode(wan, &en_builtin, &en_custom);
 			en_dns = zc_uci_get_bool(wan, "enable_dns_sets", true);
 		}
 	}
@@ -5003,8 +5021,9 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 	zc_buf_init(&kcmd, 8192);
 	zc_buf_init(&dns_buf, 4096);
 
-	bool en_oaf = is_smart && zc_uci_get_bool(wan, "enable_oaf_sigs", true);
-	bool en_cust = is_smart && zc_uci_get_bool(wan, "enable_custom_oaf", true);
+	bool en_oaf = false, en_cust = false;
+	if (is_smart)
+		sqm_resolve_oaf_mode(wan, &en_oaf, &en_cust);
 	bool en_dns = is_smart && zc_uci_get_bool(wan, "enable_dns_sets", true);
 	int oaf_rc = 0;
 

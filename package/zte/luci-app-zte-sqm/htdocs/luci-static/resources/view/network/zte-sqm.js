@@ -3401,10 +3401,20 @@ return view.extend({
 		o.datatype = 'range(10,100)';
 		o.default = '85';
 
-		o = s.taboption('advanced', form.Flag, 'enable_oaf_sigs', _('Enable OAF TLS SNI & L7 dictionary signatures'));
+		o = s.taboption('advanced', form.ListValue, 'oaf_mode', 'OAF 特征库加载模式',
+			'单库模式（custom_only）将完全禁用内置 ZOAF v2 应用库，仅加载 /etc/sqm-npu/custom_oaf.cfg；ID 32–63 已开放给用户自定义行为层规则，ID 1–31 为 NPU 硬件/内核保留段。');
+		o.value('merged', '合并模式（内置 ZOAF v2 库 + 自定义扩展库）');
+		o.value('custom_only', '单库模式（仅 custom_oaf.cfg，禁用内置应用库）');
+		o.value('builtin_only', '仅内置 ZOAF v2 库（忽略 custom_oaf.cfg）');
+		o.default = 'merged';
+
+		o = s.taboption('advanced', form.Flag, 'enable_oaf_sigs', _('Enable OAF TLS SNI & L7 dictionary signatures'),
+			'合并模式下控制是否加载内置 ZOAF v2 应用库；单库模式下自动禁用内置库。');
+		o.depends('oaf_mode', 'merged');
 		o.default = '1';
 
 		o = s.taboption('advanced', form.Flag, 'enable_custom_oaf', '启用扩展 OAF 特征库文件');
+		o.depends('oaf_mode', 'merged');
 		o.default = '1';
 
 		o = s.taboption('advanced', form.Flag, 'enable_dns_sets', _('Enable dynamic dnsmasq nftset acceleration'));

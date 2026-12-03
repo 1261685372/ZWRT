@@ -362,7 +362,7 @@ static uint16_t catalog_register_custom(struct zc_oaf_catalog *cat,
 					uint16_t *next_custom_id,
 					bool *oom_out)
 {
-	if (explicit_id >= 64U && explicit_id <= 49999U) {
+	if (explicit_id >= 32U && explicit_id <= 49999U) {
 		if (!catalog_upsert(cat, explicit_id, cat_id, true, name) && oom_out)
 			*oom_out = true;
 		return explicit_id;
@@ -430,7 +430,7 @@ void zc_oaf_catalog_save_tmpfs(const struct zc_oaf_catalog *cat)
 
 	for (size_t i = 0; cat && i < cat->count; i++) {
 		const struct zc_oaf_app_meta *it = &cat->items[i];
-		if (it->app_id < 64U)
+		if (it->app_id < 32U)
 			continue;
 		zc_buf_printf(&mb, "%u\t%u\t%u\t%s\n",
 			      (unsigned int)it->app_id,
@@ -439,9 +439,10 @@ void zc_oaf_catalog_save_tmpfs(const struct zc_oaf_catalog *cat)
 			      it->name);
 		if (emitted++)
 			zc_buf_puts(&jb, ",");
-		zc_buf_printf(&jb, "\"%u\":{\"cat_id\":%u,\"custom\":false,\"name\":",
+		zc_buf_printf(&jb, "\"%u\":{\"cat_id\":%u,\"custom\":%s,\"name\":",
 			      (unsigned int)it->app_id,
-			      (unsigned int)it->cat_id);
+			      (unsigned int)it->cat_id,
+			      it->is_custom ? "true" : "false");
 		zc_buf_json_str(&jb, it->name);
 		zc_buf_puts(&jb, "}");
 	}
@@ -590,11 +591,10 @@ void zc_oaf_resolve_label(const struct zc_oaf_catalog *cat,
 
 	char clean_app[64];
 	utf8_safe_copy(clean_app, sizeof(clean_app), aname);
-	(void)is_cust;
 	if (cat_out)
 		*cat_out = cid;
 	if (custom_out)
-		*custom_out = false;
+		*custom_out = is_cust;
 	if (app_out && app_sz > 0)
 		utf8_safe_copy(app_out, app_sz, clean_app);
 	if (full_out && full_sz > 0)
@@ -1618,8 +1618,13 @@ static int parse_custom_oaf_file(const char *custom_path,
 					while (*after && isspace((unsigned char)*after))
 						after++;
 					if (*after) {
-						if (parsed_id >= 64UL && parsed_id <= 49999UL)
+						if (parsed_id >= 32UL && parsed_id <= 49999UL) {
 							explicit_aid = (uint16_t)parsed_id;
+						} else if (parsed_id >= 1UL && parsed_id <= 31UL) {
+							fprintf(stderr,
+								"sqm-npu-ctl: custom_oaf.cfg app_id %lu is reserved for NPU/kernel built-ins (1-31); use 32-63 for custom behavior rules\n",
+								parsed_id);
+						}
 						hp = after;
 					}
 				}
@@ -1924,25 +1929,39 @@ int zc_oaf_build_sqm_cmds(const char *db_path, bool enable_builtin,
 	if (stage_cmds.oom)
 		return -ENOMEM;
 
-	const char *p = (db_path && *db_path) ? db_path : ZTE_OAF_DB_DEFAULT_PATH;
-	rc = load_binary_oaf_db(p, enable_builtin, &cat, &stage_cmds, &dt,
-				&uniq_doms, &uniq_sigs, &st);
-	if (rc < 0 && rc != -ENOENT) {
-		if (!enable_builtin) {
-			rc = 0;
-		} else {
+	if (enable_builtin) {
+		const char *p = (db_path && *db_path) ? db_path : ZTE_OAF_DB_DEFAULT_PATH;
+		rc = load_binary_oaf_db(p, true, &cat, &stage_cmds, &dt,
+					&uniq_doms, &uniq_sigs, &st);
+		if (rc < 0 && rc != -ENOENT)
 			goto out_fail;
-		}
+		rc = 0;
 	}
-	rc = 0;
 
 	if (enable_custom) {
 		const char *cp = (custom_path && *custom_path) ?
 				 custom_path : ZTE_CUSTOM_OAF_DEFAULT_PATH;
+		if (!enable_builtin) {
+			char rel[384];
+			if (access(zc_rel_path(cp, rel, sizeof(rel)), R_OK) != 0) {
+				fprintf(stderr,
+					"sqm-npu-ctl: custom_only OAF mode requires readable %s (%s)\n",
+					cp, strerror(errno));
+				rc = -ENOENT;
+				goto out_fail;
+			}
+		}
 		rc = parse_custom_oaf_file(cp, &cat, &stage_cmds, &dt,
 					   &uniq_doms, &uniq_sigs, &st);
 		if (rc < 0)
 			goto out_fail;
+		if (!enable_builtin && st.custom_domains == 0U && st.custom_sigs == 0U) {
+			fprintf(stderr,
+				"sqm-npu-ctl: custom_only OAF mode rejected empty custom library %s (0 valid rules)\n",
+				cp);
+			rc = -EINVAL;
+			goto out_fail;
+		}
 	}
 
 	if (stage_cmds.oom || dt.oom || uniq_doms.oom || uniq_sigs.oom) {
