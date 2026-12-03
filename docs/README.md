@@ -1,0 +1,58 @@
+# ZWRT 各机型 TTL 刷机教程总览
+
+本目录汇总 ZWRT（ImmortalWrt 7.3 for ZTE `ZX279133` / `ZX279132`）全部受支持机型的 **TTL 串口刷机办法、分区保护红线与避坑说明**。
+
+> [!WARNING]
+> **刷机前必读安全红线**
+> 1. **必须使用 3.3V USB-TTL**（严禁使用 5V 电平），**仅接 `TX` / `RX` / `GND` 三线，严禁接 `VCC`**，避免烧毁 SoC UART 引脚或倒灌主板。
+> 2. **串口参数全机型统一**：波特率 `115200`、数据位 `8`、停止位 `1`、无校验（`8N1`）、硬件与软件流控全部关闭（`None`）。
+> 3. **严禁擦写原厂只读与光校准分区**：如 `boot` / `u-boot`、`others`、`parameter tags`、`GN25L95_datas`、`wlan`、`usercfg`、`bbt_reserved` 等（各机型偏移各不相同，**严禁跨机型套用 U-Boot `mtdparts` 或 `nand` 擦写命令**）。
+> 4. **先备份再刷写**：进入内存版 `initramfs.itb` 后，请务必先用 `cat /proc/mtd` 核对分区并备份全部只读/校准分区，留存原厂恢复手段。
+
+---
+
+## 一、全机型 TTL 刷机速查表
+
+| 机型名称 | Target Profile | 验证状态 | 引导 / 分区方案 | 刷机文档 |
+| :--- | :--- | :--- | :--- | :--- |
+| **ZTE ZXSLC SR1010** | `zte_zxslc-sr1010` | 已实测 | 原厂双槽（Web / `sysupgrade` 直刷，免拆机） | [ttl-flash-sr1010.md](ttl-flash-sr1010.md) |
+| **ZTE ZXSLC SR1010 Max** | `zte_zxslc-sr1010-max` | 已实测 | 合并大空间单槽（`16M kernel + 106M ubi`） | [ttl-flash-sr1010.md](ttl-flash-sr1010.md) |
+| **STAR SG350H** *(兼容 SG351 / SG350 v1.1)* | `star_sg350h` | 已实测 | `zxboot-ubi`（免改 U-Boot 环境变量，`conf@00080002`） | [ttl-flash-sg350h.md](ttl-flash-sg350h.md) |
+| **CMDC HX5-9saLite** *(OEM F627 V6.0)* | `cmdc_hx5-9salite` | 已实测 | `zxboot-ubi`（免改 U-Boot 环境变量，`conf@00180491`） | [ttl-flash-hx5-9salite.md](ttl-flash-hx5-9salite.md) |
+| **Skyworth SK-D840N** *(移动无 Wi-Fi)* | `skyworth_sk-d840n` | 已实测 | `zxboot-ubi`（免改 U-Boot 环境变量，`conf@133`） | [ttl-flash-sk-d840n.md](ttl-flash-sk-d840n.md) |
+| **ZTE ZXHN F7005MV3** *(移动)* | `zte_f7005mv3` | 已实测 | `nand-ubi`（需改 U-Boot 环境变量，`16M kernel + 233M ubi`） | [ttl-flash-f7005mv3.md](ttl-flash-f7005mv3.md) |
+| **ZTE ZXHN G7615** *(CU / CT)* | `zte_g7615` | 测试 / 未实机验证 | 64-bit FIT `conf@132SG`（暂仅产出 `initramfs.itb`） | [ttl-flash-g7615.md](ttl-flash-g7615.md) |
+| **ZTE ZXHN G7615AV5** *(FTTR 主网关)* | `zte_g7615av5` | 测试 / 未实机验证 | `nand-ubi`（`16M kernel @ 0x1700000 + 217M ubi`） | [ttl-flash-g7615av5.md](ttl-flash-g7615av5.md) |
+| **Skyworth SK-D849N CU** *(联通)* | `skyworth_sk-d849n-cu` | 测试 / 未实机验证 | `nand-ubi`（`22M kernel @ 0x200000 + 224M ubi`） | [ttl-flash-sk-d849n-cu.md](ttl-flash-sk-d849n-cu.md) |
+| **ZTE ZXHN F7615UV3b** *(联通 FTTR 主网关)* | `zte_f7615uv3b` | 测试 / 未实机验证 | `nand-ubi`（`16M kernel @ 0x1700000 + 216M ubi`） | [ttl-flash-f7615uv3b.md](ttl-flash-f7615uv3b.md) |
+
+---
+
+## 二、通用准备清单
+
+1. **硬件工具**
+   - `3.3V` USB 转 TTL 模块（CH340 / CP2102 / FT232 等）及杜邦线。
+   - 超五类/六类网线 1 根（电脑网口直连设备网口）。
+2. **电脑端软件**
+   - 串口终端：PuTTY、MobaXterm、SecureCRT、minicom 或 `screen`。
+   - TFTP 服务端：Windows 推荐 **Tftpd64**；macOS / Linux 可使用系统 `tftpd` 或 `dnsmasq --enable-tftp`。
+   - **防火墙**：请临时放行 **UDP 69** 端口或关闭本机防火墙，否则 U-Boot `tftpboot` 会持续超时打印 `T T T`。
+3. **固件产物说明**（位于编译输出 `bin/targets/zte/zx279133/`）
+   - `*-initramfs.itb`：内存运行版（RAM 引导），用于 TTL + TFTP 首次引导、备份原厂分区与救砖，重启后不写入闪存。
+   - `*-squashfs-sysupgrade.bin`：正式持久化固件包，在内存版或已有 ZWRT 系统内通过 LuCI 或 `sysupgrade -n` 刷写至闪存。
+   - *(注：自 2026-12-02 起，仓库已统一取消 `initramfs-factory.bin` 过渡包，请直接使用 `initramfs.itb` + `squashfs-sysupgrade.bin`。)*
+
+---
+
+## 三、通用网络配置参考（TFTP 阶段）
+
+在大多数中兴系 U-Boot 中，通常使用如下直连 IP（以各机型实测默认值为准，必要时可用 `setenv` 修改）：
+
+- **电脑静态 IP**：`192.168.1.100`
+- **子网掩码**：`255.255.255.0`
+- **默认网关**：`192.168.1.1`
+- **设备 U-Boot IP**：`192.168.1.1`
+
+进入内存版 ImmortalWrt 后：
+- **默认管理地址**：`http://192.168.1.1`
+- **默认用户名 / 密码**：`root` / 无密码

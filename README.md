@@ -28,6 +28,8 @@
 
 ## 支持机型
 
+> 📘 **各机型 TTL 刷机教程与分区红线**：请参阅 [`docs/README.md`](docs/README.md)
+
 在 `make menuconfig` 中依次选择：`Target System (ZTE SoCs)` → `Subtarget (ZX279133 based boards)` → `Target Profile`。
 
 | 机型名称 | Target Profile | SoC / 内存 | 网口与光口硬件 | 闪存与分区方案 | 生成固件产物 |
