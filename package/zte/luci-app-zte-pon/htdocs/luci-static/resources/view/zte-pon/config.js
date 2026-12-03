@@ -1,9 +1,25 @@
 'use strict';
 'require view';
 'require form';
+'require rpc';
 'require uci';
 'require ui';
 'require zte-pon.api as api';
+
+var callUciCommit = rpc.declare({
+	object: 'uci',
+	method: 'commit',
+	params: [ 'config' ],
+	reject: true
+});
+
+function commitPonUci() {
+	return uci.changes().then(function(changes) {
+		if (!changes || !Array.isArray(changes.pon) || !changes.pon.length)
+			return null;
+		return callUciCommit('pon');
+	});
+}
 
 function validSn(section_id, value) {
 	if (!value)
@@ -403,7 +419,12 @@ return view.extend({
 
 	handleSaveApply: function(ev, mode) {
 		return this.handleSave(ev).then(function() {
-			return uci.apply();
+			/*
+			 * Commit only the 'pon' package via ubus uci.commit instead of
+			 * uci.apply() to avoid rpcd's 90s rollback timer (which reverts
+			 * unconfirmed mode switches) and duplicate ucitrack reload races.
+			 */
+			return commitPonUci();
 		}).then(function() {
 			return ui.changes.init();
 		}).then(function() {

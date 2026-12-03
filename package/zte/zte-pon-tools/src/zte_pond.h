@@ -469,6 +469,8 @@ struct zte_pond_ctx {
 	bool oam_ctc_supported;
 	uint8_t oam_ctc_version;
 	uint8_t oam_olt_mac[6];
+	uint8_t oam_peer_local[16];
+	bool oam_peer_local_valid;
 	uint16_t oam_local_rev;
 	bool oam_churning_valid;
 	uint8_t oam_churning_last_req_idx;
