@@ -23,19 +23,21 @@
  *                0x02700000..0x0ff00000  ubi           216 MiB (linux,ubi: rootfs + rootfs_data)
  *                0x0ff00000..0x10000000  bbt_reserved    1 MiB (RO, excluded by OEM plugin_data)
  *  - Ethernet: 1x 2.5GbE Clause-45 external PHY @ MDIO0 PHY 1 -> XMAC0/XPCS0 -> lan1
- *              (OEM S99modules probes Realtek RTL8221B/RTL8226B and ZTE ZX279051 at
- *              MDIO0 addr 1 with active-low reset on gpio0.8, 50ms/300ms; note that
- *              if an alternate production batch populates JLSemi JL4201 0x937c4050,
- *              a dedicated Linux PHY driver will be required)
+ *              (default "ethernet-phy-ieee802.3-c45" binds Realtek RTL8221B/RTL8226B
+ *              0x001cc849/0x001cc84a per bdinfo "phy_RTL8226", with active-low reset
+ *              on gpio0.8, 50ms/300ms; if an alternate OEM batch populates ZTE
+ *              ZX279051 [MMD 7.2 = 0x84b9], switch compatible to
+ *              "ethernet-phy-id0000.84b9", whereas JLSemi JL4201 [0x937c:0x4050]
+ *              requires a dedicated Linux PHY driver)
  *              3x 1GbE internal GE PHYs 0xb..0xd (@ MDIO0 -> SMAC1..3 -> lan2..lan4)
  *  - Upstream PON: Multi-protocol (XG-PON / GPON / XGS-PON / 1G-EPON / 10G-EPON) &
  *              multi-BOSA adaptive optical interface on SoC I2C1 pads p0-8/p0-9
  *              (gpio0.9 SCL / gpio0.10 SDA, OEM bspdriver.ko OPTICAL_BUS_ID=1).
  *              This unit ships Semtech GN28L97 ("ZTE_XGPON1ASY" / "GN28L97" rev "1.0"
  *              in 1028B bob_GN28L96_gpon.bin, CRC32=0xa4fc4608; alternate OEM batches
- *              include GN28L96 and TSO40402); S45BSP_power_and_driver_cap (vid=80)
- *              writes 0x10e20058 = 0x228420a2; laser TX power-down sits on gpio2.2
- *              (active-low).
+ *              include GN28L96 and TSO40402); pad config programs 0x10e20058 =
+ *              0x228420a2 (I2C1) and 0x10e2006c = 0x228a2890 (PON TX burst-enable
+ *              p2-2); laser TX power-down sits on gpio2.2 (active-low).
  *  - USB:      Dual xHCI (&usb2 @ 0x15008000 and &usb3 @ 0x15010000)
  *  - Unpopulated / unadapted subsystems:
  *              * Wi-Fi / PCIe / WOE: unpopulated on F7015UV3b ("wlan" MTD holds only
@@ -86,11 +88,13 @@
 };
 
 /*
- * OEM S45BSP_power_and_driver_cap (vid=80):
+ * OEM S45BSP_power_and_driver_cap (vid=80 + ZX279133 PON family):
  *  - 0x10e20058 = 0x228420a2: optical I2C1 (p0-8/p0-9 = gpio0.9/gpio0.10) pad drive
+ *  - 0x10e2006c = 0x228a2890: PON TX burst-enable (p2-2 = pon_ben) pad drive/bias
  */
 &pinctrl {
-	zte,pad-cfg = <0x58 0x228420a2>;
+	zte,pad-cfg = <0x58 0x228420a2>,
+		      <0x6c 0x228a2890>;
 };
 
 /*
@@ -119,10 +123,13 @@
 
 &mdio0 {
 	/*
-	 * External 2.5GbE Clause-45 PHY (Realtek RTL8221B / RTL8226B or ZTE
-	 * ZX279051) at MDIO0 address 1 (rlt8226b.ko / zx279051.ko .data+0x4 = 1),
-	 * with bus-level active-low hardware reset on gpio0.8 (p0-7) matching OEM
-	 * bsp_xgphy_reset timing (50ms assert / 300ms post-reset).
+	 * External 2.5GbE Clause-45 PHY at MDIO0 address 1 (rlt8226b.ko
+	 * .data+0x4 = 1), with bus-level active-low hardware reset on gpio0.8
+	 * (p0-7) matching OEM bsp_xgphy_reset timing (50ms assert / 300ms
+	 * post-reset). Default "ethernet-phy-ieee802.3-c45" binds Realtek
+	 * RTL8221B / RTL8226B; if an alternate batch ships ZTE ZX279051
+	 * (MMD 7 reg 2 = 0x84b9), replace compatible with
+	 * "ethernet-phy-id0000.84b9".
 	 */
 	reset-gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
 	reset-delay-us = <50000>;

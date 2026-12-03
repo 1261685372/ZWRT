@@ -6,7 +6,8 @@
 #    256 MiB SPI-NAND (16 MiB raw FIT kernel @ 0x01700000 + 216 MiB shared
 #    dynamic UBI @ 0x02700000, preserving u-boot/others/parameter tags/wlan/
 #    usercfg/preplugin and the top 1 MiB SPI-NAND BBT region read-only).
-#  - 1x 2.5G RTL8221B/RTL8226B/ZX279051 (C45 @ MDIO0 PHY1) + 3x 1G + dual USB.
+#  - 1x 2.5G RTL8221B/RTL8226B (C45 @ MDIO0 PHY1; alternate ZX279051 batch uses
+#    ethernet-phy-id0000.84b9) + 3x 1G + dual USB.
 #  - Upstream adaptive XG-PON/GPON/XGS-PON/1G-EPON/10G-EPON interface on SoC
 #    I2C1 pads (gpio0.9/0.10), with multi-BOSA calibration (1028B
 #    bob_GN28L96_gpon.bin for GN28L97, plus UX336x/GN28L95/EEPROM auto-probe)
