@@ -32,6 +32,12 @@ config ZTE_ZX279133_PLATFORM_COMMON
 	select PACKAGE_zte-core
 	select PACKAGE_kmod-nf-flow
 	select PACKAGE_kmod-nft-offload
+	select PACKAGE_kmod-nft-compat
+	select PACKAGE_kmod-ipt-core
+	select PACKAGE_kmod-ipt-conntrack
+	select PACKAGE_kmod-ipt-conntrack-extra
+	select PACKAGE_kmod-ipt-ipopt
+	select PACKAGE_kmod-ipt-ipset
 	select PACKAGE_kmod-nf-nat6
 	select PACKAGE_kmod-ipip
 	select PACKAGE_kmod-ip6-tunnel

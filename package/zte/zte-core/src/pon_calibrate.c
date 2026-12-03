@@ -1135,21 +1135,29 @@ static bool probe_live_bosa_i2c(int bus, int *chip_sel_out, int *mcu_mode_out)
 	if (fd < 0)
 		return false;
 
-	if (bosa_select_page(fd, bus, 0xffU, 2000U) == 0 &&
+	/*
+	 * Unlock GN28L95/96/97 password (0x7b..0x7e = 0xff) and use a full
+	 * 5000 us page-settle delay before probing Page 0xff, so GN28L97
+	 * never rejects the page switch or lands in an indeterminate page.
+	 */
+	(void)bosa_unlock_ff(fd, bus);
+	calib_usleep(5000U);
+
+	if (bosa_select_page(fd, bus, 0xffU, 5000U) == 0 &&
 	    bosa_read(fd, bus, 0x51U, 0x80U, id, 7U) == 0) {
 		if (id[0] == 0xa0U) {
 			sel = 1; /* GN28L95 */
-			if (bosa_select_page(fd, bus, 0x02U, 2000U) == 0 &&
+			if (bosa_select_page(fd, bus, 0x02U, 5000U) == 0 &&
 			    bosa_read(fd, bus, 0x51U, 0xc7U, &v, 1U) == 0)
 				mcu = ((v & 0x01U) == 0U) ? 1 : 0;
 		} else if (id[0] == 0xa1U) {
 			sel = 4; /* GN28L96 */
-			if (bosa_select_page(fd, bus, 0x81U, 2000U) == 0 &&
+			if (bosa_select_page(fd, bus, 0x81U, 5000U) == 0 &&
 			    bosa_read(fd, bus, 0x51U, 0x89U, &v, 1U) == 0)
 				mcu = (v & 0x01U) ? 1 : 0;
 		} else if (memcmp(id, "GN28L97", 7U) == 0) {
 			sel = 3; /* GN28L97 */
-			if (bosa_select_page(fd, bus, 0x81U, 2000U) == 0 &&
+			if (bosa_select_page(fd, bus, 0x81U, 5000U) == 0 &&
 			    bosa_read(fd, bus, 0x51U, 0x89U, &v, 1U) == 0)
 				mcu = (v & 0x01U) ? 1 : 0;
 		}
@@ -1157,11 +1165,11 @@ static bool probe_live_bosa_i2c(int bus, int *chip_sel_out, int *mcu_mode_out)
 
 	if (sel < 0) {
 		memset(id, 0, sizeof(id));
-		if (bosa_select_page(fd, bus, 0x86U, 2000U) == 0 &&
+		if (bosa_select_page(fd, bus, 0x86U, 5000U) == 0 &&
 		    bosa_read(fd, bus, 0x51U, 0x80U, id, 6U) == 0 &&
 		    memcmp(id, "UX3360", 6U) == 0) {
 			sel = 0; /* UX3360 */
-			if (bosa_select_page(fd, bus, 0x80U, 2000U) == 0 &&
+			if (bosa_select_page(fd, bus, 0x80U, 5000U) == 0 &&
 			    bosa_read(fd, bus, 0x51U, 0xfdU, &v, 1U) == 0)
 				mcu = ((v & 0xf0U) == 0xf0U) ? 1 : 0;
 		}
@@ -1169,12 +1177,12 @@ static bool probe_live_bosa_i2c(int bus, int *chip_sel_out, int *mcu_mode_out)
 
 	if (sel < 0) {
 		memset(id, 0, sizeof(id));
-		if (bosa_select_page(fd, bus, 0x87U, 2000U) == 0 &&
+		if (bosa_select_page(fd, bus, 0x87U, 5000U) == 0 &&
 		    bosa_read(fd, bus, 0x51U, 0x80U, id, 7U) == 0 &&
 		    (memcmp(id, "UX33631", 7U) == 0 ||
 		     memcmp(id, "UX3361", 6U) == 0)) {
 			sel = 2; /* UX3361 */
-			if (bosa_select_page(fd, bus, 0x80U, 2000U) == 0 &&
+			if (bosa_select_page(fd, bus, 0x80U, 5000U) == 0 &&
 			    bosa_read(fd, bus, 0x51U, 0xfeU, &v, 1U) == 0)
 				mcu = ((v & 0xf0U) == 0xf0U) ? 1 : 0;
 		}
@@ -1182,7 +1190,7 @@ static bool probe_live_bosa_i2c(int bus, int *chip_sel_out, int *mcu_mode_out)
 
 	(void)bosa_select_page(fd, bus,
 			       (sel == 0 || sel == 2) ? 0x80U :
-			       (sel == 1) ? 0x02U : 0x00U, 2000U);
+			       (sel == 1) ? 0x02U : 0x00U, 5000U);
 	bosa_i2c_close(fd);
 	if (sel >= 0) {
 		if (chip_sel_out)
@@ -1477,17 +1485,15 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	}
 
 	/*
-	 * 3. Two-pass source routing: exact BOB_CHIP_SELECT (or live I2C 0x51
-	 *    chip probe when BOB_CHIP_SELECT is absent) first, then auto-detect.
+	 * 3. Two-pass source routing: exact BOB_CHIP_SELECT first, then
+	 *    flash-file auto-detect across mounted calibration partitions.
+	 *    Never poke I2C 0x51 before checking mounted calibration files so
+	 *    boards without BOB_CHIP_SELECT (e.g. SG350H GN28L97 ASCII LUTs)
+	 *    reach their chip programmer with untouched BOSA page state.
 	 */
 	int live_chip_sel = -1, live_mcu_mode = -1;
 	bool live_probed = false;
 	int eff_chip_sel = cfg.chip_sel;
-	if (eff_chip_sel < 0) {
-		live_probed = true;
-		if (probe_live_bosa_i2c(bus, &live_chip_sel, &live_mcu_mode))
-			eff_chip_sel = live_chip_sel;
-	}
 
 	bool want_epon = detect_want_epon_mode();
 	struct calib_target tgt;

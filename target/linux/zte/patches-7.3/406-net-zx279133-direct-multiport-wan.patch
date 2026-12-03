@@ -4479,10 +4479,10 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	rcu_read_lock();
 +	pon = READ_ONCE(eth->pon_ndev);
 +	if (pon)
-+		up = netif_running(pon) &&
-+		     (netif_carrier_ok(pon) || READ_ONCE(eth->pon_o5_active));
++		/* Keep PON primary while ADMIN UP (O1..O5) to protect ranging */
++		up = netif_running(pon);
 +	else
-+		up = READ_ONCE(eth->pon_o5_active);
++		up = true;
 +	rcu_read_unlock();
 +	return up;
 +}
@@ -4499,11 +4499,11 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +		/*
 +		 * Keep PON as the primary USCH/UOPC WAN port when any pure-L2
 +		 * PON optical bridge (D-13) is active, when no Ethernet L3 WAN
-+		 * is configured, or when PON is configured as an L3 WAN and is
-+		 * actually online (running with carrier or O5 ready).
++		 * is configured, or while PON is configured as an L3 WAN and
++		 * ADMIN UP (protecting O1..O4 ranging from Ethernet preemption).
 +		 *
-+		 * Do not let an offline/unplugged PON port pin the global WAN
-+		 * port over a link-up Ethernet WAN.
++		 * Yield global WAN to Ethernet only when PON is not in wan_mask
++		 * or explicitly ADMIN DOWN (Ethernet WAN egress uses SSCH).
 +		 */
 +		if (READ_ONCE(eth->l2br_active_count) > 0 ||
 +		    !(wan_mask & ~BIT(pon_port)) ||

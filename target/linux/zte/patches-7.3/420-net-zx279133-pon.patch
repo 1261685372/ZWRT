@@ -8537,8 +8537,8 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +			*gemport = 0;
 +			return ZX279133_FLOW_PORT_NONE;
 +		}
-+		if (role == ZX279133_FLOW_PORT_WAN && hw_port != active_wan &&
-+		    pon_tcont)
++		/* All direct Ethernet WAN ports egress via SSCH (8 queues) */
++		if (role == ZX279133_FLOW_PORT_WAN && pon_tcont)
 +			*pon_tcont = ZX279133_PON_TCONT_SSCH_WAN;
  		return role;
  	}

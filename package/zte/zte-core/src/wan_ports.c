@@ -197,20 +197,87 @@ static bool is_pon_port_name(const char *ifname)
 		path_exists_rel("/proc/device-tree/soc/pon"));
 }
 
+static bool is_dev_bridge_member(const char *dev,
+				 const struct str_set *uci_br_ports)
+{
+	char brport_p[256];
+
+	if (!dev || !*dev)
+		return false;
+	snprintf(brport_p, sizeof(brport_p), "/sys/class/net/%s/brport", dev);
+	if (path_exists_rel(brport_p))
+		return true;
+	return uci_br_ports && set_contains(uci_br_ports, dev);
+}
+
+static void add_bridge_port_words(const char *val, struct str_set *br_ports)
+{
+	char pbuf[256], *save = NULL;
+
+	if (!val || !*val)
+		return;
+	snprintf(pbuf, sizeof(pbuf), "%s", val);
+	for (char *tok = strtok_r(pbuf, " \t,\r\n", &save);
+	     tok != NULL;
+	     tok = strtok_r(NULL, " \t,\r\n", &save)) {
+		char tbase[32], *col;
+
+		snprintf(tbase, sizeof(tbase), "%s", tok);
+		col = strchr(tbase, ':');
+		if (col)
+			*col = '\0';
+		strip_vlan_or_link(tbase, tbase, sizeof(tbase));
+		if (tbase[0] && !is_pon_port_name(tbase))
+			set_add(br_ports, tbase);
+	}
+}
+
+static void collect_uci_bridge_ports(const struct zc_uci_doc *net_doc,
+				     struct str_set *br_ports)
+{
+	if (!net_doc)
+		return;
+	for (const struct zc_uci_sec *s = net_doc->secs; s; s = s->next) {
+		if (!s->type)
+			continue;
+		if (strcmp(s->type, "device") == 0) {
+			const char *nm = zc_uci_get(s, "name", s->name);
+			const char *dtype = zc_uci_get(s, "type", "");
+			bool is_br = strcmp(dtype, "bridge") == 0 ||
+				     (nm && strncmp(nm, "br-", 3) == 0);
+
+			if (!is_br)
+				continue;
+			for (const struct zc_uci_opt *o = s->opts; o; o = o->next) {
+				if (!strcmp(o->key, "ports") ||
+				    !strcmp(o->key, "ifname"))
+					add_bridge_port_words(o->val, br_ports);
+			}
+		} else if (strcmp(s->type, "interface") == 0 &&
+			   strcmp(zc_uci_get(s, "type", ""), "bridge") == 0) {
+			for (const struct zc_uci_opt *o = s->opts; o; o = o->next) {
+				if (!strcmp(o->key, "ifname") ||
+				    !strcmp(o->key, "device"))
+					add_bridge_port_words(o->val, br_ports);
+			}
+		}
+	}
+}
+
 static void resolve_phys_ports_recursive(const char *dev, bool is_dsa,
 					 bool via_bridge, int depth,
+					 const struct str_set *uci_br_ports,
 					 struct str_set *out)
 {
-	char base[32], net_p[256], br_p[256], brport_p[256], rel[384];
+	char base[32], net_p[256], br_p[256], rel[384];
 	bool is_br, is_brport;
 
 	if (!dev || !*dev || depth > 6)
 		return;
 
 	snprintf(br_p, sizeof(br_p), "/sys/class/net/%s/bridge", dev);
-	snprintf(brport_p, sizeof(brport_p), "/sys/class/net/%s/brport", dev);
 	is_br = path_exists_rel(br_p);
-	is_brport = path_exists_rel(brport_p);
+	is_brport = is_dev_bridge_member(dev, uci_br_ports);
 
 	if (via_bridge || is_brport) {
 		/*
@@ -239,7 +306,9 @@ static void resolve_phys_ports_recursive(const char *dev, bool is_dsa,
 			set_add(out, base);
 			return;
 		}
-		if (strcmp(base, dev) != 0 && is_eligible_wan_port(base, is_dsa)) {
+		if (strcmp(base, dev) != 0 &&
+		    !is_dev_bridge_member(base, uci_br_ports) &&
+		    is_eligible_wan_port(base, is_dsa)) {
 			set_add(out, base);
 			return;
 		}
@@ -254,16 +323,19 @@ static void resolve_phys_ports_recursive(const char *dev, bool is_dsa,
 			if (strncmp(de->d_name, "lower_", 6) == 0 && de->d_name[6])
 				resolve_phys_ports_recursive(
 					de->d_name + 6, is_dsa,
-					via_bridge || is_br, depth + 1, out);
+					via_bridge || is_br, depth + 1,
+					uci_br_ports, out);
 		}
 		closedir(dir);
 	}
 
 	if (!via_bridge && !is_br && !is_brport) {
 		strip_vlan_or_link(dev, base, sizeof(base));
-		if (strcmp(base, dev) != 0)
+		if (strcmp(base, dev) != 0 &&
+		    !is_dev_bridge_member(base, uci_br_ports))
 			resolve_phys_ports_recursive(base, is_dsa, false,
-						     depth + 1, out);
+						     depth + 1, uci_br_ports,
+						     out);
 	}
 }
 
@@ -444,6 +516,7 @@ void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
 	struct zc_uci_doc fw_doc, net_doc = { .secs = NULL };
 	struct str_set wan_nets = { .count = 0 };
 	struct str_set cand_devs = { .count = 0 };
+	struct str_set uci_br_ports = { .count = 0 };
 	struct str_set phys_ports = { .count = 0 };
 	bool is_dsa = detect_dsa_topology();
 	bool have_net_doc = false;
@@ -477,12 +550,14 @@ void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
 
 	if (zc_uci_load("/etc/config/network", &net_doc) == 0) {
 		have_net_doc = true;
+		collect_uci_bridge_ports(&net_doc, &uci_br_ports);
 		for (size_t i = 0; i < wan_nets.count; i++)
 			collect_uci_network_devs(&net_doc, wan_nets.items[i], &cand_devs);
 	}
 
 	for (size_t i = 0; i < cand_devs.count; i++)
-		resolve_phys_ports_recursive(cand_devs.items[i], is_dsa, false, 0, &phys_ports);
+		resolve_phys_ports_recursive(cand_devs.items[i], is_dsa, false, 0,
+					     &uci_br_ports, &phys_ports);
 
 	/*
 	 * Early-boot L3 PON ONU fallback: if an enabled UCI WAN exists
@@ -572,6 +647,34 @@ int zx279133_wan_ports_main(int argc, char **argv)
 			return 1;
 		}
 		rc = zc_npu_ctl_ioctl(fd, ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS, &req);
+		if (rc == -EBUSY && req.count > 0) {
+			struct zte_npu_wan_ports_req retry_req;
+			uint32_t kept = 0;
+
+			memset(&retry_req, 0, sizeof(retry_req));
+			retry_req.version = ZTE_NPU_CTL_VERSION;
+			retry_req.op = ZTE_NPU_WAN_OP_SYNC;
+			for (uint32_t i = 0; i < req.count && i < ZTE_NPU_WAN_MAX_PORTS; i++) {
+				if (!is_pon_port_name(req.ifnames[i]) &&
+				    is_dev_bridge_member(req.ifnames[i], NULL)) {
+					openlog("zx279133-wan-ports", LOG_PID, LOG_DAEMON);
+					syslog(LOG_WARNING,
+					       "skipping busy bridge member port %s",
+					       req.ifnames[i]);
+					closelog();
+					continue;
+				}
+				snprintf(retry_req.ifnames[kept],
+					 sizeof(retry_req.ifnames[0]),
+					 "%.15s", req.ifnames[i]);
+				kept++;
+			}
+			if (kept < req.count) {
+				retry_req.count = kept;
+				req = retry_req;
+				rc = zc_npu_ctl_ioctl(fd, ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS, &req);
+			}
+		}
 		zc_npu_ctl_close(fd);
 	}
 	if (rc < 0) {
