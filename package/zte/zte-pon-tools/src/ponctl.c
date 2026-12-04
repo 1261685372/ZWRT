@@ -1171,7 +1171,7 @@ static void notify_pond_reload(const char *sock_path)
 
 static int apply_pon_netdev_mac(const struct zte_factory_info *fac,
 				const struct zte_uci_cfg *ucfg,
-				bool quiet_missing);
+				bool quiet_missing, bool *changed_out);
 
 static int cmd_apply(const char *dev_path, const char *pon_cfg_path,
 		     const char *sock_path, bool force_reinit,
@@ -1180,6 +1180,7 @@ static int cmd_apply(const char *dev_path, const char *pon_cfg_path,
 	struct zte_factory_info fac;
 	struct zte_uci_cfg ucfg;
 	struct zte_pon_config kcfg;
+	bool mac_changed = false;
 	int rc;
 
 	(void)zte_load_factory_info(&fac, false);
@@ -1196,12 +1197,25 @@ static int cmd_apply(const char *dev_path, const char *pon_cfg_path,
 	}
 
 	/* Apply custom PON MAC (or restore factory MAC if cleared) before link init */
-	(void)apply_pon_netdev_mac(&fac, &ucfg, true);
+	(void)apply_pon_netdev_mac(&fac, &ucfg, true, &mac_changed);
 
 	kcfg.pon_mode = override_mode ? zte_mode_from_str(override_mode) : ucfg.pon_mode;
 	kcfg.flags = ZTE_PON_CFG_F_SET_MODE | ZTE_PON_CFG_F_SET_TUNING;
 	if (force_reinit)
 		kcfg.flags |= ZTE_PON_CFG_F_FORCE_REINIT;
+	if (mac_changed && !(kcfg.flags & ZTE_PON_CFG_F_FORCE_REINIT) &&
+	    zte_mode_is_epon(kcfg.pon_mode)) {
+		struct zte_pon_info cur_info;
+		int info_fd = open_pon_rdonly(dev_path, &cur_info);
+
+		if (info_fd >= 0) {
+			close(info_fd);
+			if (zte_mode_is_epon(cur_info.pon_mode) &&
+			    cur_info.initialized && !cur_info.rx_los &&
+			    cur_info.onu_state >= 5U)
+				kcfg.flags |= ZTE_PON_CFG_F_REREGISTER;
+		}
+	}
 	kcfg.omci_tx_mode = ucfg.omci_tx_mode;
 	kcfg.omci_ik_mode = ucfg.omci_ik_mode;
 
@@ -1537,13 +1551,15 @@ static int set_iface_mac(int sock, const char *ifname, const uint8_t mac[6],
 
 static int apply_pon_netdev_mac(const struct zte_factory_info *fac,
 				const struct zte_uci_cfg *ucfg,
-				bool quiet_missing)
+				bool quiet_missing, bool *changed_out)
 {
 	uint8_t mac[6];
 	char pon_name[32];
 	bool has_mac = false, chg = false;
 	int sock, ret;
 
+	if (changed_out)
+		*changed_out = false;
 	if (ucfg && ucfg->pon_mac_set) {
 		memcpy(mac, ucfg->pon_mac_bytes, 6U);
 		has_mac = true;
@@ -1580,6 +1596,8 @@ static int apply_pon_netdev_mac(const struct zte_factory_info *fac,
 		fprintf(stderr, "zte-ponctl: set %s MAC failed: %s\n",
 			pon_name, strerror(-ret));
 	}
+	if (ret == 0 && changed_out)
+		*changed_out = chg;
 	return ret;
 }
 
@@ -1595,7 +1613,7 @@ static bool mac_in_list(const uint8_t cand[6], const uint8_t list[][6],
 	return false;
 }
 
-static int cmd_apply_mac(const char *pon_cfg_path, bool refresh)
+static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 {
 	static const char * const lan_drvs[] = {
 		"zx279133-eth", "zx279133-sg351-ge"
@@ -1604,11 +1622,16 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh)
 	struct zte_uci_cfg ucfg;
 	uint8_t base[6] = { 0 }, mac[6];
 	uint8_t used_macs[32][6];
+	uint8_t lan_custom_mac[16][6];
+	bool lan_has_custom[16] = { 0 };
+	uint8_t extra_custom_mac[8][6];
+	bool extra_has_custom[8] = { 0 };
 	size_t used_cnt = 0;
 	bool has_base;
 	char pon_name[32] = { 0 };
 	char lan_names[16][32];
 	char extra_names[8][32];
+	const char *net_cfg = zte_get_net_cfg_path();
 	uint32_t spare_off;
 	int ret, sock, idx, max_lan_idx = 0, extra_cnt = 0, applied = 0, errors = 0;
 	DIR *net_dir;
@@ -1644,7 +1667,8 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh)
 
 	if (find_pon_netdev_name(pon_name, sizeof(pon_name))) {
 		bool chg = false;
-		bool custom_pon = ucfg.pon_mac_set;
+		bool custom_pon = (!boot_only && ucfg.pon_mac_set) ||
+				  (!has_base && ucfg.pon_mac_set);
 
 		if (custom_pon)
 			memcpy(mac, ucfg.pon_mac_bytes, 6U);
@@ -1652,6 +1676,10 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh)
 			mac_add_offset(base, 0, mac);
 		if (used_cnt < sizeof(used_macs) / sizeof(used_macs[0]))
 			memcpy(used_macs[used_cnt++], mac, 6U);
+		if (ucfg.pon_mac_set &&
+		    !mac_in_list(ucfg.pon_mac_bytes, used_macs, used_cnt) &&
+		    used_cnt < sizeof(used_macs) / sizeof(used_macs[0]))
+			memcpy(used_macs[used_cnt++], ucfg.pon_mac_bytes, 6U);
 		ret = set_iface_mac(sock, pon_name, mac, &chg);
 		if (ret == 0) {
 			printf(" %s=%02x:%02x:%02x:%02x:%02x:%02x%s",
@@ -1712,6 +1740,29 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh)
 		}
 	}
 
+	if (!boot_only) {
+		for (idx = 1; idx < 16; idx++) {
+			if (!lan_names[idx][0])
+				continue;
+			if (zte_uci_read_netdev_mac(net_cfg, lan_names[idx],
+						    lan_custom_mac[idx], NULL)) {
+				lan_has_custom[idx] = true;
+				if (!mac_in_list(lan_custom_mac[idx], used_macs, used_cnt) &&
+				    used_cnt < sizeof(used_macs) / sizeof(used_macs[0]))
+					memcpy(used_macs[used_cnt++], lan_custom_mac[idx], 6U);
+			}
+		}
+		for (idx = 0; idx < extra_cnt; idx++) {
+			if (zte_uci_read_netdev_mac(net_cfg, extra_names[idx],
+						    extra_custom_mac[idx], NULL)) {
+				extra_has_custom[idx] = true;
+				if (!mac_in_list(extra_custom_mac[idx], used_macs, used_cnt) &&
+				    used_cnt < sizeof(used_macs) / sizeof(used_macs[0]))
+					memcpy(used_macs[used_cnt++], extra_custom_mac[idx], 6U);
+			}
+		}
+	}
+
 	spare_off = (uint32_t)(max_lan_idx + extra_cnt + 1);
 	if (spare_off <= 8U)
 		spare_off = 9U;
@@ -1721,16 +1772,21 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh)
 
 		if (!lan_names[idx][0])
 			continue;
-		mac_add_offset(base, (uint32_t)idx, mac);
-		while (mac_in_list(mac, used_macs, used_cnt))
-			mac_add_offset(base, spare_off++, mac);
-		if (used_cnt < sizeof(used_macs) / sizeof(used_macs[0]))
-			memcpy(used_macs[used_cnt++], mac, 6U);
+		if (lan_has_custom[idx]) {
+			memcpy(mac, lan_custom_mac[idx], 6U);
+		} else {
+			mac_add_offset(base, (uint32_t)idx, mac);
+			while (mac_in_list(mac, used_macs, used_cnt))
+				mac_add_offset(base, spare_off++, mac);
+			if (used_cnt < sizeof(used_macs) / sizeof(used_macs[0]))
+				memcpy(used_macs[used_cnt++], mac, 6U);
+		}
 		ret = set_iface_mac(sock, lan_names[idx], mac, &chg);
 		if (ret == 0) {
-			printf(" %s=%02x:%02x:%02x:%02x:%02x:%02x",
+			printf(" %s=%02x:%02x:%02x:%02x:%02x:%02x%s",
 			       lan_names[idx], mac[0], mac[1], mac[2],
-			       mac[3], mac[4], mac[5]);
+			       mac[3], mac[4], mac[5],
+			       lan_has_custom[idx] ? "(custom)" : "");
 			applied++;
 		} else {
 			fprintf(stderr, "\nzte-ponctl: set %s MAC failed: %s\n",
@@ -1743,16 +1799,21 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh)
 		bool chg = false;
 		uint32_t off = (uint32_t)(max_lan_idx + 1 + idx);
 
-		mac_add_offset(base, off, mac);
-		while (mac_in_list(mac, used_macs, used_cnt))
-			mac_add_offset(base, spare_off++, mac);
-		if (used_cnt < sizeof(used_macs) / sizeof(used_macs[0]))
-			memcpy(used_macs[used_cnt++], mac, 6U);
+		if (extra_has_custom[idx]) {
+			memcpy(mac, extra_custom_mac[idx], 6U);
+		} else {
+			mac_add_offset(base, off, mac);
+			while (mac_in_list(mac, used_macs, used_cnt))
+				mac_add_offset(base, spare_off++, mac);
+			if (used_cnt < sizeof(used_macs) / sizeof(used_macs[0]))
+				memcpy(used_macs[used_cnt++], mac, 6U);
+		}
 		ret = set_iface_mac(sock, extra_names[idx], mac, &chg);
 		if (ret == 0) {
-			printf(" %s=%02x:%02x:%02x:%02x:%02x:%02x",
+			printf(" %s=%02x:%02x:%02x:%02x:%02x:%02x%s",
 			       extra_names[idx], mac[0], mac[1], mac[2],
-			       mac[3], mac[4], mac[5]);
+			       mac[3], mac[4], mac[5],
+			       extra_has_custom[idx] ? "(custom)" : "");
 			applied++;
 		} else {
 			fprintf(stderr, "\nzte-ponctl: set %s MAC failed: %s\n",
@@ -1807,6 +1868,219 @@ static int run_uci_cmd(char *const argv[])
 	return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
 }
 
+static int run_uci_capture(char *const argv[], struct zte_strbuf *out)
+{
+	int pfd[2];
+	pid_t pid;
+	char buf[1024];
+	ssize_t n;
+	int st = 0;
+
+	if (pipe(pfd) < 0)
+		return -1;
+	pid = fork();
+	if (pid < 0) {
+		close(pfd[0]);
+		close(pfd[1]);
+		return -1;
+	}
+	if (pid == 0) {
+		int nullfd = open("/dev/null", O_WRONLY);
+
+		close(pfd[0]);
+		(void)dup2(pfd[1], STDOUT_FILENO);
+		close(pfd[1]);
+		if (nullfd >= 0) {
+			(void)dup2(nullfd, STDERR_FILENO);
+			close(nullfd);
+		}
+		execvp("uci", argv);
+		_exit(127);
+	}
+	close(pfd[1]);
+	while ((n = read(pfd[0], buf, sizeof(buf) - 1U)) > 0) {
+		buf[n] = '\0';
+		sb_puts(out, buf);
+	}
+	close(pfd[0]);
+	if (waitpid(pid, &st, 0) < 0)
+		return -1;
+	return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
+}
+
+static void strip_uci_quotes(const char *in, char *out, size_t out_sz)
+{
+	size_t len;
+
+	if (!out || !out_sz)
+		return;
+	out[0] = '\0';
+	if (!in)
+		return;
+	len = strlen(in);
+	if (len >= 2U && ((in[0] == '\'' && in[len - 1U] == '\'') ||
+			  (in[0] == '"' && in[len - 1U] == '"'))) {
+		in++;
+		len -= 2U;
+	}
+	if (len >= out_sz)
+		len = out_sz - 1U;
+	memcpy(out, in, len);
+	out[len] = '\0';
+}
+
+static void persist_uci_netdev_mac(const char *ifname, const char *norm_mac)
+{
+	struct zte_strbuf dump;
+	char *show_argv[] = { "uci", "-q", "show", "network", NULL };
+	char dev_secs[8][64], if_secs[8][64];
+	size_t ndev = 0, nif = 0, i;
+	char cur_sec[64] = { 0 }, cur_type[32] = { 0 };
+	char cur_name[64] = { 0 }, cur_dev[64] = { 0 };
+	char expr[160];
+
+	sb_init(&dump, 2048);
+	if (run_uci_capture(show_argv, &dump) == 0 && dump.buf) {
+		char *p = dump.buf;
+
+		while (*p) {
+			char *nl = strchr(p, '\n');
+			char *eq;
+
+			if (nl)
+				*nl = '\0';
+			if (strncmp(p, "network.", 8U) == 0 &&
+			    (eq = strchr(p + 8U, '=')) != NULL) {
+				char lhs[96], rhs[128];
+				size_t lsz = (size_t)(eq - (p + 8U));
+				char *dot;
+
+				if (lsz >= sizeof(lhs))
+					lsz = sizeof(lhs) - 1U;
+				memcpy(lhs, p + 8U, lsz);
+				lhs[lsz] = '\0';
+				strip_uci_quotes(eq + 1, rhs, sizeof(rhs));
+				dot = strchr(lhs, '.');
+				if (!dot) {
+					if (!strcmp(cur_type, "device") &&
+					    !strcmp(cur_name, ifname) && ndev < 8U)
+						snprintf(dev_secs[ndev++], sizeof(dev_secs[0]), "%s", cur_sec);
+					else if (!strcmp(cur_type, "interface") &&
+						 !strcmp(cur_dev, ifname) && nif < 8U)
+						snprintf(if_secs[nif++], sizeof(if_secs[0]), "%s", cur_sec);
+					snprintf(cur_sec, sizeof(cur_sec), "%s", lhs);
+					snprintf(cur_type, sizeof(cur_type), "%s", rhs);
+					cur_name[0] = '\0';
+					cur_dev[0] = '\0';
+				} else if (cur_sec[0] != '\0') {
+					const char *opt = dot + 1;
+
+					*dot = '\0';
+					if (!strcmp(lhs, cur_sec)) {
+						if (!strcmp(opt, "name"))
+							snprintf(cur_name, sizeof(cur_name), "%s", rhs);
+						else if (!strcmp(opt, "device") ||
+							 (!strcmp(opt, "ifname") && !cur_dev[0])) {
+							size_t ti = 0;
+
+							while (rhs[ti] && !isspace((unsigned char)rhs[ti]) &&
+							       ti + 1U < sizeof(cur_dev)) {
+								cur_dev[ti] = rhs[ti];
+								ti++;
+							}
+							cur_dev[ti] = '\0';
+						}
+					}
+				}
+			}
+			if (!nl)
+				break;
+			p = nl + 1;
+		}
+		if (!strcmp(cur_type, "device") && !strcmp(cur_name, ifname) && ndev < 8U)
+			snprintf(dev_secs[ndev++], sizeof(dev_secs[0]), "%s", cur_sec);
+		else if (!strcmp(cur_type, "interface") && !strcmp(cur_dev, ifname) && nif < 8U)
+			snprintf(if_secs[nif++], sizeof(if_secs[0]), "%s", cur_sec);
+	}
+	sb_free(&dump);
+
+	if (norm_mac && *norm_mac) {
+		if (ndev > 0U) {
+			for (i = 0; i + 1U < ndev; i++) {
+				char *del_argv[] = { "uci", "-q", "delete", expr, NULL };
+
+				snprintf(expr, sizeof(expr), "network.%s.macaddr", dev_secs[i]);
+				(void)run_uci_cmd(del_argv);
+			}
+			{
+				char *set_argv[] = { "uci", "-q", "set", expr, NULL };
+
+				snprintf(expr, sizeof(expr), "network.%s.macaddr=%s",
+					 dev_secs[ndev - 1U], norm_mac);
+				(void)run_uci_cmd(set_argv);
+			}
+		} else {
+			char *add_argv[] = { "uci", "-q", "add", "network", "device", NULL };
+			char *set_argv[] = { "uci", "-q", "set", expr, NULL };
+
+			if (run_uci_cmd(add_argv) == 0) {
+				snprintf(expr, sizeof(expr), "network.@device[-1].name=%s", ifname);
+				(void)run_uci_cmd(set_argv);
+				snprintf(expr, sizeof(expr), "network.@device[-1].macaddr=%s", norm_mac);
+				(void)run_uci_cmd(set_argv);
+			}
+		}
+	} else {
+		for (i = 0; i < ndev; i++) {
+			char *del_argv[] = { "uci", "-q", "delete", expr, NULL };
+
+			snprintf(expr, sizeof(expr), "network.%s.macaddr", dev_secs[i]);
+			(void)run_uci_cmd(del_argv);
+		}
+	}
+
+	for (i = 0; i < nif; i++) {
+		char *del_argv[] = { "uci", "-q", "delete", expr, NULL };
+
+		snprintf(expr, sizeof(expr), "network.%s.macaddr", if_secs[i]);
+		(void)run_uci_cmd(del_argv);
+	}
+
+	{
+		char *del_pon1[] = { "uci", "-q", "delete", "pon.main.macaddr", NULL };
+		char *del_pon2[] = { "uci", "-q", "delete", "pon.main.pon_mac", NULL };
+		char *c_net[] = { "uci", "-q", "commit", "network", NULL };
+		char *c_pon[] = { "uci", "-q", "commit", "pon", NULL };
+
+		(void)run_uci_cmd(del_pon1);
+		(void)run_uci_cmd(del_pon2);
+		(void)run_uci_cmd(c_net);
+		(void)run_uci_cmd(c_pon);
+	}
+}
+
+static void run_ubus_net_reload(void)
+{
+	char *argv[] = { "ubus", "call", "network", "reload", NULL };
+	pid_t pid = fork();
+	int st = 0;
+
+	if (pid < 0)
+		return;
+	if (pid == 0) {
+		int nullfd = open("/dev/null", O_WRONLY);
+
+		if (nullfd >= 0) {
+			(void)dup2(nullfd, STDOUT_FILENO);
+			(void)dup2(nullfd, STDERR_FILENO);
+			close(nullfd);
+		}
+		execvp("ubus", argv);
+		_exit(127);
+	}
+	(void)waitpid(pid, &st, 0);
+}
+
 static void persist_uci_pon_opt(const char *uci_key, const char *val)
 {
 	char expr[160];
@@ -1837,18 +2111,20 @@ static int cmd_cred_update(const char *dev_path, const char *pon_cfg_path,
 	    !strcmp(field, "macaddr")) {
 		char pon_name[32], sys_path[64], cur_mac[32] = { 0 };
 		uint8_t mac[6];
-		char norm_mac[24] = { 0 };
+		char norm_upper[24] = { 0 }, norm_lower[24] = { 0 };
+		bool mac_changed = false;
 
 		(void)zte_load_factory_info(&fac, false);
 		(void)zte_load_uci_cfg(pon_cfg_path, "/etc/config/zte-pon",
 				       &fac, &ucfg);
+		if (!find_pon_netdev_name(pon_name, sizeof(pon_name)))
+			snprintf(pon_name, sizeof(pon_name), "%s",
+				 ucfg.netdev[0] ? ucfg.netdev : "pon");
 		if (!new_val) {
-			if (find_pon_netdev_name(pon_name, sizeof(pon_name))) {
-				snprintf(sys_path, sizeof(sys_path),
-					 "/sys/class/net/%s/address", pon_name);
-				(void)read_first_line(sys_path, cur_mac,
-						      sizeof(cur_mac));
-			}
+			snprintf(sys_path, sizeof(sys_path),
+				 "/sys/class/net/%s/address", pon_name);
+			(void)read_first_line(sys_path, cur_mac,
+					      sizeof(cur_mac));
 			printf("%s\n",
 			       cur_mac[0] ? cur_mac :
 			       (ucfg.pon_mac_set ? ucfg.pon_mac :
@@ -1859,7 +2135,7 @@ static int cmd_cred_update(const char *dev_path, const char *pon_cfg_path,
 		}
 		if (!new_val[0] || !strcasecmp(new_val, "factory") ||
 		    !strcasecmp(new_val, "default") || !strcasecmp(new_val, "auto")) {
-			persist_uci_pon_opt("macaddr", "");
+			persist_uci_netdev_mac(pon_name, "");
 			ucfg.pon_mac_set = false;
 			ucfg.pon_mac[0] = '\0';
 		} else {
@@ -1871,17 +2147,37 @@ static int cmd_cred_update(const char *dev_path, const char *pon_cfg_path,
 				zte_secure_zero(&ucfg, sizeof(ucfg));
 				return 1;
 			}
-			snprintf(norm_mac, sizeof(norm_mac),
+			snprintf(norm_upper, sizeof(norm_upper),
+				 "%02X:%02X:%02X:%02X:%02X:%02X",
+				 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+			snprintf(norm_lower, sizeof(norm_lower),
 				 "%02x:%02x:%02x:%02x:%02x:%02x",
 				 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-			persist_uci_pon_opt("macaddr", norm_mac);
+			persist_uci_netdev_mac(pon_name, norm_upper);
 			memcpy(ucfg.pon_mac_bytes, mac, 6U);
-			snprintf(ucfg.pon_mac, sizeof(ucfg.pon_mac), "%s", norm_mac);
+			snprintf(ucfg.pon_mac, sizeof(ucfg.pon_mac), "%s", norm_lower);
 			ucfg.pon_mac_set = true;
 		}
-		rc = apply_pon_netdev_mac(&fac, &ucfg, false);
-		if (rc == 0)
+		rc = apply_pon_netdev_mac(&fac, &ucfg, false, &mac_changed);
+		if (rc == 0) {
+			run_ubus_net_reload();
+			if (mac_changed) {
+				fd = open_pon_rdonly(dev_path, &info);
+				if (fd >= 0) {
+					close(fd);
+					if (zte_mode_is_epon(info.pon_mode) &&
+					    info.initialized && !info.rx_los &&
+					    info.onu_state >= 5U) {
+						struct zte_pon_config rcfg = {
+							.flags = ZTE_PON_CFG_F_REREGISTER,
+						};
+
+						(void)send_kernel_cfg(dev_path, &rcfg);
+					}
+				}
+			}
 			notify_pond_reload(sock_path);
+		}
 		zte_secure_zero(&fac, sizeof(fac));
 		zte_secure_zero(&ucfg, sizeof(ucfg));
 		return rc == 0 ? 0 : 1;
@@ -2839,7 +3135,7 @@ static void print_usage(void)
 		"  diag-snap [out.bin]      Dump opaque binary hardware diagnostic snapshot\n"
 		"  ddm | i2c                Read Semtech GN28L96/GN28L97 optical DDM telemetry\n"
 		"  factory [--refresh]      Read parameter tags TAGH0201 factory identity\n"
-		"  apply-mac [--refresh]    Apply PON MAC (+0), lan1..lanN (+1..+N), extra GE (+N+1), br-lan LA\n"
+		"  apply-mac [--boot] [--refresh]  Apply PON MAC (+0), lan1..lanN (+1..+N), extra GE (+N+1), br-lan LA\n"
 		"  calibrate | recalibrate  Program GN28L96/GN28L97 BOSA LUTs\n"
 		"  calibrate-bin [--force] <blob> [bus]  Program 1028B/1024B binary BOSA image\n"
 		"  datapath | gemport       Show active OMCI T-CONT/GEM/VLAN flows\n"
@@ -2863,6 +3159,7 @@ int main(int argc, char **argv)
 	bool json_flag = false;
 	bool reinit_flag = false;
 	bool refresh_flag = false;
+	bool boot_flag = false;
 	int i, pos = 0;
 
 	for (i = 1; i < argc; i++) {
@@ -2872,6 +3169,8 @@ int main(int argc, char **argv)
 			reinit_flag = true;
 		} else if (!strcmp(argv[i], "--refresh")) {
 			refresh_flag = true;
+		} else if (!strcmp(argv[i], "--boot")) {
+			boot_flag = true;
 		} else if (!strcmp(argv[i], "--raw")) {
 			/* Binary raw output is default for diag-snap */
 		} else if ((!strcmp(argv[i], "-d") || !strcmp(argv[i], "--dev")) && i + 1 < argc) {
@@ -2939,7 +3238,7 @@ int main(int argc, char **argv)
 	if (!strcmp(sub, "factory"))
 		return cmd_factory(refresh_flag);
 	if (!strcmp(sub, "apply-mac") || !strcmp(sub, "apply_mac"))
-		return cmd_apply_mac(pon_cfg_path, refresh_flag);
+		return cmd_apply_mac(pon_cfg_path, refresh_flag, boot_flag);
 	if (!strcmp(sub, "calibrate"))
 		return run_calib_script(reinit_flag);
 	if (!strcmp(sub, "recalibrate"))

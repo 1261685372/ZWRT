@@ -286,8 +286,62 @@ sync_factory_defaults() {
 	fi
 }
 
+migrate_legacy_pon_mac() {
+	local pon_dev="$1" raw_mac="" hex="" norm_mac="" sec pon_sec="" pon_cur="" new_sec changed=0
+
+	raw_mac="$(uci -q get pon.main.macaddr 2>/dev/null || uci -q get pon.main.pon_mac 2>/dev/null || true)"
+	[ -n "$raw_mac" ] || return 1
+
+	raw_mac="$(printf '%s' "$raw_mac" | tr -d ' \t\r\n')"
+	case "$raw_mac" in
+		??:??:??:??:??:??) norm_mac="$(printf '%s' "$raw_mac" | tr 'a-f' 'A-F')" ;;
+		??-??-??-??-??-??) norm_mac="$(printf '%s' "$raw_mac" | tr '-' ':' | tr 'a-f' 'A-F')" ;;
+		????????????)
+			case "$raw_mac" in *[!0-9a-fA-F]*) norm_mac="" ;;
+			*)
+				hex="$(printf '%s' "$raw_mac" | tr 'a-f' 'A-F')"
+				norm_mac="${hex%??????????}:$(printf '%s' "$hex" | cut -c3-4):$(printf '%s' "$hex" | cut -c5-6):$(printf '%s' "$hex" | cut -c7-8):$(printf '%s' "$hex" | cut -c9-10):${hex#??????????}"
+				;;
+			esac
+			;;
+	esac
+
+	if [ -f /etc/config/network ] && [ -n "$norm_mac" ]; then
+		case "$norm_mac" in
+			00:00:00:00:00:00) ;;
+			?[02468ACE]:??:??:??:??:??)
+				for sec in $(uci -q show network | sed -n 's/^\(network\.[^.=]*\)=device$/\1/p'); do
+					if [ "$(uci -q get "$sec.name")" = "$pon_dev" ]; then
+						pon_sec="$sec"
+						pon_cur="$(uci -q get "$sec.macaddr" || true)"
+					fi
+				done
+				if [ -z "$pon_sec" ]; then
+					new_sec="$(uci -q add network device)"
+					if [ -n "$new_sec" ]; then
+						uci -q set "network.$new_sec.name=$pon_dev"
+						uci -q set "network.$new_sec.macaddr=$norm_mac"
+						uci -q commit network
+						changed=1
+					fi
+				elif [ -z "$pon_cur" ]; then
+					uci -q set "$pon_sec.macaddr=$norm_mac"
+					uci -q commit network
+					changed=1
+				fi
+				;;
+		esac
+	fi
+
+	uci -q delete pon.main.macaddr 2>/dev/null || true
+	uci -q delete pon.main.pon_mac 2>/dev/null || true
+	uci -q commit pon 2>/dev/null || true
+	[ "$changed" -eq 1 ]
+}
+
 apply_pon() {
 	local action="$1" force_reinit="$2" enabled auto_cal pon_dev=""
+	local old_mac="" new_mac="" net_migrated=0
 
 	has_pon_hardware || return 0
 	acquire_mgr_lock
@@ -300,6 +354,9 @@ apply_pon() {
 	enabled="$(uci -q get pon.main.enabled || echo 1)"
 	auto_cal="$(uci -q get pon.main.auto_calibrate || echo 1)"
 	pon_dev="$(find_pon_netdev 2>/dev/null || true)"
+	if [ -n "$pon_dev" ] && migrate_legacy_pon_mac "$pon_dev"; then
+		net_migrated=1
+	fi
 
 	if [ "$enabled" = "0" ]; then
 		[ -x /etc/init.d/zte-pond ] && /etc/init.d/zte-pond stop 2>/dev/null || true
@@ -310,6 +367,12 @@ apply_pon() {
 
 	wait_for_driver || fail "/dev/zte-pon is not available"
 	pon_dev="$(find_pon_netdev 2>/dev/null || true)"
+	if [ -n "$pon_dev" ] && migrate_legacy_pon_mac "$pon_dev"; then
+		net_migrated=1
+	fi
+	if [ -n "$pon_dev" ] && [ -r "/sys/class/net/$pon_dev/address" ]; then
+		old_mac="$(cat "/sys/class/net/$pon_dev/address" 2>/dev/null || true)"
+	fi
 	[ -n "$pon_dev" ] && ip link set dev "$pon_dev" up 2>/dev/null || true
 
 	if [ "$auto_cal" = "1" ] && [ -x /usr/sbin/zte-pon-calibrate ]; then
@@ -334,6 +397,14 @@ apply_pon() {
 		/usr/sbin/zte-ponctl apply --reinit
 	else
 		/usr/sbin/zte-ponctl apply
+	fi
+
+	if [ -n "$pon_dev" ] && [ -r "/sys/class/net/$pon_dev/address" ]; then
+		new_mac="$(cat "/sys/class/net/$pon_dev/address" 2>/dev/null || true)"
+	fi
+	if [ "$net_migrated" -eq 1 ] || \
+	   { [ -n "$old_mac" ] && [ -n "$new_mac" ] && [ "$old_mac" != "$new_mac" ]; }; then
+		ubus call network reload >/dev/null 2>&1 || true
 	fi
 
 	if [ -x /etc/init.d/zte-pond ]; then

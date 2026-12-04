@@ -296,6 +296,9 @@ struct zte_uci_cfg {
 	uint8_t ge_ports;
 };
 
+const char *zte_get_net_cfg_path(void);
+bool zte_uci_read_netdev_mac(const char *net_cfg_path, const char *ifname,
+			     uint8_t mac_out[6], bool *invalid_out);
 int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 		     const struct zte_factory_info *fac,
 		     struct zte_uci_cfg *out);
@@ -373,6 +376,14 @@ struct zte_pond_last_tx {
 	uint8_t result;
 };
 
+struct zte_cfg_file_stat {
+	bool valid;
+	dev_t dev;
+	ino_t ino;
+	time_t mtime_sec;
+	long mtime_nsec;
+};
+
 /* Daemon runtime context (~110 KB flat BSS/heap, zero dynamic fragmentation) */
 struct zte_pond_ctx {
 	struct zte_factory_info fac;
@@ -386,6 +397,14 @@ struct zte_pond_ctx {
 	int oam_fd;
 	int oam_ifindex;
 	uint64_t next_oam_open_ms;
+	uint64_t next_mac_poll_ms;
+	uint64_t next_epon_rereg_ms;
+	struct zte_cfg_file_stat pon_cfg_stat;
+	struct zte_cfg_file_stat net_cfg_stat;
+	bool prev_uci_mac_set;
+	uint8_t prev_uci_mac[6];
+	bool epon_reg_mac_valid;
+	uint8_t epon_reg_mac[6];
 	uint8_t local_mac[6];
 
 	uint32_t last_state_seq;

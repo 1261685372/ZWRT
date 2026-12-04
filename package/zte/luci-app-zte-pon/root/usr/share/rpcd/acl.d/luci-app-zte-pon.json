@@ -65,7 +65,8 @@
 		},
 		"write": {
 			"uci": [
-				"pon"
+				"pon",
+				"network"
 			],
 			"ubus": {
 				"file": [

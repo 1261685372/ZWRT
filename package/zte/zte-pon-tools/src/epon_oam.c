@@ -223,7 +223,7 @@ int zte_oam_open_socket(struct zte_pond_ctx *ctx)
 
 	memset(&ifr, 0, sizeof(ifr));
 	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ctx->cfg.netdev);
-	if (!ctx->cfg.pon_mac_set && ioctl(fd, SIOCGIFHWADDR, &ifr) == 0) {
+	if (ioctl(fd, SIOCGIFHWADDR, &ifr) == 0) {
 		uint8_t hw_mac[6];
 
 		memcpy(hw_mac, ifr.ifr_hwaddr.sa_data, 6U);

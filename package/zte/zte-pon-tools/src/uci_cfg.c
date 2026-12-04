@@ -1946,12 +1946,184 @@ static bool detect_pon_netdev(char *out, size_t out_sz)
 	return false;
 }
 
+const char *zte_get_net_cfg_path(void)
+{
+	const char *env = getenv("ZTE_PON_NET_CFG_PATH");
+
+	return (env && *env) ? env : "/etc/config/network";
+}
+
+static bool uci_val_is_true(const char *s)
+{
+	return s && (!strcmp(s, "1") || !strcasecmp(s, "true") ||
+		     !strcasecmp(s, "yes") || !strcasecmp(s, "on"));
+}
+
+static bool uci_val_is_false(const char *s)
+{
+	return s && (!strcmp(s, "0") || !strcasecmp(s, "false") ||
+		     !strcasecmp(s, "no") || !strcasecmp(s, "off"));
+}
+
+struct netdev_mac_scan {
+	bool dev_found;
+	bool dev_invalid;
+	uint8_t dev_mac[6];
+	bool iface_found;
+	bool iface_invalid;
+	uint8_t iface_mac[6];
+};
+
+static void flush_net_sec(const char *ifname, const char *sec_type,
+			  const char *dev_name, const char *if_dev,
+			  const char *if_ifname, const char *if_proto,
+			  const char *if_auto, const char *if_disabled,
+			  const char *mac_str, struct netdev_mac_scan *st)
+{
+	uint8_t parsed[6];
+
+	if (!sec_type[0])
+		return;
+
+	if (!strcmp(sec_type, "device")) {
+		if (!strcmp(dev_name, ifname)) {
+			if (!mac_str[0]) {
+				st->dev_found = false;
+				st->dev_invalid = false;
+			} else if (zte_parse_mac_str(mac_str, parsed)) {
+				memcpy(st->dev_mac, parsed, 6U);
+				st->dev_found = true;
+				st->dev_invalid = false;
+			} else {
+				st->dev_found = false;
+				st->dev_invalid = true;
+			}
+		}
+		return;
+	}
+
+	if (!strcmp(sec_type, "interface")) {
+		const char *eff_dev = if_dev[0] ? if_dev : if_ifname;
+		char first_tok[32] = { 0 };
+		size_t i = 0;
+
+		if (!if_proto[0] || !strcmp(if_proto, "none"))
+			return;
+		if (uci_val_is_true(if_disabled) || uci_val_is_false(if_auto))
+			return;
+		while (eff_dev[i] && !isspace((unsigned char)eff_dev[i]) &&
+		       i + 1U < sizeof(first_tok)) {
+			first_tok[i] = eff_dev[i];
+			i++;
+		}
+		first_tok[i] = '\0';
+		if (strcmp(first_tok, ifname) != 0 || !mac_str[0])
+			return;
+		if (zte_parse_mac_str(mac_str, parsed)) {
+			memcpy(st->iface_mac, parsed, 6U);
+			st->iface_found = true;
+			st->iface_invalid = false;
+		} else {
+			st->iface_invalid = true;
+		}
+	}
+}
+
+bool zte_uci_read_netdev_mac(const char *net_cfg_path, const char *ifname,
+			     uint8_t mac_out[6], bool *invalid_out)
+{
+	FILE *fp;
+	char line[512];
+	char sec_type[64] = { 0 };
+	char dev_name[64] = { 0 };
+	char if_dev[64] = { 0 };
+	char if_ifname[64] = { 0 };
+	char if_proto[32] = { 0 };
+	char if_auto[16] = { 0 };
+	char if_disabled[16] = { 0 };
+	char mac_str[64] = { 0 };
+	struct netdev_mac_scan st;
+
+	if (invalid_out)
+		*invalid_out = false;
+	if (!ifname || !*ifname || !mac_out)
+		return false;
+
+	fp = fopen((net_cfg_path && *net_cfg_path) ?
+		   net_cfg_path : zte_get_net_cfg_path(), "r");
+	if (!fp)
+		return false;
+
+	memset(&st, 0, sizeof(st));
+	while (fgets(line, sizeof(line), fp)) {
+		char *cur = line;
+		char kw[32], t1[64], t2[128];
+
+		parse_uci_token(&cur, kw, sizeof(kw));
+		if (!kw[0])
+			continue;
+		if (!strcmp(kw, "config")) {
+			flush_net_sec(ifname, sec_type, dev_name, if_dev,
+				      if_ifname, if_proto, if_auto,
+				      if_disabled, mac_str, &st);
+			parse_uci_token(&cur, sec_type, sizeof(sec_type));
+			dev_name[0] = '\0';
+			if_dev[0] = '\0';
+			if_ifname[0] = '\0';
+			if_proto[0] = '\0';
+			if_auto[0] = '\0';
+			if_disabled[0] = '\0';
+			mac_str[0] = '\0';
+		} else if (!strcmp(kw, "option")) {
+			parse_uci_token(&cur, t1, sizeof(t1));
+			parse_uci_token(&cur, t2, sizeof(t2));
+			if (!strcmp(t1, "name"))
+				snprintf(dev_name, sizeof(dev_name), "%.*s",
+					 (int)(sizeof(dev_name) - 1U), t2);
+			else if (!strcmp(t1, "device"))
+				snprintf(if_dev, sizeof(if_dev), "%.*s",
+					 (int)(sizeof(if_dev) - 1U), t2);
+			else if (!strcmp(t1, "ifname"))
+				snprintf(if_ifname, sizeof(if_ifname), "%.*s",
+					 (int)(sizeof(if_ifname) - 1U), t2);
+			else if (!strcmp(t1, "proto"))
+				snprintf(if_proto, sizeof(if_proto), "%.*s",
+					 (int)(sizeof(if_proto) - 1U), t2);
+			else if (!strcmp(t1, "auto"))
+				snprintf(if_auto, sizeof(if_auto), "%.*s",
+					 (int)(sizeof(if_auto) - 1U), t2);
+			else if (!strcmp(t1, "disabled"))
+				snprintf(if_disabled, sizeof(if_disabled), "%.*s",
+					 (int)(sizeof(if_disabled) - 1U), t2);
+			else if (!strcmp(t1, "macaddr"))
+				snprintf(mac_str, sizeof(mac_str), "%.*s",
+					 (int)(sizeof(mac_str) - 1U), t2);
+		}
+	}
+	flush_net_sec(ifname, sec_type, dev_name, if_dev, if_ifname,
+		      if_proto, if_auto, if_disabled, mac_str, &st);
+	fclose(fp);
+
+	if (st.dev_found) {
+		memcpy(mac_out, st.dev_mac, 6U);
+		return true;
+	}
+	if (st.iface_found) {
+		memcpy(mac_out, st.iface_mac, 6U);
+		return true;
+	}
+	if (invalid_out && (st.dev_invalid || st.iface_invalid))
+		*invalid_out = true;
+	return false;
+}
+
 int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 		     const struct zte_factory_info *fac,
 		     struct zte_uci_cfg *out)
 {
 	int r1, r2;
 	char detected_dev[16] = { 0 };
+	const char *env_net_cfg;
 
 	if (!out)
 		return -EINVAL;
@@ -1998,6 +2170,31 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 		snprintf(sys_net, sizeof(sys_net), "/sys/class/net/%s", out->netdev);
 		if (stat(sys_net, &sb) != 0)
 			snprintf(out->netdev, sizeof(out->netdev), "%s", detected_dev);
+	}
+
+	/*
+	 * Authoritative PON MAC source: /etc/config/network (config device
+	 * name='<netdev>', or active bare interface on '<netdev>'). Legacy
+	 * pon.main.macaddr remains a fallback only when network has no entry.
+	 */
+	env_net_cfg = getenv("ZTE_PON_NET_CFG_PATH");
+	if ((env_net_cfg && *env_net_cfg) ||
+	    !pon_cfg_path || strcmp(pon_cfg_path, "/etc/config/pon") == 0) {
+		uint8_t net_mac[6];
+		bool net_inv = false;
+
+		if (zte_uci_read_netdev_mac(zte_get_net_cfg_path(),
+					    out->netdev, net_mac, &net_inv)) {
+			memcpy(out->pon_mac_bytes, net_mac, 6U);
+			snprintf(out->pon_mac, sizeof(out->pon_mac),
+				 "%02x:%02x:%02x:%02x:%02x:%02x",
+				 net_mac[0], net_mac[1], net_mac[2],
+				 net_mac[3], net_mac[4], net_mac[5]);
+			out->pon_mac_set = true;
+			out->pon_mac_invalid = false;
+		} else if (net_inv && !out->pon_mac_set) {
+			out->pon_mac_invalid = true;
+		}
 	}
 
 	/*
