@@ -16,6 +16,7 @@
 #include <openssl/hmac.h>
 #include <openssl/pem.h>
 #include <openssl/err.h>
+#include <openssl/rand.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <openssl/ecdsa.h>
@@ -419,11 +420,39 @@ struct json_object *lumen_cert_info_json(const char *cert_pem)
 	return obj;
 }
 
+static void add_x509_v3_ext(X509 *cert, int nid, const char *val)
+{
+	X509V3_CTX v3ctx;
+	X509V3_set_ctx_nodb(&v3ctx);
+	X509V3_set_ctx(&v3ctx, cert, cert, NULL, NULL, 0);
+	X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, &v3ctx, nid, val);
+	if (ext) {
+		X509_add_ext(cert, ext, -1);
+		X509_EXTENSION_free(ext);
+	}
+}
+
+static void apply_nonblock_ssl_modes(SSL_CTX *ctx)
+{
+	/*
+	 * Essential for non-blocking epoll streaming with dynamic realloc/memmove buffers:
+	 *   - ENABLE_PARTIAL_WRITE: accept partial SSL_write progress on tight WAN windows
+	 *   - ACCEPT_MOVING_WRITE_BUFFER: allow realloc()/memmove() between WANT_WRITE retries
+	 *   - RELEASE_BUFFERS: return idle 32 KiB per-SSL record buffers to keep RSS tiny
+	 */
+	SSL_CTX_set_mode(ctx,
+		SSL_MODE_ENABLE_PARTIAL_WRITE |
+		SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
+		SSL_MODE_RELEASE_BUFFERS);
+}
+
 SSL_CTX *lumen_create_fallback_ssl_ctx(void)
 {
 	SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
 	if (!ctx) return NULL;
 	SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+	SSL_CTX_set_options(ctx, SSL_OP_SINGLE_ECDH_USE | SSL_OP_NO_COMPRESSION);
+	apply_nonblock_ssl_modes(ctx);
 
 	EVP_PKEY *pkey = EVP_EC_gen("P-256");
 	X509 *x509 = X509_new();
@@ -434,13 +463,24 @@ SSL_CTX *lumen_create_fallback_ssl_ctx(void)
 		return NULL;
 	}
 	X509_set_version(x509, 2);
-	ASN1_INTEGER_set(X509_get_serialNumber(x509), (long)time(NULL));
+
+	uint64_t rnd_ser = 0;
+	if (RAND_bytes((unsigned char *)&rnd_ser, sizeof(rnd_ser)) != 1 || rnd_ser == 0)
+		rnd_ser = (uint64_t)time(NULL);
+	ASN1_INTEGER_set_uint64(X509_get_serialNumber(x509), (rnd_ser & 0x7fffffffffffffffULL) | 1ULL);
+
 	X509_gmtime_adj(X509_getm_notBefore(x509), -3600);
 	X509_gmtime_adj(X509_getm_notAfter(x509), 315360000L);
 	X509_set_pubkey(x509, pkey);
 	X509_NAME *name = X509_get_subject_name(x509);
 	X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)"lumen.local", -1, -1, 0);
 	X509_set_issuer_name(x509, name);
+
+	add_x509_v3_ext(x509, NID_basic_constraints, "CA:FALSE");
+	add_x509_v3_ext(x509, NID_key_usage, "digitalSignature,keyEncipherment");
+	add_x509_v3_ext(x509, NID_ext_key_usage, "serverAuth");
+	add_x509_v3_ext(x509, NID_subject_alt_name, "DNS:lumen.local,DNS:localhost,IP:127.0.0.1,IP:::1");
+
 	if (X509_sign(x509, pkey, EVP_sha256()) <= 0 ||
 	    SSL_CTX_use_certificate(ctx, x509) != 1 ||
 	    SSL_CTX_use_PrivateKey(ctx, pkey) != 1) {
@@ -460,6 +500,7 @@ SSL_CTX *lumen_create_cert_ssl_ctx(const char *cert_path, const char *key_path, 
 	if (!ctx) return NULL;
 	SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
 	SSL_CTX_set_options(ctx, SSL_OP_SINGLE_ECDH_USE | SSL_OP_NO_COMPRESSION);
+	apply_nonblock_ssl_modes(ctx);
 
 	if (SSL_CTX_use_certificate_chain_file(ctx, cert_path) != 1 ||
 	    SSL_CTX_use_PrivateKey_file(ctx, key_path, SSL_FILETYPE_PEM) != 1 ||
@@ -488,6 +529,7 @@ SSL_CTX *lumen_create_client_ssl_ctx(bool insecure)
 	SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
 	if (!ctx) return NULL;
 	SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+	apply_nonblock_ssl_modes(ctx);
 	if (insecure) {
 		SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
 	} else {

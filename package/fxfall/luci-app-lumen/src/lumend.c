@@ -108,23 +108,42 @@ int lumen_set_nonblock_cloexec(int fd)
 bool lumen_parse_cidr(const char *str, lumen_cidr_t *out)
 {
 	if (!str || !*str) return false;
+	while (*str && isspace((unsigned char)*str)) str++;
 	char buf[128];
 	snprintf(buf, sizeof(buf), "%s", str);
+	size_t blen = strlen(buf);
+	while (blen > 0 && isspace((unsigned char)buf[blen - 1]))
+		buf[--blen] = '\0';
+	if (blen == 0) return false;
+
 	char *slash = strchr(buf, '/');
 	int plen = -1;
 	if (slash) {
 		*slash = '\0';
-		plen = atoi(slash + 1);
+		char *endp = NULL;
+		long pv = strtol(slash + 1, &endp, 10);
+		if (endp == slash + 1 || *endp != '\0' || pv < 0 || pv > 128)
+			return false;
+		plen = (int)pv;
 	}
+
+	char *ip_part = buf;
+	if (ip_part[0] == '[') {
+		ip_part++;
+		char *rb = strchr(ip_part, ']');
+		if (rb) *rb = '\0';
+	}
+
 	memset(out, 0, sizeof(*out));
-	if (inet_pton(AF_INET, buf, out->addr) == 1) {
+	if (inet_pton(AF_INET, ip_part, out->addr) == 1) {
+		if (plen > 32) return false;
 		out->family = AF_INET;
-		out->prefix_len = (uint8_t)((plen >= 0 && plen <= 32) ? plen : 32);
+		out->prefix_len = (uint8_t)((plen >= 0) ? plen : 32);
 		return true;
 	}
-	if (inet_pton(AF_INET6, buf, out->addr) == 1) {
+	if (inet_pton(AF_INET6, ip_part, out->addr) == 1) {
 		out->family = AF_INET6;
-		out->prefix_len = (uint8_t)((plen >= 0 && plen <= 128) ? plen : 128);
+		out->prefix_len = (uint8_t)((plen >= 0) ? plen : 128);
 		return true;
 	}
 	return false;
@@ -200,6 +219,8 @@ int lumen_resolve_target(const char *host, uint16_t port, int pref_family, struc
 {
 	memset(out, 0, sizeof(*out));
 	char clean_host[128];
+	while (host && *host && isspace((unsigned char)*host)) host++;
+	if (!host || !*host) return -1;
 	if (host[0] == '[') {
 		snprintf(clean_host, sizeof(clean_host), "%s", host + 1);
 		char *rb = strchr(clean_host, ']');
@@ -207,6 +228,9 @@ int lumen_resolve_target(const char *host, uint16_t port, int pref_family, struc
 	} else {
 		snprintf(clean_host, sizeof(clean_host), "%s", host);
 	}
+	size_t clen = strlen(clean_host);
+	while (clen > 0 && isspace((unsigned char)clean_host[clen - 1]))
+		clean_host[--clen] = '\0';
 
 	/* Fast path for numeric IPv4 / IPv6 (zero DNS blocking!) */
 	struct sockaddr_in *s4 = (struct sockaddr_in *)out;
@@ -238,35 +262,27 @@ int lumen_resolve_target(const char *host, uint16_t port, int pref_family, struc
 	return 0;
 }
 
-int lumen_bind_listener(lumen_family_t fam, uint16_t port, int socktype)
+static int try_bind_one(int domain, int v6only, uint16_t port, int socktype)
 {
-	int domain = (fam == LUMEN_FAM_IPV4) ? AF_INET : AF_INET6;
 	int fd = socket(domain, socktype, 0);
-	if (fd < 0 && fam == LUMEN_FAM_DUAL) {
-		domain = AF_INET;
-		fd = socket(domain, socktype, 0);
-	}
 	if (fd < 0)
 		return -1;
 
 	lumen_set_nonblock_cloexec(fd);
 	int one = 1;
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-#ifdef SO_REUSEPORT
-	setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
-#endif
 
 	if (domain == AF_INET6) {
-		int v6only = (fam == LUMEN_FAM_IPV6) ? 1 : 0;
 		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
-
 		struct sockaddr_in6 sa6;
 		memset(&sa6, 0, sizeof(sa6));
 		sa6.sin6_family = AF_INET6;
 		sa6.sin6_addr = in6addr_any;
 		sa6.sin6_port = htons(port);
 		if (bind(fd, (struct sockaddr *)&sa6, sizeof(sa6)) != 0) {
+			int err = errno;
 			close(fd);
+			errno = err;
 			return -1;
 		}
 	} else {
@@ -276,16 +292,97 @@ int lumen_bind_listener(lumen_family_t fam, uint16_t port, int socktype)
 		sa4.sin_addr.s_addr = htonl(INADDR_ANY);
 		sa4.sin_port = htons(port);
 		if (bind(fd, (struct sockaddr *)&sa4, sizeof(sa4)) != 0) {
+			int err = errno;
 			close(fd);
+			errno = err;
 			return -1;
 		}
 	}
 
-	if (socktype == SOCK_STREAM && listen(fd, 128) != 0) {
+	if (socktype == SOCK_STREAM && listen(fd, 256) != 0) {
+		int err = errno;
 		close(fd);
+		errno = err;
 		return -1;
 	}
 	return fd;
+}
+
+int lumen_bind_listener_ex(lumen_family_t fam, uint16_t port, int socktype, bool *v6_fallback_out)
+{
+	if (v6_fallback_out) *v6_fallback_out = false;
+
+	if (fam == LUMEN_FAM_IPV4)
+		return try_bind_one(AF_INET, 0, port, socktype);
+
+	if (fam == LUMEN_FAM_IPV6)
+		return try_bind_one(AF_INET6, 1, port, socktype);
+
+	/*
+	 * LUMEN_FAM_DUAL:
+	 * First try dual-stack [::] with IPV6_V6ONLY=0.
+	 * If a LAN IPv4-only daemon (e.g. uhttpd bound to 192.168.1.1:80/443) holds IPv4,
+	 * automatically fall back to IPV6_V6ONLY=1 so public IPv6 access STILL works!
+	 */
+	int fd = try_bind_one(AF_INET6, 0, port, socktype);
+	if (fd >= 0)
+		return fd;
+
+	int saved_err = errno;
+	if (saved_err == EADDRINUSE) {
+		fd = try_bind_one(AF_INET6, 1, port, socktype);
+		if (fd >= 0) {
+			if (v6_fallback_out) *v6_fallback_out = true;
+			return fd;
+		}
+	} else if (saved_err == EAFNOSUPPORT || saved_err == EPROTONOSUPPORT) {
+		fd = try_bind_one(AF_INET, 0, port, socktype);
+		if (fd >= 0)
+			return fd;
+	}
+	errno = saved_err;
+	return -1;
+}
+
+int lumen_bind_listener(lumen_family_t fam, uint16_t port, int socktype)
+{
+	return lumen_bind_listener_ex(fam, port, socktype, NULL);
+}
+
+void lumen_clear_bind_status(const char *kind)
+{
+	int w = 0;
+	for (int i = 0; i < g_metrics.bind_count; i++) {
+		if (kind && strcmp(g_metrics.binds[i].kind, kind) == 0)
+			continue;
+		if (w != i)
+			g_metrics.binds[w] = g_metrics.binds[i];
+		w++;
+	}
+	g_metrics.bind_count = w;
+}
+
+void lumen_record_bind_status(const char *kind, const char *proto, uint16_t port, bool ok, bool v6_fb, const char *err)
+{
+	for (int i = 0; i < g_metrics.bind_count; i++) {
+		lumen_bind_info_t *b = &g_metrics.binds[i];
+		if (b->port == port && strcmp(b->kind, kind) == 0 && strcmp(b->proto, proto) == 0) {
+			b->ok = ok;
+			b->v6_fallback_only = v6_fb;
+			snprintf(b->error, sizeof(b->error), "%s", err ? err : "");
+			return;
+		}
+	}
+	if (g_metrics.bind_count >= LUMEN_MAX_BIND_STATUS)
+		return;
+	lumen_bind_info_t *b = &g_metrics.binds[g_metrics.bind_count++];
+	memset(b, 0, sizeof(*b));
+	b->port = port;
+	snprintf(b->kind, sizeof(b->kind), "%s", kind ? kind : "proxy");
+	snprintf(b->proto, sizeof(b->proto), "%s", proto ? proto : "tcp");
+	b->ok = ok;
+	b->v6_fallback_only = v6_fb;
+	snprintf(b->error, sizeof(b->error), "%s", err ? err : "");
 }
 
 static lumen_family_t parse_family(const char *s)
@@ -308,10 +405,10 @@ static void parse_acl_fields(const char *mode_str, const char *cidr_csv, lumen_a
 	else
 		return;
 
-	char buf[1024];
+	char buf[2048];
 	snprintf(buf, sizeof(buf), "%s", cidr_csv);
 	char *save = NULL;
-	for (char *tok = strtok_r(buf, ",", &save); tok && acl->count < LUMEN_MAX_ACL; tok = strtok_r(NULL, ",", &save)) {
+	for (char *tok = strtok_r(buf, ",; ", &save); tok && acl->count < LUMEN_MAX_ACL; tok = strtok_r(NULL, ",; ", &save)) {
 		if (lumen_parse_cidr(tok, &acl->items[acl->count]))
 			acl->count++;
 	}
@@ -324,7 +421,7 @@ static void parse_acl_fields(const char *mode_str, const char *cidr_csv, lumen_a
  *   global \t log_file \t stats_file \t acme_http01_dir \t tcp_idle \t udp_idle
  *   cert   \t id \t fullchain_path \t privkey_path
  *   relay  \t name \t listen_family \t listen_port \t proto(tcp|udp|tcp+udp) \t target_host \t target_port \t acl_mode \t acl_csv
- *   proxy  \t name \t listen_family \t listen_port \t tls(0|1) \t cert_id \t domain \t path_prefix \t mode(proxy|redirect) \t backend_tls(0|1) \t tls_insecure(0|1) \t backend_host \t backend_port \t redirect_target \t redirect_code \t host_override \t basic_auth_userpass \t acl_mode \t acl_csv
+ *   proxy  \t name \t listen_family \t listen_port \t tls(0|1) \t cert_id \t domain \t path_prefix \t mode(proxy|redirect) \t backend_tls(0|1) \t tls_insecure(0|1) \t backend_host \t backend_port \t redirect_target \t redirect_code \t host_override \t basic_auth_userpass \t acl_mode \t acl_csv [\t acl_action]
  */
 static int split_tabs(char *line, char **cols, int max_cols)
 {
@@ -340,7 +437,7 @@ static int split_tabs(char *line, char **cols, int max_cols)
 	return n;
 }
 
-static const char * dash_empty(const char *s)
+static const char *dash_empty(const char *s)
 {
 	if (!s || strcmp(s, "-") == 0)
 		return "";
@@ -360,7 +457,7 @@ static bool load_config_file(const char *path, lumen_config_t *cfg)
 	if (!fp)
 		return false;
 
-	char line[2048];
+	char line[3072];
 	while (fgets(line, sizeof(line), fp)) {
 		size_t l = strlen(line);
 		while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
@@ -425,6 +522,8 @@ static bool load_config_file(const char *path, lumen_config_t *cfg)
 					(const unsigned char *)up, (int)strlen(up));
 			}
 			parse_acl_fields(cols[17], cols[18], &pr->acl);
+			if (nc >= 20 && strcasecmp(dash_empty(cols[19]), "close") == 0)
+				pr->acl_reject_close = true;
 		}
 	}
 	fclose(fp);
@@ -453,46 +552,51 @@ static void write_stats_snapshot(const char *stats_path, const lumen_config_t *c
 		return;
 	char tmp[280];
 	snprintf(tmp, sizeof(tmp), "%s.tmp", stats_path);
-	FILE *fp = fopen(tmp, "w");
-	if (!fp) return;
 
 	long rss_kb = 0, anon_kb = 0;
 	read_proc_mem_kb(&rss_kb, &anon_kb);
 	time_t now = time(NULL);
 
-	fprintf(fp,
-		"{\n"
-		"  \"version\": \"%s\",\n"
-		"  \"pid\": %d,\n"
-		"  \"uptime_sec\": %lld,\n"
-		"  \"rss_kb\": %ld,\n"
-		"  \"rss_anon_kb\": %ld,\n"
-		"  \"relay_rules\": %d,\n"
-		"  \"proxy_rules\": %d,\n"
-		"  \"certs_loaded\": %d,\n"
-		"  \"relay_tcp_active\": %llu,\n"
-		"  \"relay_udp_active\": %llu,\n"
-		"  \"relay_tcp_total\": %llu,\n"
-		"  \"relay_bytes\": %llu,\n"
-		"  \"proxy_active\": %llu,\n"
-		"  \"proxy_total\": %llu,\n"
-		"  \"proxy_bytes\": %llu,\n"
-		"  \"acl_drops\": %llu\n"
-		"}\n",
-		LUMEN_VERSION, (int)getpid(),
-		(long long)(now - g_metrics.start_time),
-		rss_kb, anon_kb,
-		cfg->relay_count, cfg->proxy_count, cfg->cert_count,
-		(unsigned long long)g_metrics.relay_tcp_active,
-		(unsigned long long)g_metrics.relay_udp_active,
-		(unsigned long long)g_metrics.relay_tcp_total,
-		(unsigned long long)g_metrics.relay_bytes,
-		(unsigned long long)g_metrics.proxy_active,
-		(unsigned long long)g_metrics.proxy_total,
-		(unsigned long long)g_metrics.proxy_bytes,
-		(unsigned long long)g_metrics.acl_drops);
-	fclose(fp);
-	rename(tmp, stats_path);
+	struct json_object *root = json_object_new_object();
+	json_object_object_add(root, "version", json_object_new_string(LUMEN_VERSION));
+	json_object_object_add(root, "pid", json_object_new_int((int)getpid()));
+	json_object_object_add(root, "uptime_sec", json_object_new_int64((int64_t)(now - g_metrics.start_time)));
+	json_object_object_add(root, "rss_kb", json_object_new_int64(rss_kb));
+	json_object_object_add(root, "rss_anon_kb", json_object_new_int64(anon_kb));
+	json_object_object_add(root, "relay_rules", json_object_new_int(cfg->relay_count));
+	json_object_object_add(root, "proxy_rules", json_object_new_int(cfg->proxy_count));
+	json_object_object_add(root, "certs_loaded", json_object_new_int(cfg->cert_count));
+	json_object_object_add(root, "relay_tcp_active", json_object_new_int64((int64_t)g_metrics.relay_tcp_active));
+	json_object_object_add(root, "relay_udp_active", json_object_new_int64((int64_t)g_metrics.relay_udp_active));
+	json_object_object_add(root, "relay_tcp_total", json_object_new_int64((int64_t)g_metrics.relay_tcp_total));
+	json_object_object_add(root, "relay_bytes", json_object_new_int64((int64_t)g_metrics.relay_bytes));
+	json_object_object_add(root, "proxy_active", json_object_new_int64((int64_t)g_metrics.proxy_active));
+	json_object_object_add(root, "proxy_total", json_object_new_int64((int64_t)g_metrics.proxy_total));
+	json_object_object_add(root, "proxy_bytes", json_object_new_int64((int64_t)g_metrics.proxy_bytes));
+	json_object_object_add(root, "acl_drops", json_object_new_int64((int64_t)g_metrics.acl_drops));
+
+	struct json_object *barr = json_object_new_array();
+	for (int i = 0; i < g_metrics.bind_count; i++) {
+		const lumen_bind_info_t *b = &g_metrics.binds[i];
+		struct json_object *bo = json_object_new_object();
+		json_object_object_add(bo, "port", json_object_new_int(b->port));
+		json_object_object_add(bo, "kind", json_object_new_string(b->kind));
+		json_object_object_add(bo, "proto", json_object_new_string(b->proto));
+		json_object_object_add(bo, "ok", json_object_new_boolean(b->ok));
+		json_object_object_add(bo, "v6_only_fallback", json_object_new_boolean(b->v6_fallback_only));
+		if (b->error[0])
+			json_object_object_add(bo, "error", json_object_new_string(b->error));
+		json_object_array_add(barr, bo);
+	}
+	json_object_object_add(root, "binds", barr);
+
+	if (json_object_to_file_ext(tmp, root, JSON_C_TO_STRING_PRETTY) == 0) {
+		chmod(tmp, 0644);
+		rename(tmp, stats_path);
+	} else {
+		unlink(tmp);
+	}
+	json_object_put(root);
 }
 
 static void sig_handler(int sig)

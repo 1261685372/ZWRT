@@ -3,8 +3,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-lumen
-PKG_VERSION:=1.0.0
-PKG_RELEASE:=2
+PKG_VERSION:=1.1.0
+PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
@@ -21,12 +21,14 @@ define Package/luci-app-lumen
 endef
 
 define Package/luci-app-lumen/description
-  Ultra-lightweight pure-C11 replacement for Lucky with native LuCI management
-  (zero extra web port) and .tar.gz backup/restore. Reuses firmware-builtin
-  OpenSSL 3 / libuci / libjson-c / nftables with zero extra library dependencies.
-  Provides LAN IPv4 -> Public IPv6 port relay (epoll + splice zero-copy TCP &
-  stateful UDP), pure nftables WAN/Hairpin DNAT & IPv6 forward/DNAT66 (hitting
-  NPU flowtable offload), OpenSSL 3 SNI/HTTP/HTTPS/WebSocket reverse proxy,
+  Ultra-lightweight pure-C11 replacement for Lucky with clean multi-page native
+  LuCI management (DDNS -> SSL Certs -> Reverse Proxy -> Port Forwarding ->
+  Backup & Diagnostics, zero extra web port) and .tar.gz backup/restore.
+  Reuses firmware-builtin OpenSSL 3 / libuci / libjson-c / nftables with zero
+  extra library dependencies. Supports LAN IPv4 -> Public IPv6 port relay
+  (epoll + splice zero-copy TCP & stateful UDP), pure nftables WAN/Hairpin DNAT
+  & IPv6 forward/DNAT66 (preserving NPU flowtable offload), OpenSSL 3 SNI /
+  HTTP / HTTPS / WebSocket reverse proxy with IP/CIDR Whitelist & Blacklist,
   22 native DNS providers + Callback DDNS, and RFC 8555 ACME v2 auto-renewal.
 endef
 
@@ -67,6 +69,7 @@ define Package/luci-app-lumen/install
 
 	$(INSTALL_DIR) $(1)/usr/libexec/lumen
 	$(INSTALL_BIN) ./root/usr/libexec/lumen/lumen-ctl $(1)/usr/libexec/lumen/lumen-ctl
+	$(INSTALL_BIN) ./root/usr/libexec/lumen/fw4-include.sh $(1)/usr/libexec/lumen/fw4-include.sh
 
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./root/etc/config/lumen $(1)/etc/config/lumen
@@ -85,10 +88,10 @@ define Package/luci-app-lumen/install
 
 	$(INSTALL_DIR) $(1)/etc/lumen/certs $(1)/etc/lumen/accounts $(1)/etc/lumen/state
 
-	$(INSTALL_DIR) $(1)/usr/share/nftables.d/chain-pre/input_wan
-	$(INSTALL_DIR) $(1)/usr/share/nftables.d/chain-pre/forward_wan
-	$(LN) /var/run/lumen/fw4-input.nft $(1)/usr/share/nftables.d/chain-pre/input_wan/96-lumen.nft
-	$(LN) /var/run/lumen/fw4-forward.nft $(1)/usr/share/nftables.d/chain-pre/forward_wan/96-lumen.nft
+	$(INSTALL_DIR) $(1)/usr/share/nftables.d/chain-pre/input
+	$(INSTALL_DIR) $(1)/usr/share/nftables.d/chain-pre/forward
+	$(LN) /var/run/lumen/fw4-input.nft $(1)/usr/share/nftables.d/chain-pre/input/96-lumen.nft
+	$(LN) /var/run/lumen/fw4-forward.nft $(1)/usr/share/nftables.d/chain-pre/forward/96-lumen.nft
 
 	$(INSTALL_DIR) $(1)/usr/libexec/rpcd
 	$(INSTALL_BIN) ./root/usr/libexec/rpcd/luci.lumen $(1)/usr/libexec/rpcd/luci.lumen
@@ -103,12 +106,19 @@ define Package/luci-app-lumen/install
 	$(INSTALL_DATA) ./htdocs/luci-static/resources/lumen/api.js $(1)/www/luci-static/resources/lumen/api.js
 
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/lumen
-	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/lumen/overview.js $(1)/www/luci-static/resources/view/lumen/overview.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/lumen/ddns.js $(1)/www/luci-static/resources/view/lumen/ddns.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/lumen/certs.js $(1)/www/luci-static/resources/view/lumen/certs.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/lumen/proxy.js $(1)/www/luci-static/resources/view/lumen/proxy.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/lumen/portfwd.js $(1)/www/luci-static/resources/view/lumen/portfwd.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/lumen/system.js $(1)/www/luci-static/resources/view/lumen/system.js
 endef
 
 define Package/luci-app-lumen/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] || {
+	rm -f /usr/share/nftables.d/chain-pre/input_wan/96-lumen.nft \
+	      /usr/share/nftables.d/chain-pre/forward_wan/96-lumen.nft \
+	      /www/luci-static/resources/view/lumen/overview.js 2>/dev/null || true
 	rm -f /tmp/luci-indexcache.*
 	rm -rf /tmp/luci-modulecache/
 	if [ -x /etc/uci-defaults/99-lumen-ucitrack ]; then
@@ -116,7 +126,7 @@ define Package/luci-app-lumen/postinst
 	fi
 	/etc/init.d/rpcd reload >/dev/null 2>&1 || /etc/init.d/rpcd restart >/dev/null 2>&1 || true
 	/etc/init.d/lumen enable >/dev/null 2>&1 || true
-	/etc/init.d/lumen start >/dev/null 2>&1 || true
+	/etc/init.d/lumen reload >/dev/null 2>&1 || /etc/init.d/lumen start >/dev/null 2>&1 || true
 }
 exit 0
 endef
@@ -136,6 +146,7 @@ define Package/luci-app-lumen/postrm
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
 if [ "$${PKG_UPGRADE}" != "1" ]; then
 	nft delete table inet lumen >/dev/null 2>&1 || true
+	uci -q delete firewall.lumen >/dev/null 2>&1 && uci -q commit firewall >/dev/null 2>&1 || true
 	rm -rf /var/run/lumen
 	rm -f /tmp/luci-indexcache.*
 	rm -rf /tmp/luci-modulecache/

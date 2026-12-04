@@ -59,20 +59,9 @@ static relay_listener_t *g_listeners = NULL;
 static tcp_relay_conn_t *g_tcp_conns = NULL;
 static udp_relay_sess_t *g_udp_sessions = NULL;
 
-static void free_listener_cb(void *p)
-{
-	free(p);
-}
-
-static void free_tcp_conn_cb(void *p)
-{
-	free(p);
-}
-
-static void free_udp_sess_cb(void *p)
-{
-	free(p);
-}
+static void free_listener_cb(void *p) { free(p); }
+static void free_tcp_conn_cb(void *p) { free(p); }
+static void free_udp_sess_cb(void *p) { free(p); }
 
 static void close_fd_safe(int *fd)
 {
@@ -203,7 +192,6 @@ static int splice_pump(int fd_in, int fd_out, int pipe_fd[2], size_t *buffered, 
 	return 0;
 }
 #else
-/* Portable fallback for host Clang ASan unit compilation on macOS */
 static int splice_pump(int fd_in, int fd_out, int pipe_fd[2], size_t *buffered, bool *in_eof)
 {
 	if (!(*in_eof) && *buffered < LUMEN_IO_BUF_SIZE) {
@@ -520,7 +508,6 @@ bool lumen_relay_handle_event(int epfd, lumen_ev_tag_t *tag, uint32_t events)
 
 int lumen_relay_reload(int epfd, const lumen_config_t *cfg)
 {
-	/* Close existing UDP sessions whose listener_udp_fd is being refreshed */
 	udp_relay_sess_t *us = g_udp_sessions;
 	while (us) {
 		udp_relay_sess_t *nxt = us->next;
@@ -528,7 +515,8 @@ int lumen_relay_reload(int epfd, const lumen_config_t *cfg)
 		us = nxt;
 	}
 
-	/* Tear down previous listeners cleanly (active TCP sessions keep running until finish) */
+	lumen_clear_bind_status("relay");
+
 	relay_listener_t *ln = g_listeners;
 	g_listeners = NULL;
 	while (ln) {
@@ -562,34 +550,44 @@ int lumen_relay_reload(int epfd, const lumen_config_t *cfg)
 
 		bool ok = false;
 		if (rc->enable_tcp) {
-			nl->tcp_fd = lumen_bind_listener(rc->listen_family, rc->listen_port, SOCK_STREAM);
+			bool v6_fb = false;
+			nl->tcp_fd = lumen_bind_listener_ex(rc->listen_family, rc->listen_port, SOCK_STREAM, &v6_fb);
 			if (nl->tcp_fd >= 0) {
 				struct epoll_event ev = { .events = EPOLLIN, .data.ptr = &nl->tcp_tag };
-				if (epoll_ctl(epfd, EPOLL_CTL_ADD, nl->tcp_fd, &ev) == 0)
+				if (epoll_ctl(epfd, EPOLL_CTL_ADD, nl->tcp_fd, &ev) == 0) {
 					ok = true;
-				else {
+					lumen_record_bind_status("relay", "tcp", rc->listen_port, true, v6_fb, "");
+				} else {
+					lumen_record_bind_status("relay", "tcp", rc->listen_port, false, false, "epoll_ctl failed");
 					close(nl->tcp_fd);
 					nl->tcp_fd = -1;
 				}
 			} else {
+				const char *emsg = strerror(errno);
+				lumen_record_bind_status("relay", "tcp", rc->listen_port, false, false, emsg);
 				lumen_log("ERR", "relay[%s]: failed to bind TCP :%u (%s)",
-					rc->name, rc->listen_port, strerror(errno));
+					rc->name, rc->listen_port, emsg);
 			}
 		}
 
 		if (rc->enable_udp) {
-			nl->udp_fd = lumen_bind_listener(rc->listen_family, rc->listen_port, SOCK_DGRAM);
+			bool v6_fb = false;
+			nl->udp_fd = lumen_bind_listener_ex(rc->listen_family, rc->listen_port, SOCK_DGRAM, &v6_fb);
 			if (nl->udp_fd >= 0) {
 				struct epoll_event ev = { .events = EPOLLIN, .data.ptr = &nl->udp_tag };
-				if (epoll_ctl(epfd, EPOLL_CTL_ADD, nl->udp_fd, &ev) == 0)
+				if (epoll_ctl(epfd, EPOLL_CTL_ADD, nl->udp_fd, &ev) == 0) {
 					ok = true;
-				else {
+					lumen_record_bind_status("relay", "udp", rc->listen_port, true, v6_fb, "");
+				} else {
+					lumen_record_bind_status("relay", "udp", rc->listen_port, false, false, "epoll_ctl failed");
 					close(nl->udp_fd);
 					nl->udp_fd = -1;
 				}
 			} else {
+				const char *emsg = strerror(errno);
+				lumen_record_bind_status("relay", "udp", rc->listen_port, false, false, emsg);
 				lumen_log("ERR", "relay[%s]: failed to bind UDP :%u (%s)",
-					rc->name, rc->listen_port, strerror(errno));
+					rc->name, rc->listen_port, emsg);
 			}
 		}
 
