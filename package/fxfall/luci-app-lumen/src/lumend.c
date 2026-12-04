@@ -1,0 +1,634 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * lumend.c - Main event loop, config loader, CIDR ACLs, telemetry & CLI entry
+ */
+#include "lumend.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <string.h>
+#include <strings.h>
+#include <ctype.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <signal.h>
+#include <syslog.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/stat.h>
+#include <sys/epoll.h>
+#include <openssl/evp.h>
+
+lumen_metrics_t g_metrics;
+
+static volatile sig_atomic_t g_stop_flag = 0;
+static volatile sig_atomic_t g_reload_flag = 0;
+static char g_log_path[256] = LUMEN_DEFAULT_LOG;
+
+typedef struct defer_node {
+	void *ptr;
+	void (*dtor)(void *);
+	struct defer_node *next;
+} defer_node_t;
+
+static defer_node_t *g_defer_head = NULL;
+
+void lumen_defer_free(void *ptr, void (*dtor)(void *))
+{
+	if (!ptr) return;
+	defer_node_t *n = malloc(sizeof(*n));
+	if (!n) {
+		dtor(ptr);
+		return;
+	}
+	n->ptr = ptr;
+	n->dtor = dtor;
+	n->next = g_defer_head;
+	g_defer_head = n;
+}
+
+static void flush_deferred_frees(void)
+{
+	defer_node_t *cur = g_defer_head;
+	g_defer_head = NULL;
+	while (cur) {
+		defer_node_t *nxt = cur->next;
+		cur->dtor(cur->ptr);
+		free(cur);
+		cur = nxt;
+	}
+}
+
+void lumen_log(const char *level, const char *fmt, ...)
+{
+	char msg[1024];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(msg, sizeof(msg), fmt, ap);
+	va_end(ap);
+
+	int prio = LOG_INFO;
+	if (strcmp(level, "ERR") == 0) prio = LOG_ERR;
+	else if (strcmp(level, "WARN") == 0) prio = LOG_WARNING;
+	syslog(prio, "[%s] %s", level, msg);
+
+	if (g_log_path[0]) {
+		struct stat st;
+		if (stat(g_log_path, &st) == 0 && st.st_size > 131072) {
+			char bak[280];
+			snprintf(bak, sizeof(bak), "%s.1", g_log_path);
+			rename(g_log_path, bak);
+		}
+		FILE *fp = fopen(g_log_path, "a");
+		if (fp) {
+			time_t now = time(NULL);
+			struct tm tm_loc;
+			localtime_r(&now, &tm_loc);
+			fprintf(fp, "%04d-%02d-%02d %02d:%02d:%02d [%s] %s\n",
+				tm_loc.tm_year + 1900, tm_loc.tm_mon + 1, tm_loc.tm_mday,
+				tm_loc.tm_hour, tm_loc.tm_min, tm_loc.tm_sec, level, msg);
+			fclose(fp);
+		}
+	}
+}
+
+int lumen_set_nonblock_cloexec(int fd)
+{
+	int fl = fcntl(fd, F_GETFL, 0);
+	if (fl >= 0)
+		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	int fdfl = fcntl(fd, F_GETFD, 0);
+	if (fdfl >= 0)
+		fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+	return 0;
+}
+
+bool lumen_parse_cidr(const char *str, lumen_cidr_t *out)
+{
+	if (!str || !*str) return false;
+	char buf[128];
+	snprintf(buf, sizeof(buf), "%s", str);
+	char *slash = strchr(buf, '/');
+	int plen = -1;
+	if (slash) {
+		*slash = '\0';
+		plen = atoi(slash + 1);
+	}
+	memset(out, 0, sizeof(*out));
+	if (inet_pton(AF_INET, buf, out->addr) == 1) {
+		out->family = AF_INET;
+		out->prefix_len = (uint8_t)((plen >= 0 && plen <= 32) ? plen : 32);
+		return true;
+	}
+	if (inet_pton(AF_INET6, buf, out->addr) == 1) {
+		out->family = AF_INET6;
+		out->prefix_len = (uint8_t)((plen >= 0 && plen <= 128) ? plen : 128);
+		return true;
+	}
+	return false;
+}
+
+static bool match_bits(const uint8_t *a, const uint8_t *b, uint8_t bits)
+{
+	uint8_t full_bytes = bits / 8;
+	uint8_t rem_bits = bits % 8;
+	if (full_bytes > 0 && memcmp(a, b, full_bytes) != 0)
+		return false;
+	if (rem_bits > 0) {
+		uint8_t mask = (uint8_t)(0xffu << (8 - rem_bits));
+		if ((a[full_bytes] & mask) != (b[full_bytes] & mask))
+			return false;
+	}
+	return true;
+}
+
+bool lumen_acl_check(const lumen_acl_t *acl, const struct sockaddr_storage *peer)
+{
+	if (!acl || acl->mode == LUMEN_ACL_NONE || acl->count <= 0)
+		return true;
+
+	int pfam = peer->ss_family;
+	uint8_t pbytes[16] = {0};
+	if (pfam == AF_INET) {
+		const struct sockaddr_in *s4 = (const struct sockaddr_in *)peer;
+		memcpy(pbytes, &s4->sin_addr, 4);
+	} else if (pfam == AF_INET6) {
+		const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)peer;
+		if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) {
+			pfam = AF_INET;
+			memcpy(pbytes, s6->sin6_addr.s6_addr + 12, 4);
+		} else {
+			memcpy(pbytes, &s6->sin6_addr, 16);
+		}
+	} else {
+		return false;
+	}
+
+	bool matched = false;
+	for (int i = 0; i < acl->count; i++) {
+		if (acl->items[i].family == pfam &&
+		    match_bits(pbytes, acl->items[i].addr, acl->items[i].prefix_len)) {
+			matched = true;
+			break;
+		}
+	}
+	return (acl->mode == LUMEN_ACL_ALLOW) ? matched : !matched;
+}
+
+void lumen_format_addr(const struct sockaddr_storage *ss, char *ip_buf, size_t ip_len, uint16_t *port_out)
+{
+	ip_buf[0] = '\0';
+	if (port_out) *port_out = 0;
+	if (ss->ss_family == AF_INET) {
+		const struct sockaddr_in *s4 = (const struct sockaddr_in *)ss;
+		inet_ntop(AF_INET, &s4->sin_addr, ip_buf, (socklen_t)ip_len);
+		if (port_out) *port_out = ntohs(s4->sin_port);
+	} else if (ss->ss_family == AF_INET6) {
+		const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)ss;
+		if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) {
+			inet_ntop(AF_INET, s6->sin6_addr.s6_addr + 12, ip_buf, (socklen_t)ip_len);
+		} else {
+			inet_ntop(AF_INET6, &s6->sin6_addr, ip_buf, (socklen_t)ip_len);
+		}
+		if (port_out) *port_out = ntohs(s6->sin6_port);
+	}
+}
+
+int lumen_resolve_target(const char *host, uint16_t port, int pref_family, struct sockaddr_storage *out, socklen_t *out_len)
+{
+	memset(out, 0, sizeof(*out));
+	char clean_host[128];
+	if (host[0] == '[') {
+		snprintf(clean_host, sizeof(clean_host), "%s", host + 1);
+		char *rb = strchr(clean_host, ']');
+		if (rb) *rb = '\0';
+	} else {
+		snprintf(clean_host, sizeof(clean_host), "%s", host);
+	}
+
+	/* Fast path for numeric IPv4 / IPv6 (zero DNS blocking!) */
+	struct sockaddr_in *s4 = (struct sockaddr_in *)out;
+	if (inet_pton(AF_INET, clean_host, &s4->sin_addr) == 1) {
+		s4->sin_family = AF_INET;
+		s4->sin_port = htons(port);
+		*out_len = sizeof(*s4);
+		return 0;
+	}
+	struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)out;
+	if (inet_pton(AF_INET6, clean_host, &s6->sin6_addr) == 1) {
+		s6->sin6_family = AF_INET6;
+		s6->sin6_port = htons(port);
+		*out_len = sizeof(*s6);
+		return 0;
+	}
+
+	char pstr[16];
+	snprintf(pstr, sizeof(pstr), "%u", port);
+	struct addrinfo hints, *res = NULL;
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = pref_family;
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo(clean_host, pstr, &hints, &res) != 0 || !res)
+		return -1;
+	memcpy(out, res->ai_addr, res->ai_addrlen);
+	*out_len = (socklen_t)res->ai_addrlen;
+	freeaddrinfo(res);
+	return 0;
+}
+
+int lumen_bind_listener(lumen_family_t fam, uint16_t port, int socktype)
+{
+	int domain = (fam == LUMEN_FAM_IPV4) ? AF_INET : AF_INET6;
+	int fd = socket(domain, socktype, 0);
+	if (fd < 0 && fam == LUMEN_FAM_DUAL) {
+		domain = AF_INET;
+		fd = socket(domain, socktype, 0);
+	}
+	if (fd < 0)
+		return -1;
+
+	lumen_set_nonblock_cloexec(fd);
+	int one = 1;
+	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+	setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+
+	if (domain == AF_INET6) {
+		int v6only = (fam == LUMEN_FAM_IPV6) ? 1 : 0;
+		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+
+		struct sockaddr_in6 sa6;
+		memset(&sa6, 0, sizeof(sa6));
+		sa6.sin6_family = AF_INET6;
+		sa6.sin6_addr = in6addr_any;
+		sa6.sin6_port = htons(port);
+		if (bind(fd, (struct sockaddr *)&sa6, sizeof(sa6)) != 0) {
+			close(fd);
+			return -1;
+		}
+	} else {
+		struct sockaddr_in sa4;
+		memset(&sa4, 0, sizeof(sa4));
+		sa4.sin_family = AF_INET;
+		sa4.sin_addr.s_addr = htonl(INADDR_ANY);
+		sa4.sin_port = htons(port);
+		if (bind(fd, (struct sockaddr *)&sa4, sizeof(sa4)) != 0) {
+			close(fd);
+			return -1;
+		}
+	}
+
+	if (socktype == SOCK_STREAM && listen(fd, 128) != 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static lumen_family_t parse_family(const char *s)
+{
+	if (!s) return LUMEN_FAM_DUAL;
+	if (strcasecmp(s, "ipv6") == 0 || strcasecmp(s, "v6") == 0) return LUMEN_FAM_IPV6;
+	if (strcasecmp(s, "ipv4") == 0 || strcasecmp(s, "v4") == 0) return LUMEN_FAM_IPV4;
+	return LUMEN_FAM_DUAL;
+}
+
+static void parse_acl_fields(const char *mode_str, const char *cidr_csv, lumen_acl_t *acl)
+{
+	memset(acl, 0, sizeof(*acl));
+	if (!mode_str || !cidr_csv || cidr_csv[0] == '\0' || strcmp(cidr_csv, "-") == 0)
+		return;
+	if (strcasecmp(mode_str, "allow") == 0 || strcasecmp(mode_str, "whitelist") == 0)
+		acl->mode = LUMEN_ACL_ALLOW;
+	else if (strcasecmp(mode_str, "deny") == 0 || strcasecmp(mode_str, "blacklist") == 0)
+		acl->mode = LUMEN_ACL_DENY;
+	else
+		return;
+
+	char buf[1024];
+	snprintf(buf, sizeof(buf), "%s", cidr_csv);
+	char *save = NULL;
+	for (char *tok = strtok_r(buf, ",", &save); tok && acl->count < LUMEN_MAX_ACL; tok = strtok_r(NULL, ",", &save)) {
+		if (lumen_parse_cidr(tok, &acl->items[acl->count]))
+			acl->count++;
+	}
+	if (acl->count == 0)
+		acl->mode = LUMEN_ACL_NONE;
+}
+
+/*
+ * Tab-delimited compiled config format (/var/run/lumen/lumend.conf):
+ *   global \t log_file \t stats_file \t acme_http01_dir \t tcp_idle \t udp_idle
+ *   cert   \t id \t fullchain_path \t privkey_path
+ *   relay  \t name \t listen_family \t listen_port \t proto(tcp|udp|tcp+udp) \t target_host \t target_port \t acl_mode \t acl_csv
+ *   proxy  \t name \t listen_family \t listen_port \t tls(0|1) \t cert_id \t domain \t path_prefix \t mode(proxy|redirect) \t backend_tls(0|1) \t tls_insecure(0|1) \t backend_host \t backend_port \t redirect_target \t redirect_code \t host_override \t basic_auth_userpass \t acl_mode \t acl_csv
+ */
+static int split_tabs(char *line, char **cols, int max_cols)
+{
+	int n = 0;
+	char *p = line;
+	while (n < max_cols) {
+		cols[n++] = p;
+		char *tab = strchr(p, '\t');
+		if (!tab) break;
+		*tab = '\0';
+		p = tab + 1;
+	}
+	return n;
+}
+
+static const char * dash_empty(const char *s)
+{
+	if (!s || strcmp(s, "-") == 0)
+		return "";
+	return s;
+}
+
+static bool load_config_file(const char *path, lumen_config_t *cfg)
+{
+	memset(cfg, 0, sizeof(*cfg));
+	snprintf(cfg->log_file, sizeof(cfg->log_file), "%s", LUMEN_DEFAULT_LOG);
+	snprintf(cfg->stats_file, sizeof(cfg->stats_file), "%s", LUMEN_DEFAULT_STATS);
+	snprintf(cfg->acme_http01_dir, sizeof(cfg->acme_http01_dir), "%s", LUMEN_ACME_HTTP01_DIR);
+	cfg->tcp_idle_sec = 300;
+	cfg->udp_idle_sec = 120;
+
+	FILE *fp = fopen(path, "r");
+	if (!fp)
+		return false;
+
+	char line[2048];
+	while (fgets(line, sizeof(line), fp)) {
+		size_t l = strlen(line);
+		while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
+			line[--l] = '\0';
+		if (l == 0 || line[0] == '#')
+			continue;
+
+		char *cols[24] = {0};
+		int nc = split_tabs(line, cols, 24);
+		if (nc < 2) continue;
+
+		if (strcmp(cols[0], "global") == 0 && nc >= 6) {
+			if (dash_empty(cols[1])[0]) snprintf(cfg->log_file, sizeof(cfg->log_file), "%s", cols[1]);
+			if (dash_empty(cols[2])[0]) snprintf(cfg->stats_file, sizeof(cfg->stats_file), "%s", cols[2]);
+			if (dash_empty(cols[3])[0]) snprintf(cfg->acme_http01_dir, sizeof(cfg->acme_http01_dir), "%s", cols[3]);
+			int ti = atoi(cols[4]);
+			int ui = atoi(cols[5]);
+			if (ti >= 15) cfg->tcp_idle_sec = ti;
+			if (ui >= 15) cfg->udp_idle_sec = ui;
+		} else if (strcmp(cols[0], "cert") == 0 && nc >= 4 && cfg->cert_count < LUMEN_MAX_CERTS) {
+			lumen_cert_entry_t *ce = &cfg->certs[cfg->cert_count++];
+			snprintf(ce->id, sizeof(ce->id), "%s", cols[1]);
+			snprintf(ce->cert_path, sizeof(ce->cert_path), "%s", cols[2]);
+			snprintf(ce->key_path, sizeof(ce->key_path), "%s", cols[3]);
+		} else if (strcmp(cols[0], "relay") == 0 && nc >= 9 && cfg->relay_count < LUMEN_MAX_RELAYS) {
+			int lport = atoi(cols[3]);
+			int tport = atoi(cols[6]);
+			if (lport <= 0 || lport > 65535 || tport <= 0 || tport > 65535)
+				continue;
+			lumen_relay_cfg_t *rc = &cfg->relays[cfg->relay_count++];
+			snprintf(rc->name, sizeof(rc->name), "%s", cols[1]);
+			rc->listen_family = parse_family(cols[2]);
+			rc->listen_port = (uint16_t)lport;
+			rc->enable_tcp = (strstr(cols[4], "tcp") != NULL || strcmp(cols[4], "both") == 0);
+			rc->enable_udp = (strstr(cols[4], "udp") != NULL || strcmp(cols[4], "both") == 0);
+			snprintf(rc->target_host, sizeof(rc->target_host), "%s", cols[5]);
+			rc->target_port = (uint16_t)tport;
+			parse_acl_fields(cols[7], cols[8], &rc->acl);
+		} else if (strcmp(cols[0], "proxy") == 0 && nc >= 19 && cfg->proxy_count < LUMEN_MAX_PROXY_RULES) {
+			int lport = atoi(cols[3]);
+			if (lport <= 0 || lport > 65535)
+				continue;
+			lumen_proxy_rule_t *pr = &cfg->proxies[cfg->proxy_count++];
+			snprintf(pr->name, sizeof(pr->name), "%s", cols[1]);
+			pr->listen_family = parse_family(cols[2]);
+			pr->listen_port = (uint16_t)lport;
+			pr->tls = (atoi(cols[4]) == 1);
+			snprintf(pr->cert_id, sizeof(pr->cert_id), "%s", dash_empty(cols[5]));
+			snprintf(pr->domain, sizeof(pr->domain), "%s", dash_empty(cols[6])[0] ? cols[6] : "*");
+			snprintf(pr->path_prefix, sizeof(pr->path_prefix), "%s", dash_empty(cols[7])[0] ? cols[7] : "/");
+			pr->mode = (strcmp(cols[8], "redirect") == 0) ? LUMEN_PROXY_REDIRECT : LUMEN_PROXY_PASS;
+			pr->backend_tls = (atoi(cols[9]) == 1);
+			pr->tls_insecure = (atoi(cols[10]) == 1);
+			snprintf(pr->backend_host, sizeof(pr->backend_host), "%s", dash_empty(cols[11]));
+			pr->backend_port = (uint16_t)atoi(cols[12]);
+			snprintf(pr->redirect_target, sizeof(pr->redirect_target), "%s", dash_empty(cols[13]));
+			pr->redirect_code = atoi(cols[14]) == 301 ? 301 : 302;
+			snprintf(pr->host_override, sizeof(pr->host_override), "%s", dash_empty(cols[15]));
+			const char *up = dash_empty(cols[16]);
+			if (up[0]) {
+				EVP_EncodeBlock((unsigned char *)pr->basic_auth_b64,
+					(const unsigned char *)up, (int)strlen(up));
+			}
+			parse_acl_fields(cols[17], cols[18], &pr->acl);
+		}
+	}
+	fclose(fp);
+	return true;
+}
+
+static void read_proc_mem_kb(long *rss_kb, long *anon_kb)
+{
+	*rss_kb = 0;
+	*anon_kb = 0;
+	FILE *fp = fopen("/proc/self/status", "r");
+	if (!fp) return;
+	char line[256];
+	while (fgets(line, sizeof(line), fp)) {
+		if (strncmp(line, "VmRSS:", 6) == 0)
+			*rss_kb = atol(line + 6);
+		else if (strncmp(line, "RssAnon:", 8) == 0)
+			*anon_kb = atol(line + 8);
+	}
+	fclose(fp);
+}
+
+static void write_stats_snapshot(const char *stats_path, const lumen_config_t *cfg)
+{
+	if (!stats_path || !stats_path[0])
+		return;
+	char tmp[280];
+	snprintf(tmp, sizeof(tmp), "%s.tmp", stats_path);
+	FILE *fp = fopen(tmp, "w");
+	if (!fp) return;
+
+	long rss_kb = 0, anon_kb = 0;
+	read_proc_mem_kb(&rss_kb, &anon_kb);
+	time_t now = time(NULL);
+
+	fprintf(fp,
+		"{\n"
+		"  \"version\": \"%s\",\n"
+		"  \"pid\": %d,\n"
+		"  \"uptime_sec\": %lld,\n"
+		"  \"rss_kb\": %ld,\n"
+		"  \"rss_anon_kb\": %ld,\n"
+		"  \"relay_rules\": %d,\n"
+		"  \"proxy_rules\": %d,\n"
+		"  \"certs_loaded\": %d,\n"
+		"  \"relay_tcp_active\": %llu,\n"
+		"  \"relay_udp_active\": %llu,\n"
+		"  \"relay_tcp_total\": %llu,\n"
+		"  \"relay_bytes\": %llu,\n"
+		"  \"proxy_active\": %llu,\n"
+		"  \"proxy_total\": %llu,\n"
+		"  \"proxy_bytes\": %llu,\n"
+		"  \"acl_drops\": %llu\n"
+		"}\n",
+		LUMEN_VERSION, (int)getpid(),
+		(long long)(now - g_metrics.start_time),
+		rss_kb, anon_kb,
+		cfg->relay_count, cfg->proxy_count, cfg->cert_count,
+		(unsigned long long)g_metrics.relay_tcp_active,
+		(unsigned long long)g_metrics.relay_udp_active,
+		(unsigned long long)g_metrics.relay_tcp_total,
+		(unsigned long long)g_metrics.relay_bytes,
+		(unsigned long long)g_metrics.proxy_active,
+		(unsigned long long)g_metrics.proxy_total,
+		(unsigned long long)g_metrics.proxy_bytes,
+		(unsigned long long)g_metrics.acl_drops);
+	fclose(fp);
+	rename(tmp, stats_path);
+}
+
+static void sig_handler(int sig)
+{
+	if (sig == SIGHUP)
+		g_reload_flag = 1;
+	else
+		g_stop_flag = 1;
+}
+
+int main(int argc, char **argv)
+{
+	if (argc >= 2 && strcmp(argv[1], "crypto") == 0)
+		return lumen_crypto_cli(argc - 1, argv + 1);
+
+	if (argc >= 2 && (strcmp(argv[1], "compile") == 0 ||
+	    strcmp(argv[1], "status") == 0 ||
+	    strcmp(argv[1], "ddns-sync") == 0 ||
+	    strcmp(argv[1], "acme-issue") == 0 ||
+	    strcmp(argv[1], "acme-renew-all") == 0 ||
+	    strcmp(argv[1], "save-manual-cert") == 0))
+		return lumen_ctl_dispatch(argv[1], argc - 1, argv + 1);
+
+	if (argc >= 2 && (strcmp(argv[1], "-v") == 0 || strcmp(argv[1], "--version") == 0)) {
+		puts("lumend " LUMEN_VERSION " (OpenSSL 3 + epoll/splice)");
+		return 0;
+	}
+
+	const char *conf_path = LUMEN_DEFAULT_CONF;
+	const char *pid_path = LUMEN_DEFAULT_PID;
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "-c") == 0 && i + 1 < argc)
+			conf_path = argv[++i];
+		else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc)
+			pid_path = argv[++i];
+	}
+
+	signal(SIGPIPE, SIG_IGN);
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = sig_handler;
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGHUP, &sa, NULL);
+
+	openlog("lumend", LOG_PID | LOG_NDELAY, LOG_DAEMON);
+	memset(&g_metrics, 0, sizeof(g_metrics));
+	g_metrics.start_time = time(NULL);
+
+	lumen_config_t *cfg = calloc(1, sizeof(*cfg));
+	if (!cfg) return 1;
+	if (!load_config_file(conf_path, cfg)) {
+		lumen_log("ERR", "cannot load config %s", conf_path);
+		free(cfg);
+		return 1;
+	}
+	snprintf(g_log_path, sizeof(g_log_path), "%s", cfg->log_file);
+
+	int epfd = epoll_create1(EPOLL_CLOEXEC);
+	if (epfd < 0) {
+		lumen_log("ERR", "epoll_create1 failed: %s", strerror(errno));
+		free(cfg);
+		return 1;
+	}
+
+	if (pid_path && pid_path[0]) {
+		FILE *pf = fopen(pid_path, "w");
+		if (pf) {
+			fprintf(pf, "%d\n", (int)getpid());
+			fclose(pf);
+		}
+	}
+
+	lumen_relay_reload(epfd, cfg);
+	lumen_proxy_reload(epfd, cfg);
+	flush_deferred_frees();
+	write_stats_snapshot(cfg->stats_file, cfg);
+	lumen_log("INFO", "lumend %s started (relays=%d, proxy_rules=%d, certs=%d)",
+		LUMEN_VERSION, cfg->relay_count, cfg->proxy_count, cfg->cert_count);
+
+	struct epoll_event events[128];
+	time_t last_tick = time(NULL);
+
+	while (!g_stop_flag) {
+		if (g_reload_flag) {
+			g_reload_flag = 0;
+			lumen_config_t *ncfg = calloc(1, sizeof(*ncfg));
+			if (ncfg && load_config_file(conf_path, ncfg)) {
+				free(cfg);
+				cfg = ncfg;
+				snprintf(g_log_path, sizeof(g_log_path), "%s", cfg->log_file);
+				lumen_relay_reload(epfd, cfg);
+				lumen_proxy_reload(epfd, cfg);
+				flush_deferred_frees();
+				write_stats_snapshot(cfg->stats_file, cfg);
+				lumen_log("INFO", "hot-reloaded configuration & TLS certificates");
+			} else {
+				free(ncfg);
+				lumen_log("ERR", "hot-reload skipped: failed to parse %s", conf_path);
+			}
+		}
+
+		int nfds = epoll_wait(epfd, events, 128, 1000);
+		if (nfds < 0) {
+			if (errno == EINTR) continue;
+			lumen_log("ERR", "epoll_wait error: %s", strerror(errno));
+			break;
+		}
+
+		for (int i = 0; i < nfds; i++) {
+			lumen_ev_tag_t *tag = (lumen_ev_tag_t *)events[i].data.ptr;
+			if (!tag || tag->dead)
+				continue;
+			if (!lumen_relay_handle_event(epfd, tag, events[i].events))
+				lumen_proxy_handle_event(epfd, tag, events[i].events);
+		}
+		flush_deferred_frees();
+
+		time_t now = time(NULL);
+		if (now - last_tick >= 2) {
+			last_tick = now;
+			lumen_relay_sweep(epfd, now, cfg->tcp_idle_sec, cfg->udp_idle_sec);
+			lumen_proxy_sweep(epfd, now, cfg->tcp_idle_sec);
+			flush_deferred_frees();
+			write_stats_snapshot(cfg->stats_file, cfg);
+		}
+	}
+
+	lumen_log("INFO", "lumend shutting down");
+	lumen_relay_shutdown(epfd);
+	lumen_proxy_shutdown(epfd);
+	flush_deferred_frees();
+	close(epfd);
+	if (pid_path && pid_path[0])
+		unlink(pid_path);
+	free(cfg);
+	closelog();
+	return 0;
+}

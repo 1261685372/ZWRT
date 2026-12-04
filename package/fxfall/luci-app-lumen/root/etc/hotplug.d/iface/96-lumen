@@ -1,0 +1,18 @@
+#!/bin/sh
+# Trigger Lumen DDNS & WAN firewall rule refresh on WAN/IPv6 interface changes
+
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
+
+case "$INTERFACE" in
+	loopback|lan) exit 0 ;;
+esac
+
+enabled="$(uci -q get lumen.config.enabled || echo '0')"
+[ "$enabled" = "1" ] || exit 0
+
+(
+	sleep 2
+	/usr/libexec/lumen/lumen-ctl on-ifup "$INTERFACE" >/dev/null 2>&1 || true
+) </dev/null >/dev/null 2>&1 &
+
+exit 0

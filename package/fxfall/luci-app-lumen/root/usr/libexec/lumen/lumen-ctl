@@ -1,0 +1,249 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# lumen-ctl - Thin shell wrapper delegating all core logic to native C11 /usr/sbin/lumend
+
+set -u
+
+LUMEND="/usr/sbin/lumend"
+RUNTIME_DIR="/var/run/lumen"
+ETC_DIR="/etc/lumen"
+PID_FILE="/var/run/lumen/lumend.pid"
+LOG_FILE="/var/run/lumen/lumen.log"
+NFT_MAIN="/var/run/lumen/nftables.nft"
+NFT_FW4_IN="/var/run/lumen/fw4-input.nft"
+NFT_FW4_FWD="/var/run/lumen/fw4-forward.nft"
+CRON_FILE="/etc/crontabs/root"
+
+mkdir -p "$RUNTIME_DIR" "$RUNTIME_DIR/acme-http01" "$ETC_DIR/certs" "$ETC_DIR/accounts" "$ETC_DIR/state"
+
+reload_fw4_quiet() {
+	if [ -x /sbin/fw4 ]; then
+		fw4 reload >/dev/null 2>&1 || /etc/init.d/firewall reload >/dev/null 2>&1 || true
+	fi
+}
+
+apply_dataplane() {
+	local res need_daemon="0"
+	res="$("$LUMEND" compile 2>>"$LOG_FILE" || true)"
+	case "$res" in
+		*'"need_daemon":true'*|*'"need_daemon": true'*) need_daemon="1" ;;
+	esac
+
+	nft delete table inet lumen >/dev/null 2>&1 || true
+	if [ -s "$NFT_MAIN" ]; then
+		nft -f "$NFT_MAIN" 2>>"$LOG_FILE" || logger -t lumen "[ERR] failed to load $NFT_MAIN"
+	fi
+
+	reload_fw4_quiet
+	printf '%s\n' "$need_daemon"
+}
+
+teardown_dataplane() {
+	nft delete table inet lumen >/dev/null 2>&1 || true
+	rm -f "$NFT_MAIN" "$NFT_FW4_IN" "$NFT_FW4_FWD"
+	reload_fw4_quiet
+	remove_cron
+}
+
+setup_cron() {
+	local enabled interval changed=0
+	enabled="$(uci -q get lumen.config.enabled || echo '0')"
+	interval="$(uci -q get lumen.config.ddns_interval || echo '5')"
+	case "$interval" in ''|*[!0-9]*) interval=5 ;; esac
+	[ "$interval" -lt 1 ] && interval=1
+	[ "$interval" -gt 59 ] && interval=30
+
+	mkdir -p /etc/crontabs
+	touch "$CRON_FILE"
+	if grep -q '/usr/libexec/lumen/lumen-ctl' "$CRON_FILE" 2>/dev/null; then
+		sed -i '\|/usr/libexec/lumen/lumen-ctl|d' "$CRON_FILE"
+		changed=1
+	fi
+
+	if [ "$enabled" = "1" ]; then
+		printf '*/%s * * * * /usr/libexec/lumen/lumen-ctl ddns-sync >/dev/null 2>&1\n' "$interval" >> "$CRON_FILE"
+		printf '18 3 * * * /usr/libexec/lumen/lumen-ctl acme-renew-all >/dev/null 2>&1\n' >> "$CRON_FILE"
+		changed=1
+	fi
+
+	if [ "$changed" -eq 1 ] && [ -x /etc/init.d/cron ]; then
+		/etc/init.d/cron reload >/dev/null 2>&1 || /etc/init.d/cron restart >/dev/null 2>&1 || true
+	fi
+}
+
+remove_cron() {
+	if [ -f "$CRON_FILE" ] && grep -q '/usr/libexec/lumen/lumen-ctl' "$CRON_FILE" 2>/dev/null; then
+		sed -i '\|/usr/libexec/lumen/lumen-ctl|d' "$CRON_FILE"
+		[ -x /etc/init.d/cron ] && /etc/init.d/cron reload >/dev/null 2>&1 || true
+	fi
+}
+
+export_backup() {
+	local out_file="${1:-/tmp/lumen_backup.tar.gz}"
+	rm -f "$out_file"
+	umask 0077
+	if tar -czf "$out_file" -C / etc/config/lumen etc/lumen 2>/dev/null; then
+		chmod 0644 "$out_file" 2>/dev/null || true
+		local sz="0"
+		sz="$(wc -c < "$out_file" 2>/dev/null | tr -d ' ' || echo 0)"
+		printf '{"ok":true,"path":"%s","bytes":%s}\n' "$out_file" "${sz:-0}"
+	else
+		printf '{"ok":false,"error":"failed to create tar.gz archive"}\n'
+		return 1
+	fi
+}
+
+import_backup() {
+	local src_file="${1:-/tmp/lumen_restore.tar.gz}"
+	local do_reload="${2:-1}"
+	if [ ! -s "$src_file" ]; then
+		printf '{"ok":false,"error":"backup archive not found or empty"}\n'
+		return 1
+	fi
+
+	local list bad=""
+	if ! list="$(tar -tzf "$src_file" 2>/dev/null)"; then
+		rm -f "$src_file"
+		printf '{"ok":false,"error":"invalid tar.gz archive"}\n'
+		return 1
+	fi
+
+	local entry clean
+	for entry in $list; do
+		clean="${entry#./}"
+		clean="${clean#/}"
+		case "$clean" in
+			''|*..*|etc/config/lumen|etc/lumen|etc/lumen/*)
+				case "$clean" in
+					*..*) bad="$entry"; break ;;
+				esac
+				;;
+			etc|etc/config) ;;
+			*)
+				bad="$entry"
+				break
+				;;
+		esac
+	done
+
+	if [ -n "$bad" ]; then
+		rm -f "$src_file"
+		printf '{"ok":false,"error":"archive contains disallowed path: %s"}\n' "$bad"
+		return 1
+	fi
+
+	local stage="/tmp/lumen_restore_stage.$$"
+	rm -rf "$stage"
+	mkdir -p "$stage"
+	if ! tar -xzf "$src_file" -C "$stage" 2>/dev/null; then
+		rm -rf "$stage" "$src_file"
+		printf '{"ok":false,"error":"failed to extract archive"}\n'
+		return 1
+	fi
+
+	if [ -f "$stage/etc/config/lumen" ]; then
+		cp -f "$stage/etc/config/lumen" /etc/config/lumen
+		chmod 0600 /etc/config/lumen 2>/dev/null || true
+	fi
+	if [ -d "$stage/etc/lumen" ]; then
+		mkdir -p /etc/lumen
+		cp -rf "$stage/etc/lumen/." /etc/lumen/
+		find /etc/lumen \( -name '*.pem' -o -name '*.key' \) 2>/dev/null | xargs -r chmod 0600 2>/dev/null || true
+	fi
+
+	rm -rf "$stage" "$src_file"
+	local reloaded="false"
+	if [ "$do_reload" = "1" ]; then
+		/etc/init.d/lumen reload >/dev/null 2>&1 || /etc/init.d/lumen restart >/dev/null 2>&1 || true
+		reloaded="true"
+	fi
+	printf '{"ok":true,"reloaded":%s}\n' "$reloaded"
+}
+
+case "${1:-status}" in
+	apply-dataplane)
+		apply_dataplane
+		;;
+	down)
+		teardown_dataplane
+		;;
+	setup-cron)
+		setup_cron
+		;;
+	on-ifup)
+		enabled="$(uci -q get lumen.config.enabled || echo '0')"
+		if [ "$enabled" = "1" ]; then
+			apply_dataplane >/dev/null 2>&1 || true
+			"$LUMEND" ddns-sync >/dev/null 2>&1 || true
+		fi
+		;;
+	status)
+		"$LUMEND" status
+		;;
+	ddns-sync)
+		shift
+		"$LUMEND" ddns-sync "$@"
+		;;
+	acme-issue)
+		shift
+		res="$("$LUMEND" acme-issue "$@")"
+		case "$res" in
+			*'"ok":true'*|*'"ok": true'*)
+				/etc/init.d/lumen reload >/dev/null 2>&1 || true
+				;;
+		esac
+		printf '%s\n' "$res"
+		;;
+	acme-renew-all)
+		res="$("$LUMEND" acme-renew-all)"
+		case "$res" in
+			*'"renewed_any":true'*|*'"renewed_any": true'*)
+				/etc/init.d/lumen reload >/dev/null 2>&1 || true
+				;;
+		esac
+		printf '%s\n' "$res"
+		;;
+	save-manual-cert)
+		shift
+		res="$("$LUMEND" save-manual-cert "$@")"
+		/etc/init.d/lumen reload >/dev/null 2>&1 || true
+		printf '%s\n' "$res"
+		;;
+	export-backup)
+		shift
+		export_backup "${1:-/tmp/lumen_backup.tar.gz}"
+		;;
+	import-backup)
+		shift
+		import_backup "${1:-/tmp/lumen_restore.tar.gz}" "${2:-1}"
+		;;
+	clear-logs)
+		: > "$LOG_FILE" 2>/dev/null || true
+		rm -f "${LOG_FILE}.1" 2>/dev/null || true
+		printf '{"ok":true}\n'
+		;;
+	diag)
+		echo "=== Lumen Process & Memory ==="
+		if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+			pid="$(cat "$PID_FILE")"
+			echo "PID: $pid (running)"
+			grep -E '^(Name|State|VmSize|VmRSS|RssAnon|RssFile|Threads):' "/proc/$pid/status" 2>/dev/null || true
+		else
+			echo "lumend: on-demand idle (0 KB resident RAM)"
+		fi
+		echo ""
+		echo "=== Active Listening Sockets (lumend) ==="
+		ss -tulnp 2>/dev/null | grep 'lumend' || echo "(none)"
+		echo ""
+		echo "=== nftables table inet lumen ==="
+		nft list table inet lumen 2>/dev/null || echo "(no pure-nft DNAT table active)"
+		echo ""
+		echo "=== FW4 Chain Hooks ==="
+		[ -f "$NFT_FW4_IN" ] && { echo "--- fw4-input.nft ---"; cat "$NFT_FW4_IN"; } || echo "fw4-input.nft: empty"
+		[ -f "$NFT_FW4_FWD" ] && { echo "--- fw4-forward.nft ---"; cat "$NFT_FW4_FWD"; } || echo "fw4-forward.nft: empty"
+		;;
+	*)
+		printf '{"ok":false,"error":"unknown command: %s"}\n' "${1:-}"
+		exit 1
+		;;
+esac

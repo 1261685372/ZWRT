@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: MIT
+
+include $(TOPDIR)/rules.mk
+
+PKG_NAME:=luci-app-lumen
+PKG_VERSION:=1.0.0
+PKG_RELEASE:=1
+PKG_LICENSE:=MIT
+
+PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
+
+include $(INCLUDE_DIR)/package.mk
+
+define Package/luci-app-lumen
+  SECTION:=luci
+  CATEGORY:=LuCI
+  SUBMENU:=3. Applications
+  TITLE:=LuCI Lightweight Pure-C Edge Gateway (Lumen)
+  DEPENDS:=+luci-base +rpcd +libopenssl +libcurl +libuci +libjson-c +kmod-nft-core +kmod-nft-nat +nftables-json +ca-bundle
+  DEFAULT:=n
+endef
+
+define Package/luci-app-lumen/description
+  Ultra-lightweight pure-C11 replacement for Lucky with native LuCI management
+  (zero extra web port) and .tar.gz backup/restore. Provides LAN IPv4 -> Public
+  IPv6 port relay (epoll + splice zero-copy TCP & stateful UDP), pure nftables
+  WAN/Hairpin DNAT & IPv6 forward/DNAT66 (hitting NPU flowtable offload),
+  OpenSSL 3 SNI/HTTP/HTTPS/WebSocket reverse proxy, 22 native DNS providers +
+  Callback DDNS, and RFC 8555 ACME v2 automatic TLS certificate issuance/renewal.
+endef
+
+define Package/luci-app-lumen/conffiles
+/etc/config/lumen
+/etc/lumen/
+endef
+
+LUMEN_SRCS := \
+	lumend.c \
+	relay.c \
+	proxy.c \
+	crypto_util.c \
+	http_client.c \
+	dns_cloud_a.c \
+	dns_cloud_b.c \
+	dns_rest.c \
+	cfg_compile.c \
+	acme_ddns.c
+
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+	$(CP) ./src/* $(PKG_BUILD_DIR)/
+endef
+
+define Build/Compile
+	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) -std=c11 -Wall -Wextra -Os \
+		-ffunction-sections -fdata-sections \
+		$(addprefix $(PKG_BUILD_DIR)/,$(LUMEN_SRCS)) \
+		$(TARGET_LDFLAGS) -Wl,--gc-sections \
+		-lssl -lcrypto -lcurl -luci -ljson-c \
+		-o $(PKG_BUILD_DIR)/lumend
+endef
+
+define Package/luci-app-lumen/install
+	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/lumend $(1)/usr/sbin/lumend
+
+	$(INSTALL_DIR) $(1)/usr/libexec/lumen
+	$(INSTALL_BIN) ./root/usr/libexec/lumen/lumen-ctl $(1)/usr/libexec/lumen/lumen-ctl
+
+	$(INSTALL_DIR) $(1)/etc/config
+	$(INSTALL_CONF) ./root/etc/config/lumen $(1)/etc/config/lumen
+
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./root/etc/init.d/lumen $(1)/etc/init.d/lumen
+
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
+	$(INSTALL_DATA) ./root/etc/hotplug.d/iface/96-lumen $(1)/etc/hotplug.d/iface/96-lumen
+
+	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_BIN) ./root/etc/uci-defaults/99-lumen-ucitrack $(1)/etc/uci-defaults/99-lumen-ucitrack
+
+	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
+	$(INSTALL_DATA) ./root/lib/upgrade/keep.d/lumen $(1)/lib/upgrade/keep.d/lumen
+
+	$(INSTALL_DIR) $(1)/etc/lumen/certs $(1)/etc/lumen/accounts $(1)/etc/lumen/state
+
+	$(INSTALL_DIR) $(1)/usr/share/nftables.d/chain-pre/input_wan
+	$(INSTALL_DIR) $(1)/usr/share/nftables.d/chain-pre/forward_wan
+	$(LN) /var/run/lumen/fw4-input.nft $(1)/usr/share/nftables.d/chain-pre/input_wan/96-lumen.nft
+	$(LN) /var/run/lumen/fw4-forward.nft $(1)/usr/share/nftables.d/chain-pre/forward_wan/96-lumen.nft
+
+	$(INSTALL_DIR) $(1)/usr/libexec/rpcd
+	$(INSTALL_BIN) ./root/usr/libexec/rpcd/luci.lumen $(1)/usr/libexec/rpcd/luci.lumen
+
+	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d
+	$(INSTALL_DATA) ./root/usr/share/luci/menu.d/luci-app-lumen.json $(1)/usr/share/luci/menu.d/luci-app-lumen.json
+
+	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
+	$(INSTALL_DATA) ./root/usr/share/rpcd/acl.d/luci-app-lumen.json $(1)/usr/share/rpcd/acl.d/luci-app-lumen.json
+
+	$(INSTALL_DIR) $(1)/www/luci-static/resources/lumen
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/lumen/api.js $(1)/www/luci-static/resources/lumen/api.js
+
+	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/lumen
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/lumen/overview.js $(1)/www/luci-static/resources/view/lumen/overview.js
+endef
+
+define Package/luci-app-lumen/postrm
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] && exit 0
+if [ "$${PKG_UPGRADE}" != "1" ]; then
+	nft delete table inet lumen >/dev/null 2>&1 || true
+	rm -rf /var/run/lumen
+fi
+exit 0
+endef
+
+$(eval $(call BuildPackage,luci-app-lumen))
