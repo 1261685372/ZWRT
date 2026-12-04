@@ -318,12 +318,6 @@ int lumen_bind_listener_ex(lumen_family_t fam, uint16_t port, int socktype, bool
 	if (fam == LUMEN_FAM_IPV6)
 		return try_bind_one(AF_INET6, 1, port, socktype);
 
-	/*
-	 * LUMEN_FAM_DUAL:
-	 * First try dual-stack [::] with IPV6_V6ONLY=0.
-	 * If a LAN IPv4-only daemon (e.g. uhttpd bound to 192.168.1.1:80/443) holds IPv4,
-	 * automatically fall back to IPV6_V6ONLY=1 so public IPv6 access STILL works!
-	 */
 	int fd = try_bind_one(AF_INET6, 0, port, socktype);
 	if (fd >= 0)
 		return fd;
@@ -416,13 +410,6 @@ static void parse_acl_fields(const char *mode_str, const char *cidr_csv, lumen_a
 		acl->mode = LUMEN_ACL_NONE;
 }
 
-/*
- * Tab-delimited compiled config format (/var/run/lumen/lumend.conf):
- *   global \t log_file \t stats_file \t acme_http01_dir \t tcp_idle \t udp_idle
- *   cert   \t id \t fullchain_path \t privkey_path
- *   relay  \t name \t listen_family \t listen_port \t proto(tcp|udp|tcp+udp) \t target_host \t target_port \t acl_mode \t acl_csv
- *   proxy  \t name \t listen_family \t listen_port \t tls(0|1) \t cert_id \t domain \t path_prefix \t mode(proxy|redirect) \t backend_tls(0|1) \t tls_insecure(0|1) \t backend_host \t backend_port \t redirect_target \t redirect_code \t host_override \t basic_auth_userpass \t acl_mode \t acl_csv [\t acl_action]
- */
 static int split_tabs(char *line, char **cols, int max_cols)
 {
 	int n = 0;
@@ -457,7 +444,7 @@ static bool load_config_file(const char *path, lumen_config_t *cfg)
 	if (!fp)
 		return false;
 
-	char line[3072];
+	char line[3584];
 	while (fgets(line, sizeof(line), fp)) {
 		size_t l = strlen(line);
 		while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
@@ -465,8 +452,8 @@ static bool load_config_file(const char *path, lumen_config_t *cfg)
 		if (l == 0 || line[0] == '#')
 			continue;
 
-		char *cols[24] = {0};
-		int nc = split_tabs(line, cols, 24);
+		char *cols[28] = {0};
+		int nc = split_tabs(line, cols, 28);
 		if (nc < 2) continue;
 
 		if (strcmp(cols[0], "global") == 0 && nc >= 6) {
@@ -524,6 +511,10 @@ static bool load_config_file(const char *path, lumen_config_t *cfg)
 			parse_acl_fields(cols[17], cols[18], &pr->acl);
 			if (nc >= 20 && strcasecmp(dash_empty(cols[19]), "close") == 0)
 				pr->acl_reject_close = true;
+			if (nc >= 21 && atoi(cols[20]) == 1)
+				pr->strip_prefix = true;
+			if (nc >= 22 && dash_empty(cols[21])[0])
+				snprintf(pr->custom_headers, sizeof(pr->custom_headers), "%s", cols[21]);
 		}
 	}
 	fclose(fp);

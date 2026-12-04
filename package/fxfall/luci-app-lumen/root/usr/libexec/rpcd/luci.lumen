@@ -9,6 +9,8 @@ if [ "$1" = "list" ]; then
 	"action": { "name": "str", "arg": "str" },
 	"ddns_sync": { "id": "str", "force": true },
 	"acme_issue": { "id": "str", "force": true },
+	"acme_issue_start": { "id": "str", "force": true },
+	"acme_job_status": {},
 	"save_manual_cert": { "id": "str", "cert": "str", "key": "str" },
 	"export_backup": {},
 	"import_backup": { "reload": true },
@@ -75,6 +77,12 @@ case "$1" in
 				fflag=""
 				case "$force" in 1|true) fflag="--force" ;; esac
 				if [ -n "$rid" ]; then
+					case "$rid" in
+						*[!A-Za-z0-9_-]*)
+							printf '{"ok":false,"error":"invalid ddns id"}\n'
+							exit 0
+							;;
+					esac
 					"$CTL" ddns-sync "$rid" $fflag
 				else
 					"$CTL" ddns-sync $fflag
@@ -94,6 +102,24 @@ case "$1" in
 				fflag="0"
 				case "$force" in 1|true) fflag="1" ;; esac
 				"$CTL" acme-issue "$cid" "$fflag"
+				;;
+			acme_issue_start)
+				read_input_json
+				json_get_var cid id
+				json_get_var force force
+				json_cleanup
+				case "$cid" in
+					''|*[!A-Za-z0-9_-]*)
+						printf '{"ok":false,"error":"invalid cert id"}\n'
+						exit 0
+						;;
+				esac
+				fflag="1"
+				case "$force" in 0|false) fflag="0" ;; esac
+				"$CTL" acme-issue-start "$cid" "$fflag"
+				;;
+			acme_job_status)
+				"$CTL" acme-job-status
 				;;
 			save_manual_cert)
 				read_input_json

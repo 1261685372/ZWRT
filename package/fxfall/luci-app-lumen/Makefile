@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-lumen
-PKG_VERSION:=1.1.0
+PKG_VERSION:=1.2.0
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 
@@ -21,11 +21,11 @@ define Package/luci-app-lumen
 endef
 
 define Package/luci-app-lumen/description
-  Ultra-lightweight pure-C11 replacement for Lucky with clean multi-page native
-  LuCI management (DDNS -> SSL Certs -> Reverse Proxy -> Port Forwarding ->
-  Backup & Diagnostics, zero extra web port) and .tar.gz backup/restore.
-  Reuses firmware-builtin OpenSSL 3 / libuci / libjson-c / nftables with zero
-  extra library dependencies. Supports LAN IPv4 -> Public IPv6 port relay
+  Ultra-lightweight pure-C11 replacement for Lucky with modern LuCI 25.12
+  management (DDNS, SSL Certificates, Reverse Proxy, Port Forwarding, Service &
+  Backup, zero extra web port) and .tar.gz backup/restore. Reuses firmware
+  builtin OpenSSL 3 / libuci / libjson-c / nftables with zero extra library or
+  kmod-nft-fib dependencies. Supports LAN IPv4 -> Public IPv6 port relay
   (epoll + splice zero-copy TCP & stateful UDP), pure nftables WAN/Hairpin DNAT
   & IPv6 forward/DNAT66 (preserving NPU flowtable offload), OpenSSL 3 SNI /
   HTTP / HTTPS / WebSocket reverse proxy with IP/CIDR Whitelist & Blacklist,
@@ -82,6 +82,9 @@ define Package/luci-app-lumen/install
 
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./root/etc/uci-defaults/99-lumen-ucitrack $(1)/etc/uci-defaults/99-lumen-ucitrack
+
+	$(INSTALL_DIR) $(1)/usr/share/ucitrack
+	$(INSTALL_DATA) ./root/usr/share/ucitrack/luci-app-lumen.json $(1)/usr/share/ucitrack/luci-app-lumen.json
 
 	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
 	$(INSTALL_DATA) ./root/lib/upgrade/keep.d/lumen $(1)/lib/upgrade/keep.d/lumen

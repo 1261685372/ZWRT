@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * cfg_compile.c - UCI -> lumend.conf & pure-nftables compiler, WAN IPv4/IPv6 GUA detector & status
+ * Zero kmod-nft-fib dependency: uses hook input / hook forward & explicit WAN/LAN addresses.
  */
 #include "ctl_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
@@ -15,6 +17,58 @@
 #include <net/if.h>
 #include <arpa/inet.h>
 #include <sys/stat.h>
+
+typedef struct {
+	char *data;
+	size_t len;
+	size_t cap;
+} sb_t;
+
+static void sb_init(sb_t *sb)
+{
+	sb->cap = 4096;
+	sb->len = 0;
+	sb->data = calloc(1, sb->cap);
+}
+
+static void sb_free(sb_t *sb)
+{
+	free(sb->data);
+	sb->data = NULL;
+	sb->len = sb->cap = 0;
+}
+
+static void sb_appendf(sb_t *sb, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void sb_appendf(sb_t *sb, const char *fmt, ...)
+{
+	if (!sb->data)
+		return;
+	va_list ap, ap2;
+	va_start(ap, fmt);
+	va_copy(ap2, ap);
+	int need = vsnprintf(sb->data + sb->len, sb->cap - sb->len, fmt, ap);
+	va_end(ap);
+	if (need < 0) {
+		va_end(ap2);
+		return;
+	}
+	if (sb->len + (size_t)need >= sb->cap) {
+		size_t ncap = sb->cap * 2;
+		while (ncap <= sb->len + (size_t)need)
+			ncap *= 2;
+		char *nd = realloc(sb->data, ncap);
+		if (!nd) {
+			sb->data[sb->len] = '\0';
+			va_end(ap2);
+			return;
+		}
+		sb->data = nd;
+		sb->cap = ncap;
+		vsnprintf(sb->data + sb->len, sb->cap - sb->len, fmt, ap2);
+	}
+	va_end(ap2);
+	sb->len += (size_t)need;
+}
 
 struct json_object *lumen_load_json_file_obj(const char *path)
 {
@@ -80,8 +134,39 @@ static void uci_opt_csv(struct uci_context *ctx, struct uci_section *s, const ch
 	}
 }
 
+static void uci_opt_pipe_headers(struct uci_context *ctx, struct uci_section *s, const char *name, char *out, size_t out_sz)
+{
+	out[0] = '\0';
+	struct uci_option *o = uci_lookup_option(ctx, s, name);
+	if (!o) return;
+	size_t off = 0;
+	if (o->type == UCI_TYPE_LIST) {
+		struct uci_element *e;
+		uci_foreach_element(&o->v.list, e) {
+			if (!e->name || !strchr(e->name, ':')) continue;
+			const char *p = e->name;
+			while (*p && isspace((unsigned char)*p)) p++;
+			if (!*p) continue;
+			if (off > 0 && off + 1 < out_sz)
+				out[off++] = '|';
+			for (; *p && off + 1 < out_sz; p++) {
+				if (*p == '\t' || *p == '\r' || *p == '\n' || *p == '|')
+					continue;
+				out[off++] = *p;
+			}
+		}
+	} else if (o->type == UCI_TYPE_STRING && o->v.string && strchr(o->v.string, ':')) {
+		for (const char *p = o->v.string; *p && off + 1 < out_sz; p++) {
+			if (*p == '\t' || *p == '\r' || *p == '\n')
+				continue;
+			out[off++] = *p;
+		}
+	}
+	out[off] = '\0';
+}
+
 /* Sanitize user-entered domain token: strip scheme, path, :port, brackets, trailing dots */
-static void normalize_domain_token(const char *raw, char *out, size_t out_sz)
+void lumen_normalize_domain(const char *raw, char *out, size_t out_sz)
 {
 	out[0] = '\0';
 	if (!raw) return;
@@ -143,7 +228,7 @@ void lumen_split_fqdn(struct uci_package *pkg, const char *fqdn_in,
                       char *rr_out, size_t rr_sz, char *root_out, size_t root_sz)
 {
 	char fqdn[256];
-	normalize_domain_token(fqdn_in, fqdn, sizeof(fqdn));
+	lumen_normalize_domain(fqdn_in, fqdn, sizeof(fqdn));
 	size_t flen = strlen(fqdn);
 
 	static const char * const builtin_sfx[] = {
@@ -265,12 +350,78 @@ static bool is_public_v4(const struct in_addr *a)
 	if ((h >> 20) == ((172u << 4) | 1u)) return false;
 	if ((h >> 16) == ((192u << 8) | 168u)) return false;
 	if ((h >> 16) == ((169u << 8) | 254u)) return false;
+	if ((h >> 22) == ((100u << 2) | 1u)) return false; /* RFC 6598 100.64.0.0/10 CGNAT */
 	return true;
 }
 
 static bool is_gua_v6(const struct in6_addr *a6)
 {
 	return (a6->s6_addr[0] & 0xe0) == 0x20;
+}
+
+/*
+ * Parse Linux /proc/net/if_inet6 to distinguish active preferred IPv6 GUA
+ * from deprecated (0x20, old PPPoE PD prefix) or tentative (0x40) addresses.
+ */
+static bool detect_linux_proc_ipv6_gua(bool is_auto, const char *want_dev, char *ip_out, size_t ip_sz)
+{
+	FILE *fp = fopen("/proc/net/if_inet6", "r");
+	if (!fp)
+		return false;
+
+	char best_v6[64] = {0};
+	int best_score = -1000;
+	char line[256];
+
+	while (fgets(line, sizeof(line), fp)) {
+		char hex32[40] = {0}, devname[64] = {0};
+		unsigned int idx = 0, plen = 0, scope = 0, flags = 0;
+		if (sscanf(line, "%32s %x %x %x %x %63s", hex32, &idx, &plen, &scope, &flags, devname) != 6)
+			continue;
+		if (strcmp(devname, "lo") == 0 || strlen(hex32) != 32)
+			continue;
+		if (!is_auto && want_dev && want_dev[0] && strcmp(devname, want_dev) != 0)
+			continue;
+		if (flags & 0x40u) /* IFA_F_TENTATIVE: skip unfinished DAD */
+			continue;
+
+		struct in6_addr a6;
+		bool bad_hex = false;
+		for (int i = 0; i < 16; i++) {
+			unsigned int byte_val = 0;
+			if (sscanf(hex32 + i * 2, "%2x", &byte_val) != 1) {
+				bad_hex = true;
+				break;
+			}
+			a6.s6_addr[i] = (uint8_t)byte_val;
+		}
+		if (bad_hex || !is_gua_v6(&a6))
+			continue;
+
+		int score = 20;
+		if (strncmp(devname, "pppoe", 5) == 0 || strncmp(devname, "wan", 3) == 0)
+			score += 30;
+		else if (strcmp(devname, "br-lan") == 0)
+			score += 25;
+		if (a6.s6_addr[14] == 0 && a6.s6_addr[15] == 1)
+			score += 4;
+		if (flags & 0x01u) /* IFA_F_TEMPORARY privacy address */
+			score -= 10;
+		if (flags & 0x20u) /* IFA_F_DEPRECATED stale PD prefix */
+			score -= 120;
+
+		if (score > best_score) {
+			best_score = score;
+			inet_ntop(AF_INET6, &a6, best_v6, sizeof(best_v6));
+		}
+	}
+	fclose(fp);
+
+	if (best_v6[0]) {
+		snprintf(ip_out, ip_sz, "%s", best_v6);
+		return true;
+	}
+	return false;
 }
 
 static bool extract_first_ip(const char *raw, int family, char *out, size_t out_sz)
@@ -358,6 +509,10 @@ int lumen_detect_ip(int family, const char *src_mode, const char *src_val,
 	if (!is_auto)
 		resolve_openwrt_l3_dev(src_val, target_dev, sizeof(target_dev));
 
+	const char *want = target_dev[0] ? target_dev : src_val;
+	if (family == 6 && detect_linux_proc_ipv6_gua(is_auto, want, ip_out, ip_sz))
+		return 0;
+
 	struct ifaddrs *ifa = NULL;
 	if (getifaddrs(&ifa) != 0 || !ifa) {
 		if (err_out) snprintf(err_out, err_sz, "getifaddrs failed");
@@ -371,11 +526,8 @@ int lumen_detect_ip(int family, const char *src_mode, const char *src_val,
 	for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
 		if (!p->ifa_addr || !(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK))
 			continue;
-		if (!is_auto) {
-			const char *want = target_dev[0] ? target_dev : src_val;
-			if (strcmp(p->ifa_name, want) != 0)
-				continue;
-		}
+		if (!is_auto && want && strcmp(p->ifa_name, want) != 0)
+			continue;
 		if (family == 4 && p->ifa_addr->sa_family == AF_INET) {
 			const struct sockaddr_in *s4 = (const struct sockaddr_in *)p->ifa_addr;
 			uint32_t h = ntohl(s4->sin_addr.s_addr);
@@ -465,7 +617,7 @@ static bool parse_backend_url(const char *url_in, bool *is_tls, char *host, size
 	return host[0] != '\0';
 }
 
-/* Format canonical masked CIDR token (e.g. 192.168.1.5/24 -> 192.168.1.0/24) so nftables never rejects host bits */
+/* Format canonical masked CIDR token (e.g. 192.168.1.5/24 -> 192.168.1.0/24) */
 static void format_canonical_cidr(const lumen_cidr_t *c, char *out, size_t out_sz)
 {
 	uint8_t masked[16];
@@ -484,23 +636,27 @@ static void format_canonical_cidr(const lumen_cidr_t *c, char *out, size_t out_s
 }
 
 /*
- * Build kernel nftables ACL sets & prerouting drop rules inside `table inet lumen`:
- * Using `flags interval; auto-merge;` guarantees overlapping CIDRs (e.g. 192.168.0.0/16 + 192.168.1.10)
- * NEVER fail `nft -f`, and dropping in `table inet lumen` prerouting (priority dstnat - 10) drops
- * unauthorized packets in kernel BEFORE DNAT, fw4 input, or forward!
+ * Build kernel nftables ACL sets & scoped drop rules inside `table inet lumen`:
+ * - Local-socket rules (`relay`): placed in `input_acl` (hook input, priority filter - 10)
+ *   so LAN->WAN transit traffic NEVER touches them and ZERO `kmod-nft-fib` is required!
+ * - Forwarded rules (`nft_v4` / `nft_v6`): placed in `forward_acl` (hook forward, priority filter - 10)
+ *   gated on `ct state new` + exact target destination (`ct status dnat ip daddr <tip>` or `ip6 daddr`),
+ *   preserving ZX279133 NPU flowtable offload while blocking unauthorized WAN peers in kernel!
  */
-static void append_table_acl_rules(int rule_idx, const char *acl_mode, const char *acl_csv,
-                                   int nfproto, bool do_tcp, bool do_udp, const char *lports,
-                                   char *sets_buf, size_t sets_cap, size_t *sets_off,
-                                   char *pre_buf, size_t pre_cap, size_t *pre_off)
+static void append_acl_sets_and_chain_rules(int rule_idx, const char *acl_mode, const char *acl_csv,
+                                            int nfproto, bool do_tcp, bool do_udp, const char *ports_expr,
+                                            bool is_forward, const char *dst_match_v4, const char *dst_match_v6,
+                                            sb_t *sets_sb, sb_t *chain_sb)
 {
 	if (!acl_mode || !acl_csv || !acl_csv[0]) return;
 	bool is_allow = (strcmp(acl_mode, "allow") == 0);
 	bool is_deny = (strcmp(acl_mode, "deny") == 0);
 	if (!is_allow && !is_deny) return;
 
-	char v4_el[1024] = {0}, v6_el[1536] = {0};
-	size_t o4 = 0, o6 = 0;
+	sb_t v4_el, v6_el;
+	sb_init(&v4_el);
+	sb_init(&v6_el);
+
 	char buf[2048];
 	snprintf(buf, sizeof(buf), "%s", acl_csv);
 	char *save = NULL;
@@ -509,54 +665,63 @@ static void append_table_acl_rules(int rule_idx, const char *acl_mode, const cha
 		if (!lumen_parse_cidr(tok, &c)) continue;
 		char canon[80];
 		format_canonical_cidr(&c, canon, sizeof(canon));
-		if (c.family == AF_INET && o4 + strlen(canon) + 4 < sizeof(v4_el))
-			o4 += (size_t)snprintf(v4_el + o4, sizeof(v4_el) - o4, "%s%s", o4 ? ", " : "", canon);
-		else if (c.family == AF_INET6 && o6 + strlen(canon) + 4 < sizeof(v6_el))
-			o6 += (size_t)snprintf(v6_el + o6, sizeof(v6_el) - o6, "%s%s", o6 ? ", " : "", canon);
+		if (c.family == AF_INET)
+			sb_appendf(&v4_el, "%s%s", v4_el.len ? ", " : "", canon);
+		else if (c.family == AF_INET6)
+			sb_appendf(&v6_el, "%s%s", v6_el.len ? ", " : "", canon);
 	}
-	if (!v4_el[0] && !v6_el[0])
-		return;
 
-	if (v4_el[0] && (nfproto == 0 || nfproto == 4)) {
-		*sets_off += (size_t)snprintf(sets_buf + *sets_off, sets_cap - *sets_off,
+	if (v4_el.len == 0 && v6_el.len == 0) {
+		sb_free(&v4_el);
+		sb_free(&v6_el);
+		return;
+	}
+
+	if (v4_el.len > 0 && (nfproto == 0 || nfproto == 4)) {
+		sb_appendf(sets_sb,
 			"\tset acl4_%d {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n",
-			rule_idx, v4_el);
+			rule_idx, v4_el.data);
 	}
-	if (v6_el[0] && (nfproto == 0 || nfproto == 6)) {
-		*sets_off += (size_t)snprintf(sets_buf + *sets_off, sets_cap - *sets_off,
+	if (v6_el.len > 0 && (nfproto == 0 || nfproto == 6)) {
+		sb_appendf(sets_sb,
 			"\tset acl6_%d {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n",
-			rule_idx, v6_el);
+			rule_idx, v6_el.data);
 	}
+
+	const char *state_pfx = is_forward ? "ct state new " : "iifname != \"lo\" ";
+	const char *d4 = (dst_match_v4 && dst_match_v4[0]) ? dst_match_v4 : "";
+	const char *d6 = (dst_match_v6 && dst_match_v6[0]) ? dst_match_v6 : "";
 
 	const char *protos[2] = { do_tcp ? "tcp" : NULL, do_udp ? "udp" : NULL };
 	for (int pi = 0; pi < 2; pi++) {
 		if (!protos[pi]) continue;
 		const char *lp = protos[pi];
 		if (nfproto == 0 || nfproto == 4) {
-			if (v4_el[0]) {
-				*pre_off += (size_t)snprintf(pre_buf + *pre_off, pre_cap - *pre_off,
-					"\t\tfib daddr type local ip saddr %s@acl4_%d %s dport { %s } drop comment \"lumen_acl4_%d\"\n",
-					is_allow ? "!= " : "", rule_idx, lp, lports, rule_idx);
+			if (v4_el.len > 0) {
+				sb_appendf(chain_sb,
+					"\t\t%s%sip saddr %s@acl4_%d %s dport { %s } drop comment \"lumen_acl4_%d\"\n",
+					state_pfx, d4, is_allow ? "!= " : "", rule_idx, lp, ports_expr, rule_idx);
 			} else if (is_allow) {
-				/* Whitelist has only IPv6 entries -> block IPv4 on this port */
-				*pre_off += (size_t)snprintf(pre_buf + *pre_off, pre_cap - *pre_off,
-					"\t\tfib daddr type local meta nfproto ipv4 %s dport { %s } drop comment \"lumen_acl4_%d\"\n",
-					lp, lports, rule_idx);
+				sb_appendf(chain_sb,
+					"\t\t%s%smeta nfproto ipv4 %s dport { %s } drop comment \"lumen_acl4_%d\"\n",
+					state_pfx, d4, lp, ports_expr, rule_idx);
 			}
 		}
 		if (nfproto == 0 || nfproto == 6) {
-			if (v6_el[0]) {
-				*pre_off += (size_t)snprintf(pre_buf + *pre_off, pre_cap - *pre_off,
-					"\t\tiifname != \"lo\" ip6 saddr %s@acl6_%d %s dport { %s } drop comment \"lumen_acl6_%d\"\n",
-					is_allow ? "!= " : "", rule_idx, lp, lports, rule_idx);
+			if (v6_el.len > 0) {
+				sb_appendf(chain_sb,
+					"\t\t%s%sip6 saddr %s@acl6_%d %s dport { %s } drop comment \"lumen_acl6_%d\"\n",
+					state_pfx, d6, is_allow ? "!= " : "", rule_idx, lp, ports_expr, rule_idx);
 			} else if (is_allow) {
-				/* Whitelist has only IPv4 entries -> block IPv6 on this port */
-				*pre_off += (size_t)snprintf(pre_buf + *pre_off, pre_cap - *pre_off,
-					"\t\tiifname != \"lo\" meta nfproto ipv6 %s dport { %s } drop comment \"lumen_acl6_%d\"\n",
-					lp, lports, rule_idx);
+				sb_appendf(chain_sb,
+					"\t\t%s%smeta nfproto ipv6 %s dport { %s } drop comment \"lumen_acl6_%d\"\n",
+					state_pfx, d6, lp, ports_expr, rule_idx);
 			}
 		}
 	}
+
+	sb_free(&v4_el);
+	sb_free(&v6_el);
 }
 
 static bool safe_nft_token(const char *s)
@@ -581,13 +746,34 @@ static void detect_lan_subnet_v4(char *lan_cidr, size_t cidr_sz, char *lan_dev, 
 		if (lan) {
 			const char *dev = uci_lookup_option_string(ctx, lan, "device");
 			const char *ip = uci_lookup_option_string(ctx, lan, "ipaddr");
+			const char *nm = uci_lookup_option_string(ctx, lan, "netmask");
 			if (dev && dev[0]) snprintf(lan_dev, dev_sz, "%s", dev);
 			if (ip && ip[0]) {
-				struct in_addr a;
-				if (inet_pton(AF_INET, ip, &a) == 1) {
-					uint8_t *b = (uint8_t *)&a.s_addr;
-					snprintf(lan_cidr, cidr_sz, "%u.%u.%u.0/24", b[0], b[1], b[2]);
+				char ip_copy[64];
+				snprintf(ip_copy, sizeof(ip_copy), "%s", ip);
+				int plen = 24;
+				char *sl = strchr(ip_copy, '/');
+				if (sl) {
+					*sl = '\0';
+					int p = atoi(sl + 1);
+					if (p >= 8 && p <= 32) plen = p;
+				} else if (nm && nm[0]) {
+					struct in_addr ma;
+					if (inet_pton(AF_INET, nm, &ma) == 1) {
+						uint32_t mh = ntohl(ma.s_addr);
+						int bits = 0;
+						while (mh & 0x80000000u) {
+							bits++;
+							mh <<= 1;
+						}
+						if (bits >= 8 && bits <= 32) plen = bits;
+					}
 				}
+				lumen_cidr_t lc;
+				char raw_cidr[80];
+				snprintf(raw_cidr, sizeof(raw_cidr), "%s/%d", ip_copy, plen);
+				if (lumen_parse_cidr(raw_cidr, &lc))
+					format_canonical_cidr(&lc, lan_cidr, cidr_sz);
 			}
 		}
 	}
@@ -687,16 +873,17 @@ int lumen_cmd_compile(void)
 		}
 	}
 
-	/* Collect pure-nftables & kernel ACL buffers */
-	size_t sets_cap = 32768, pre_cap = 32768, dnat_cap = 32768, snat_cap = 16384;
-	char *sets_buf = calloc(1, sets_cap);
-	char *pre_buf  = calloc(1, pre_cap);
-	char *dnat_buf = calloc(1, dnat_cap);
-	char *snat_buf = calloc(1, snat_cap);
-	size_t sets_off = 0, pre_off = 0, dnat_off = 0, snat_off = 0;
+	sb_t sets_sb, in_acl_sb, fwd_acl_sb, dnat_sb, snat_sb;
+	sb_init(&sets_sb);
+	sb_init(&in_acl_sb);
+	sb_init(&fwd_acl_sb);
+	sb_init(&dnat_sb);
+	sb_init(&snat_sb);
 
-	char wan_v4[64] = {0}, lan_cidr[64] = {0}, lan_dev[64] = {0};
+	char wan_v4[64] = {0}, pub_v6[64] = {0}, wan_dev[64] = {0}, lan_cidr[64] = {0}, lan_dev[64] = {0};
 	lumen_detect_ip(4, "iface", "wan", wan_v4, sizeof(wan_v4), NULL, 0);
+	lumen_detect_ip(6, "iface", "auto", pub_v6, sizeof(pub_v6), NULL, 0);
+	resolve_openwrt_l3_dev("wan", wan_dev, sizeof(wan_dev));
 	detect_lan_subnet_v4(lan_cidr, sizeof(lan_cidr), lan_dev, sizeof(lan_dev));
 
 	/* 2. Port Forwarding (Cross-stack splice relay + Pure nftables) */
@@ -718,8 +905,12 @@ int lumen_cmd_compile(void)
 		char acl_csv[1536];
 		uci_opt_csv(ctx, s, "acl_cidr", acl_csv, sizeof(acl_csv));
 
-		if (!lports[0] || !tip[0] || base_tport <= 0 || base_tport > 65535)
+		if (!lports[0] || !tip[0] || base_tport < 0 || base_tport > 65535)
 			continue;
+
+		bool is_single_lport = (strchr(lports, ',') == NULL && strchr(lports, '-') == NULL);
+		if (base_tport == 0 && is_single_lport)
+			base_tport = atoi(lports);
 
 		bool do_tcp = (strstr(proto, "tcp") != NULL || strcmp(proto, "both") == 0);
 		bool do_udp = (strstr(proto, "udp") != NULL || strcmp(proto, "both") == 0);
@@ -727,24 +918,38 @@ int lumen_cmd_compile(void)
 		if (strcmp(mode, "nft_v4") == 0 && safe_nft_token(lports) && safe_nft_token(tip)) {
 			struct in_addr a4;
 			if (inet_pton(AF_INET, tip, &a4) != 1) continue;
+
+			char tport_expr[128];
+			if (is_single_lport && base_tport > 0)
+				snprintf(tport_expr, sizeof(tport_expr), "%d", base_tport);
+			else
+				snprintf(tport_expr, sizeof(tport_expr), "%s", lports);
+
 			if (acl_csv[0] && (strcmp(acl_mode, "allow") == 0 || strcmp(acl_mode, "deny") == 0)) {
-				append_table_acl_rules(++acl_rule_idx, acl_mode, acl_csv, 4, do_tcp, do_udp, lports,
-					sets_buf, sets_cap, &sets_off, pre_buf, pre_cap, &pre_off);
+				char dmatch4[160];
+				snprintf(dmatch4, sizeof(dmatch4), "ct status dnat ip daddr %s ", tip);
+				append_acl_sets_and_chain_rules(++acl_rule_idx, acl_mode, acl_csv, 4, do_tcp, do_udp,
+					tport_expr, true, dmatch4, NULL, &sets_sb, &fwd_acl_sb);
 			}
+
+			char wan_match[128];
+			if (wan_v4[0])
+				snprintf(wan_match, sizeof(wan_match), "ip daddr %s", wan_v4);
+			else if (wan_dev[0])
+				snprintf(wan_match, sizeof(wan_match), "iifname \"%s\"", wan_dev);
+			else
+				snprintf(wan_match, sizeof(wan_match), "iifname != \"%s\" iifname != \"lo\"", lan_dev);
+
 			const char *protos[2] = { do_tcp ? "tcp" : NULL, do_udp ? "udp" : NULL };
 			for (int pi = 0; pi < 2; pi++) {
 				if (!protos[pi]) continue;
 				const char *lp = protos[pi];
-				bool is_single = (strchr(lports, ',') == NULL && strchr(lports, '-') == NULL);
-				if (is_single) {
-					dnat_off += (size_t)snprintf(dnat_buf + dnat_off, dnat_cap - dnat_off,
-						"\t\tiifname != \"%s\" fib daddr type local %s dport %s dnat ip to %s:%d comment \"lumen_%s\"\n",
-						lan_dev, lp, lports, tip, base_tport, s->e.name);
+				if (is_single_lport && base_tport > 0) {
+					sb_appendf(&dnat_sb,
+						"\t\t%s %s dport %s dnat ip to %s:%d comment \"lumen_%s\"\n",
+						wan_match, lp, lports, tip, base_tport, s->e.name);
 					if (wan_v4[0]) {
-						dnat_off += (size_t)snprintf(dnat_buf + dnat_off, dnat_cap - dnat_off,
-							"\t\tiifname \"%s\" ip daddr %s %s dport %s dnat ip to %s:%d comment \"lumen_hp_%s\"\n",
-							lan_dev, wan_v4, lp, lports, tip, base_tport, s->e.name);
-						snat_off += (size_t)snprintf(snat_buf + snat_off, snat_cap - snat_off,
+						sb_appendf(&snat_sb,
 							"\t\tip saddr %s ip daddr %s %s dport %d masquerade comment \"lumen_snat_%s\"\n",
 							lan_cidr, tip, lp, base_tport, s->e.name);
 					}
@@ -753,9 +958,9 @@ int lumen_cmd_compile(void)
 							tip, lp, base_tport, s->e.name, lp);
 					}
 				} else {
-					dnat_off += (size_t)snprintf(dnat_buf + dnat_off, dnat_cap - dnat_off,
-						"\t\tiifname != \"%s\" fib daddr type local %s dport { %s } dnat ip to %s comment \"lumen_%s\"\n",
-						lan_dev, lp, lports, tip, s->e.name);
+					sb_appendf(&dnat_sb,
+						"\t\t%s %s dport { %s } dnat ip to %s comment \"lumen_%s\"\n",
+						wan_match, lp, lports, tip, s->e.name);
 					if (open_fw) {
 						fprintf(fnft_fwd, "ct state new ip daddr %s %s dport { %s } ct status dnat accept comment \"lumen_fw_%s_%s\"\n",
 							tip, lp, lports, s->e.name, lp);
@@ -767,12 +972,29 @@ int lumen_cmd_compile(void)
 		}
 
 		if (strcmp(mode, "nft_v6") == 0 && safe_nft_token(lports) && safe_nft_token(tip)) {
-			if (acl_csv[0] && (strcmp(acl_mode, "allow") == 0 || strcmp(acl_mode, "deny") == 0)) {
-				append_table_acl_rules(++acl_rule_idx, acl_mode, acl_csv, 6, do_tcp, do_udp, lports,
-					sets_buf, sets_cap, &sets_off, pre_buf, pre_cap, &pre_off);
-			}
-			const char *protos[2] = { do_tcp ? "tcp" : NULL, do_udp ? "udp" : NULL };
 			bool is_suffix = (strncmp(tip, "::", 2) == 0 && strlen(tip) > 2);
+			if (!is_suffix) {
+				struct in6_addr a6;
+				if (inet_pton(AF_INET6, tip, &a6) != 1) continue;
+			}
+
+			char tport_expr[128];
+			if (!is_suffix && is_single_lport && base_tport > 0)
+				snprintf(tport_expr, sizeof(tport_expr), "%d", base_tport);
+			else
+				snprintf(tport_expr, sizeof(tport_expr), "%s", lports);
+
+			if (acl_csv[0] && (strcmp(acl_mode, "allow") == 0 || strcmp(acl_mode, "deny") == 0)) {
+				char dmatch6[288];
+				if (is_suffix)
+					snprintf(dmatch6, sizeof(dmatch6), "iifname != \"%s\" ip6 daddr & ::ffff:ffff:ffff:ffff == %s ", lan_dev, tip);
+				else
+					snprintf(dmatch6, sizeof(dmatch6), "iifname != \"%s\" ip6 daddr %s ", lan_dev, tip);
+				append_acl_sets_and_chain_rules(++acl_rule_idx, acl_mode, acl_csv, 6, do_tcp, do_udp,
+					tport_expr, true, NULL, dmatch6, &sets_sb, &fwd_acl_sb);
+			}
+
+			const char *protos[2] = { do_tcp ? "tcp" : NULL, do_udp ? "udp" : NULL };
 			for (int pi = 0; pi < 2; pi++) {
 				if (!protos[pi]) continue;
 				const char *lp = protos[pi];
@@ -783,16 +1005,13 @@ int lumen_cmd_compile(void)
 						nft_cnt++;
 					}
 				} else {
-					struct in6_addr a6;
-					if (inet_pton(AF_INET6, tip, &a6) != 1) continue;
-					bool is_single = (strchr(lports, ',') == NULL && strchr(lports, '-') == NULL);
-					if (is_single && atoi(lports) != base_tport) {
-						dnat_off += (size_t)snprintf(dnat_buf + dnat_off, dnat_cap - dnat_off,
-							"\t\tfib daddr type local %s dport %s dnat ip6 to [%s]:%d comment \"lumen_v6dnat_%s\"\n",
-							lp, lports, tip, base_tport, s->e.name);
+					if (is_single_lport && base_tport > 0 && atoi(lports) != base_tport && pub_v6[0]) {
+						sb_appendf(&dnat_sb,
+							"\t\tip6 daddr %s %s dport %s dnat ip6 to [%s]:%d comment \"lumen_v6dnat_%s\"\n",
+							pub_v6, lp, lports, tip, base_tport, s->e.name);
 					}
 					if (open_fw) {
-						if (is_single)
+						if (is_single_lport && base_tport > 0)
 							fprintf(fnft_fwd, "ct state new ip6 daddr %s %s dport %d accept comment \"lumen_fw_v6_%s_%s\"\n",
 								tip, lp, base_tport, s->e.name, lp);
 						else
@@ -812,8 +1031,8 @@ int lumen_cmd_compile(void)
 		else if (strcmp(mode, "v4_to_v6") == 0) { fam_str = "ipv4"; fw_nfproto = 4; }
 
 		if (safe_nft_token(lports) && acl_csv[0] && (strcmp(acl_mode, "allow") == 0 || strcmp(acl_mode, "deny") == 0)) {
-			append_table_acl_rules(++acl_rule_idx, acl_mode, acl_csv, fw_nfproto, do_tcp, do_udp, lports,
-				sets_buf, sets_cap, &sets_off, pre_buf, pre_cap, &pre_off);
+			append_acl_sets_and_chain_rules(++acl_rule_idx, acl_mode, acl_csv, fw_nfproto, do_tcp, do_udp,
+				lports, false, NULL, NULL, &sets_sb, &in_acl_sb);
 		}
 
 		char pbuf[256];
@@ -831,7 +1050,7 @@ int lumen_cmd_compile(void)
 			if (p_start <= 0 || p_end < p_start || p_end > 65535 || (p_end - p_start) > 64)
 				continue;
 			for (int p = p_start; p <= p_end; p++) {
-				int tp = base_tport + (p - p_start);
+				int tp = (base_tport > 0) ? (base_tport + (p - p_start)) : p;
 				if (tp <= 0 || tp > 65535) continue;
 				fprintf(fconf, "relay\t%s\t%s\t%d\t%s\t%s\t%d\t%s\t%s\n",
 					rname[0] ? rname : s->e.name, fam_str, p, proto, tip, tp,
@@ -861,13 +1080,14 @@ int lumen_cmd_compile(void)
 		if (strcmp(s->type, "proxy") != 0 || !uci_opt_bool(ctx, s, "enabled", true))
 			continue;
 
-		char pname[64], cid[64], path_pfx[128], rtarget[256], hover[128], bauth[160];
+		char pname[64], cid[64], path_pfx[128], rtarget[256], hover[128], bauth[160], chdrs[512];
 		sanitize_tsv_field(uci_opt_str(ctx, s, "name", s->e.name), pname, sizeof(pname));
 		const char *lfam = uci_opt_str(ctx, s, "listen_family", "dual");
 		int lport = atoi(uci_opt_str(ctx, s, "listen_port", "0"));
 		bool tls = uci_opt_bool(ctx, s, "tls", true);
 		sanitize_tsv_field(uci_opt_str(ctx, s, "cert_id", "-"), cid, sizeof(cid));
 		sanitize_tsv_field(uci_opt_str(ctx, s, "path_prefix", "/"), path_pfx, sizeof(path_pfx));
+		bool strip_pfx = uci_opt_bool(ctx, s, "strip_prefix", false);
 		const char *pmode = uci_opt_str(ctx, s, "mode", "proxy");
 		const char *burl = uci_opt_str(ctx, s, "backend_url", "");
 		bool tls_insec = uci_opt_bool(ctx, s, "tls_insecure", true);
@@ -875,6 +1095,7 @@ int lumen_cmd_compile(void)
 		int rcode = atoi(uci_opt_str(ctx, s, "redirect_code", "301"));
 		sanitize_tsv_field(uci_opt_str(ctx, s, "host_override", "-"), hover, sizeof(hover));
 		sanitize_tsv_field(uci_opt_str(ctx, s, "basic_auth", "-"), bauth, sizeof(bauth));
+		uci_opt_pipe_headers(ctx, s, "custom_header", chdrs, sizeof(chdrs));
 		bool open_fw = uci_opt_bool(ctx, s, "open_fw", true);
 		const char *acl_mode = uci_opt_str(ctx, s, "acl_mode", "none");
 		const char *acl_action = uci_opt_str(ctx, s, "acl_action", "403");
@@ -905,9 +1126,9 @@ int lumen_cmd_compile(void)
 		char *save = NULL;
 		for (char *dtok = strtok_r(dom_csv, ",;", &save); dtok; dtok = strtok_r(NULL, ",;", &save)) {
 			char clean_dom[128];
-			normalize_domain_token(dtok, clean_dom, sizeof(clean_dom));
+			lumen_normalize_domain(dtok, clean_dom, sizeof(clean_dom));
 			if (!clean_dom[0]) continue;
-			fprintf(fconf, "proxy\t%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%u\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n",
+			fprintf(fconf, "proxy\t%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%u\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
 				pname[0] ? pname : s->e.name, lfam, lport, tls ? 1 : 0,
 				cid[0] ? cid : "-", clean_dom, path_pfx,
 				pmode, btls ? 1 : 0, tls_insec ? 1 : 0,
@@ -915,13 +1136,14 @@ int lumen_cmd_compile(void)
 				rtarget[0] ? rtarget : "-", rcode == 302 ? 302 : 301,
 				hover[0] ? hover : "-", bauth[0] ? bauth : "-",
 				acl_csv[0] ? acl_mode : "none", acl_csv[0] ? acl_csv : "-",
-				acl_action[0] ? acl_action : "403");
+				acl_action[0] ? acl_action : "403",
+				strip_pfx ? 1 : 0, chdrs[0] ? chdrs : "-");
 			proxy_cnt++;
 			emitted_for_rule++;
 		}
 
 		if (emitted_for_rule == 0) {
-			fprintf(fconf, "proxy\t%s\t%s\t%d\t%d\t%s\t*\t%s\t%s\t%d\t%d\t%s\t%u\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n",
+			fprintf(fconf, "proxy\t%s\t%s\t%d\t%d\t%s\t*\t%s\t%s\t%d\t%d\t%s\t%u\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
 				pname[0] ? pname : s->e.name, lfam, lport, tls ? 1 : 0,
 				cid[0] ? cid : "-", path_pfx,
 				pmode, btls ? 1 : 0, tls_insec ? 1 : 0,
@@ -929,7 +1151,8 @@ int lumen_cmd_compile(void)
 				rtarget[0] ? rtarget : "-", rcode == 302 ? 302 : 301,
 				hover[0] ? hover : "-", bauth[0] ? bauth : "-",
 				acl_csv[0] ? acl_mode : "none", acl_csv[0] ? acl_csv : "-",
-				acl_action[0] ? acl_action : "403");
+				acl_action[0] ? acl_action : "403",
+				strip_pfx ? 1 : 0, chdrs[0] ? chdrs : "-");
 			proxy_cnt++;
 		}
 
@@ -959,9 +1182,8 @@ int lumen_cmd_compile(void)
 		fprintf(fnft_in, "%stcp dport %d accept comment \"lumen_fw_pxy_%d\"\n", nfm, opened_proxy[k].port, opened_proxy[k].port);
 	}
 
-	/* Auto HTTP-01 listener on port 80 if ACME http01 cert is enabled without a port-80 proxy */
 	if (need_http01_port80 && !has_proxy_port80) {
-		fprintf(fconf, "proxy\tacme_http01\tdual\t80\t0\t-\t*\t/\tredirect\t0\t0\t-\t80\t%s%s{host}{uri}\t301\t-\t-\tnone\t-\t403\n",
+		fprintf(fconf, "proxy\tacme_http01\tdual\t80\t0\t-\t*\t/\tredirect\t0\t0\t-\t80\t%s%s{host}{uri}\t301\t-\t-\tnone\t-\t403\t0\t-\n",
 			"https", "://");
 		fprintf(fnft_in, "tcp dport 80 accept comment \"lumen_fw_acme_http01\"\n");
 		proxy_cnt++;
@@ -974,21 +1196,27 @@ int lumen_cmd_compile(void)
 	rename(fwin_tmp, LUMEN_NFT_FW4_IN);
 	rename(fwfwd_tmp, LUMEN_NFT_FW4_FWD);
 
-	/* Write `table inet lumen` if any kernel ACL sets, DNAT, or Hairpin SNAT rules exist */
-	if (sets_off > 0 || pre_off > 0 || dnat_off > 0 || snat_off > 0) {
+	if (sets_sb.len > 0 || in_acl_sb.len > 0 || fwd_acl_sb.len > 0 || dnat_sb.len > 0 || snat_sb.len > 0) {
 		FILE *fnft = fopen(nft_tmp, "w");
 		if (fnft) {
 			fprintf(fnft, "table inet lumen {\n");
-			if (sets_off > 0)
-				fprintf(fnft, "%s", sets_buf);
-			if (pre_off > 0) {
-				fprintf(fnft, "\tchain prerouting_acl {\n\t\ttype filter hook prerouting priority dstnat - 10; policy accept;\n%s\t}\n", pre_buf);
+			if (sets_sb.len > 0)
+				fprintf(fnft, "%s", sets_sb.data);
+			if (in_acl_sb.len > 0) {
+				fprintf(fnft, "\tchain input_acl {\n\t\ttype filter hook input priority filter - 10; policy accept;\n%s\t}\n",
+					in_acl_sb.data);
 			}
-			if (dnat_off > 0) {
-				fprintf(fnft, "\tchain dstnat {\n\t\ttype nat hook prerouting priority dstnat - 5; policy accept;\n%s\t}\n", dnat_buf);
+			if (fwd_acl_sb.len > 0) {
+				fprintf(fnft, "\tchain forward_acl {\n\t\ttype filter hook forward priority filter - 10; policy accept;\n%s\t}\n",
+					fwd_acl_sb.data);
 			}
-			if (snat_off > 0) {
-				fprintf(fnft, "\tchain srcnat {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n%s\t}\n", snat_buf);
+			if (dnat_sb.len > 0) {
+				fprintf(fnft, "\tchain dstnat {\n\t\ttype nat hook prerouting priority dstnat - 5; policy accept;\n%s\t}\n",
+					dnat_sb.data);
+			}
+			if (snat_sb.len > 0) {
+				fprintf(fnft, "\tchain srcnat {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n%s\t}\n",
+					snat_sb.data);
 			}
 			fprintf(fnft, "}\n");
 			fclose(fnft);
@@ -998,10 +1226,11 @@ int lumen_cmd_compile(void)
 		unlink(LUMEN_NFT_MAIN);
 	}
 
-	free(sets_buf);
-	free(pre_buf);
-	free(dnat_buf);
-	free(snat_buf);
+	sb_free(&sets_sb);
+	sb_free(&in_acl_sb);
+	sb_free(&fwd_acl_sb);
+	sb_free(&dnat_sb);
+	sb_free(&snat_sb);
 	uci_free_context(ctx);
 
 	bool need_daemon = (relay_cnt > 0 || proxy_cnt > 0);
@@ -1016,9 +1245,9 @@ int lumen_cmd_save_manual_cert(const char *id, const char *cert_tmp, const char 
 		puts("{\"ok\":false,\"error\":\"invalid arguments\"}");
 		return 1;
 	}
-	char domains[16][128];
+	char domains[LUMEN_MAX_CERT_DOMAINS][128];
 	int dcnt = 0;
-	SSL_CTX *tctx = lumen_create_cert_ssl_ctx(cert_tmp, key_tmp, domains, &dcnt, 16);
+	SSL_CTX *tctx = lumen_create_cert_ssl_ctx(cert_tmp, key_tmp, domains, &dcnt, LUMEN_MAX_CERT_DOMAINS);
 	if (!tctx) {
 		unlink(cert_tmp);
 		unlink(key_tmp);
@@ -1071,6 +1300,84 @@ int lumen_cmd_save_manual_cert(const char *id, const char *cert_tmp, const char 
 	puts(json_object_to_json_string_ext(cinfo, JSON_C_TO_STRING_PLAIN));
 	json_object_put(cinfo);
 	return 0;
+}
+
+static void add_lan_host_unique(struct json_object *arr, const char *ip, const char *name)
+{
+	if (!ip || !ip[0]) return;
+	struct in_addr a4;
+	if (inet_pton(AF_INET, ip, &a4) != 1) return;
+	size_t n = json_object_array_length(arr);
+	if (n >= 64) return;
+	for (size_t i = 0; i < n; i++) {
+		struct json_object *it = json_object_array_get_idx(arr, i), *iv = NULL;
+		if (json_object_object_get_ex(it, "ip", &iv) && iv &&
+		    strcmp(json_object_get_string(iv), ip) == 0)
+			return;
+	}
+	struct json_object *ho = json_object_new_object();
+	json_object_object_add(ho, "ip", json_object_new_string(ip));
+	json_object_object_add(ho, "name", json_object_new_string((name && name[0] && strcmp(name, "*") != 0) ? name : ""));
+	json_object_array_add(arr, ho);
+}
+
+static struct json_object *collect_lan_hosts_json(void)
+{
+	struct json_object *arr = json_object_new_array();
+
+	/* 1. Static DHCP reservations in /etc/config/dhcp */
+	struct uci_context *dctx = uci_alloc_context();
+	struct uci_package *dpkg = NULL;
+	if (dctx && uci_load(dctx, "dhcp", &dpkg) == UCI_OK && dpkg) {
+		struct uci_element *e;
+		uci_foreach_element(&dpkg->sections, e) {
+			struct uci_section *s = uci_to_section(e);
+			if (strcmp(s->type, "host") != 0) continue;
+			const char *ip = uci_lookup_option_string(dctx, s, "ip");
+			const char *nm = uci_lookup_option_string(dctx, s, "name");
+			if (ip && ip[0])
+				add_lan_host_unique(arr, ip, nm);
+		}
+	}
+	if (dctx) uci_free_context(dctx);
+
+	/* 2. Active dnsmasq / odhcpd leases in /tmp/dhcp.leases */
+	FILE *fp = fopen("/tmp/dhcp.leases", "r");
+	if (fp) {
+		char line[256];
+		while (fgets(line, sizeof(line), fp)) {
+			char exp[32], mac[32], ip[64], host[96];
+			if (sscanf(line, "%31s %31s %63s %95s", exp, mac, ip, host) >= 4)
+				add_lan_host_unique(arr, ip, host);
+		}
+		fclose(fp);
+	}
+	return arr;
+}
+
+static struct json_object *collect_active_ifaces_json(void)
+{
+	struct json_object *arr = json_object_new_array();
+	struct ifaddrs *ifa = NULL;
+	if (getifaddrs(&ifa) != 0 || !ifa)
+		return arr;
+	for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+		if (!p->ifa_name || !(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK))
+			continue;
+		if (strncmp(p->ifa_name, "veth", 4) == 0 || strncmp(p->ifa_name, "ifb", 3) == 0)
+			continue;
+		bool dup = false;
+		for (size_t i = 0; i < json_object_array_length(arr); i++) {
+			if (strcmp(json_object_get_string(json_object_array_get_idx(arr, i)), p->ifa_name) == 0) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup && json_object_array_length(arr) < 32)
+			json_object_array_add(arr, json_object_new_string(p->ifa_name));
+	}
+	freeifaddrs(ifa);
+	return arr;
 }
 
 int lumen_cmd_status(void)
@@ -1148,8 +1455,9 @@ int lumen_cmd_status(void)
 	compute_ipv6_prefix(pub6, 48, pfx48, sizeof(pfx48));
 	detect_lan_subnet_v4(lan_cidr, sizeof(lan_cidr), lan_dev, sizeof(lan_dev));
 
-	struct stat st_in;
-	bool has_fw4_rules = (stat(LUMEN_NFT_FW4_IN, &st_in) == 0 && st_in.st_size > 0);
+	struct stat st_in, st_fwd;
+	bool has_fw4_rules = (stat(LUMEN_NFT_FW4_IN, &st_in) == 0 && st_in.st_size > 0) ||
+	                     (stat(LUMEN_NFT_FW4_FWD, &st_fwd) == 0 && st_fwd.st_size > 0);
 	bool nft_active = (system("nft list table inet lumen >/dev/null 2>&1") == 0) || has_fw4_rules;
 
 	json_object_object_add(root, "ok", json_object_new_boolean(1));
@@ -1176,6 +1484,9 @@ int lumen_cmd_status(void)
 	json_object_object_add(root, "stats", running ? lumen_load_json_file_obj(LUMEN_DEFAULT_STATS) : json_object_new_object());
 	json_object_object_add(root, "ddns", lumen_load_json_file_obj(LUMEN_DDNS_STATE));
 	json_object_object_add(root, "certs", cert_map);
+	json_object_object_add(root, "acme_job", lumen_load_json_file_obj(LUMEN_ACME_JOB_STATE));
+	json_object_object_add(root, "lan_hosts", collect_lan_hosts_json());
+	json_object_object_add(root, "ifaces", collect_active_ifaces_json());
 
 	puts(json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN));
 	json_object_put(root);

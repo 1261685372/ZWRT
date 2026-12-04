@@ -8,6 +8,8 @@
 #include "lumend.h"
 #include <uci.h>
 
+void lumen_normalize_domain(const char *raw, char *out, size_t out_sz);
+
 void lumen_split_fqdn(struct uci_package *pkg, const char *fqdn_in,
                       char *rr_out, size_t rr_sz, char *root_out, size_t root_sz);
 

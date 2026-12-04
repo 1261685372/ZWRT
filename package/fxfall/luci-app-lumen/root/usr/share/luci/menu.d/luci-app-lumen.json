@@ -11,7 +11,7 @@
 		}
 	},
 	"admin/services/lumen/ddns": {
-		"title": "动态域名 (DDNS)",
+		"title": "动态域名",
 		"order": 10,
 		"action": {
 			"type": "view",
@@ -43,7 +43,7 @@
 		}
 	},
 	"admin/services/lumen/system": {
-		"title": "全局与备份日志",
+		"title": "服务与维护",
 		"order": 50,
 		"action": {
 			"type": "view",

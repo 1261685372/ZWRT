@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * acme_ddns.c - Pure-C11 DDNS Synchronizer & RFC 8555 ACME v2 Certificate Client
- * Supports Let's Encrypt Production & Staging, DNS-01 (Wildcard, 22 Providers) & HTTP-01.
+ * Supports Let's Encrypt Production & Staging, sequential multi-SAN DNS-01 (Wildcard + Apex
+ * across all 22 Providers without TXT RRset overwrite) & HTTP-01, with live progress state.
  */
 #include "ctl_internal.h"
 
@@ -25,21 +26,32 @@ static bool uci_bool(struct uci_context *ctx, struct uci_section *s, const char 
 	return (strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0 || strcasecmp(v, "yes") == 0);
 }
 
-static void uci_csv(struct uci_context *ctx, struct uci_section *s, const char *k, char *out, size_t out_sz)
+static void uci_normalized_dom_csv(struct uci_context *ctx, struct uci_section *s, const char *k, char *out, size_t out_sz)
 {
 	out[0] = '\0';
 	struct uci_option *o = uci_lookup_option(ctx, s, k);
 	if (!o) return;
 	size_t off = 0;
+
 	if (o->type == UCI_TYPE_STRING && o->v.string) {
-		for (const char *p = o->v.string; *p && off + 1 < out_sz; p++)
-			out[off++] = (*p == ' ' || *p == ';') ? ',' : *p;
-		out[off] = '\0';
+		char buf[1024];
+		snprintf(buf, sizeof(buf), "%s", o->v.string);
+		char *save = NULL;
+		for (char *tok = strtok_r(buf, " ,;\t\r\n", &save); tok; tok = strtok_r(NULL, " ,;\t\r\n", &save)) {
+			char clean[192];
+			lumen_normalize_domain(tok, clean, sizeof(clean));
+			if (!clean[0]) continue;
+			int w = snprintf(out + off, out_sz - off, "%s%s", off ? "," : "", clean);
+			if (w > 0 && off + (size_t)w < out_sz) off += (size_t)w;
+		}
 	} else if (o->type == UCI_TYPE_LIST) {
 		struct uci_element *e;
 		uci_foreach_element(&o->v.list, e) {
 			if (!e->name || !e->name[0]) continue;
-			int w = snprintf(out + off, out_sz - off, "%s%s", off ? "," : "", e->name);
+			char clean[192];
+			lumen_normalize_domain(e->name, clean, sizeof(clean));
+			if (!clean[0]) continue;
+			int w = snprintf(out + off, out_sz - off, "%s%s", off ? "," : "", clean);
 			if (w > 0 && off + (size_t)w < out_sz) off += (size_t)w;
 		}
 	}
@@ -51,6 +63,32 @@ static const char *jget_str(struct json_object *obj, const char *k)
 	if (obj && json_object_object_get_ex(obj, k, &v) && v)
 		return json_object_get_string(v);
 	return "";
+}
+
+static void write_acme_job_progress(const char *cid, bool running, bool ok, const char *stage, const char *err_msg, int days_left)
+{
+	mkdir(LUMEN_RUNTIME_DIR, 0755);
+	struct json_object *j = json_object_new_object();
+	json_object_object_add(j, "id", json_object_new_string(cid ? cid : ""));
+	json_object_object_add(j, "running", json_object_new_boolean(running));
+	json_object_object_add(j, "done", json_object_new_boolean(!running));
+	json_object_object_add(j, "ok", json_object_new_boolean(ok));
+	json_object_object_add(j, "stage", json_object_new_string(stage ? stage : ""));
+	if (err_msg && err_msg[0])
+		json_object_object_add(j, "error", json_object_new_string(err_msg));
+	if (days_left >= 0)
+		json_object_object_add(j, "days_left", json_object_new_int(days_left));
+	json_object_object_add(j, "updated_at", json_object_new_int64((int64_t)time(NULL)));
+
+	char tmp[280];
+	snprintf(tmp, sizeof(tmp), "%s.tmp.%d", LUMEN_ACME_JOB_STATE, (int)getpid());
+	if (json_object_to_file_ext(tmp, j, JSON_C_TO_STRING_PLAIN) == 0) {
+		chmod(tmp, 0644);
+		rename(tmp, LUMEN_ACME_JOB_STATE);
+	} else {
+		unlink(tmp);
+	}
+	json_object_put(j);
 }
 
 /* ========================= DDNS Engine ========================= */
@@ -91,7 +129,7 @@ int lumen_cmd_ddns_sync(const char *only_id, bool force)
 		bool v6_en = uci_bool(ctx, s, "ipv6_enable", true);
 
 		char dom_csv[768];
-		uci_csv(ctx, s, "domain", dom_csv, sizeof(dom_csv));
+		uci_normalized_dom_csv(ctx, s, "domain", dom_csv, sizeof(dom_csv));
 		if (!dom_csv[0] || (!v4_en && !v6_en))
 			continue;
 
@@ -239,7 +277,6 @@ static int acme_signed_post(acme_sess_t *s, const char *url, const char *payload
 		if (resp->replay_nonce[0])
 			snprintf(s->nonce, sizeof(s->nonce), "%s", resp->replay_nonce);
 
-		/* Automatic retry once on badNonce (HTTP 400 urn:ietf:params:acme:error:badNonce) */
 		if (resp->status == 400 && resp->body && strstr(resp->body, "badNonce") != NULL && attempt == 0) {
 			lumen_http_resp_free(resp);
 			continue;
@@ -251,15 +288,29 @@ static int acme_signed_post(acme_sess_t *s, const char *url, const char *payload
 
 typedef struct {
 	bool active;
-	char fqdn[192];
+	char fqdn[256];
 	char root[128];
 	char rr[128];
 	char val[128];
 	char http01_file[320];
 } acme_cleanup_t;
 
+static void cleanup_one_challenge(acme_cleanup_t *cl, const char *prov, const char *aid, const char *asec, const char *ext)
+{
+	if (!cl || !cl->active)
+		return;
+	if (cl->http01_file[0]) {
+		unlink(cl->http01_file);
+	} else if (cl->fqdn[0]) {
+		char derr[128];
+		lumen_dns_record_op(true, prov, aid, asec, ext, cl->root, cl->rr,
+		                    cl->fqdn, "TXT", cl->val, 60, derr, sizeof(derr));
+	}
+	cl->active = false;
+}
+
 static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, struct uci_section *s,
-                          bool force, bool *did_renew, char *err, size_t err_sz)
+                          bool force, bool track_job, bool *did_renew, char *err, size_t err_sz)
 {
 	const char *cid = s->e.name;
 	if (did_renew) *did_renew = false;
@@ -281,7 +332,7 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 	}
 
 	char dom_csv[768];
-	uci_csv(ctx, s, "domain", dom_csv, sizeof(dom_csv));
+	uci_normalized_dom_csv(ctx, s, "domain", dom_csv, sizeof(dom_csv));
 	if (!dom_csv[0]) {
 		snprintf(err, err_sz, "certificate domain list is empty");
 		return -1;
@@ -293,7 +344,7 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 	const char *aid = uci_str(ctx, s, "api_id", "");
 	const char *asec = uci_str(ctx, s, "api_secret", "");
 	const char *ext = uci_str(ctx, s, "ext_param", "");
-	int dns_wait = atoi(uci_str(ctx, s, "dns_wait", "25"));
+	int dns_wait = atoi(uci_str(ctx, s, "dns_wait", "20"));
 	if (dns_wait < 5) dns_wait = 5;
 	if (dns_wait > 120) dns_wait = 120;
 
@@ -309,6 +360,9 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 	mkdir(LUMEN_ETC_DIR "/state", 0700);
 	mkdir(LUMEN_ACME_HTTP01_DIR, 0755);
 	mkdir(cdir, 0700);
+
+	if (track_job)
+		write_acme_job_progress(cid, true, false, "正在连接 Let's Encrypt ACME 目录并初始化账户...", NULL, -1);
 
 	acme_sess_t sess;
 	memset(&sess, 0, sizeof(sess));
@@ -369,6 +423,9 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 	lumen_http_resp_free(&aresp);
 
 	/* 3. Create New Order */
+	if (track_job)
+		write_acme_job_progress(cid, true, false, "正在创建证书签发订单...", NULL, -1);
+
 	struct json_object *ord_req = json_object_new_object();
 	struct json_object *idents = json_object_new_array();
 	char dcopy[768];
@@ -404,19 +461,20 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 	struct json_object *authz_arr = NULL;
 	json_object_object_get_ex(oresp.json, "authorizations", &authz_arr);
 	int n_authz = authz_arr ? (int)json_object_array_length(authz_arr) : 0;
-	char authz_urls[16][384];
-	char chal_urls[16][384];
-	acme_cleanup_t cleanups[16];
-	memset(cleanups, 0, sizeof(cleanups));
-	memset(chal_urls, 0, sizeof(chal_urls));
-	if (n_authz > 16) n_authz = 16;
+	char authz_urls[LUMEN_MAX_CERT_DOMAINS][384];
+	if (n_authz > LUMEN_MAX_CERT_DOMAINS) n_authz = LUMEN_MAX_CERT_DOMAINS;
 	for (int i = 0; i < n_authz; i++)
 		snprintf(authz_urls[i], sizeof(authz_urls[i]), "%s", json_object_get_string(json_object_array_get_idx(authz_arr, i)));
 	lumen_http_resp_free(&oresp);
 
-	/* 4. Provision DNS-01 TXT or HTTP-01 tokens for all pending authorizations */
+	/*
+	 * 4 & 5. Sequential per-authorization provisioning + validation + immediate cleanup:
+	 * Guarantees `*.example.com` + `example.com` (sharing `_acme-challenge.example.com`)
+	 * NEVER overwrite each other's TXT records on single-RRset DNS APIs (HuaweiCloud, GoDaddy, deSEC, etc.)!
+	 */
 	const char *want_type = (strcmp(chal_mode, "http01") == 0) ? "http-01" : "dns-01";
-	bool need_dns_sleep = false;
+	acme_cleanup_t cur_cl;
+	memset(&cur_cl, 0, sizeof(cur_cl));
 	int rc = -1;
 
 	for (int i = 0; i < n_authz; i++) {
@@ -431,71 +489,86 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 			lumen_http_resp_free(&zresp);
 			continue;
 		}
+
 		struct json_object *id_obj = NULL, *chals = NULL;
 		json_object_object_get_ex(zresp.json, "identifier", &id_obj);
 		json_object_object_get_ex(zresp.json, "challenges", &chals);
-		const char *ident_dom = jget_str(id_obj, "value");
-		const char *tok_str = NULL, *curl_str = NULL;
+		char ident_dom[192] = {0};
+		snprintf(ident_dom, sizeof(ident_dom), "%s", jget_str(id_obj, "value"));
+
+		char tok_str[192] = {0}, chal_url[384] = {0};
 		if (chals && json_object_is_type(chals, json_type_array)) {
 			for (size_t k = 0; k < json_object_array_length(chals); k++) {
 				struct json_object *co = json_object_array_get_idx(chals, k);
 				if (strcmp(jget_str(co, "type"), want_type) == 0) {
-					tok_str = jget_str(co, "token");
-					curl_str = jget_str(co, "url");
+					snprintf(tok_str, sizeof(tok_str), "%s", jget_str(co, "token"));
+					snprintf(chal_url, sizeof(chal_url), "%s", jget_str(co, "url"));
 					break;
 				}
 			}
 		}
-		if (!tok_str || !curl_str) {
+		lumen_http_resp_free(&zresp);
+
+		if (!tok_str[0] || !chal_url[0]) {
 			snprintf(err, err_sz, "ACME challenge %s not offered for %s", want_type, ident_dom);
-			lumen_http_resp_free(&zresp);
 			goto cleanup;
 		}
-		snprintf(chal_urls[i], sizeof(chal_urls[i]), "%s", curl_str);
 
 		char key_auth[512] = {0}, dns01_val[128] = {0};
 		lumen_acme_jwk_info(sess.acct_key, tok_str, NULL, 0, key_auth, sizeof(key_auth), dns01_val, sizeof(dns01_val));
 
+		memset(&cur_cl, 0, sizeof(cur_cl));
 		if (strcmp(want_type, "http-01") == 0) {
-			snprintf(cleanups[i].http01_file, sizeof(cleanups[i].http01_file), "%s/%s", LUMEN_ACME_HTTP01_DIR, tok_str);
-			FILE *tf = fopen(cleanups[i].http01_file, "w");
+			if (track_job) {
+				char stg[320];
+				snprintf(stg, sizeof(stg), "正在准备 HTTP-01 验证文件 (%d/%d: %s)...", i + 1, n_authz, ident_dom);
+				write_acme_job_progress(cid, true, false, stg, NULL, -1);
+			}
+			snprintf(cur_cl.http01_file, sizeof(cur_cl.http01_file), "%s/%s", LUMEN_ACME_HTTP01_DIR, tok_str);
+			FILE *tf = fopen(cur_cl.http01_file, "w");
 			if (!tf) {
 				snprintf(err, err_sz, "cannot write HTTP-01 token file");
-				lumen_http_resp_free(&zresp);
 				goto cleanup;
 			}
 			fprintf(tf, "%s", key_auth);
 			fclose(tf);
-			chmod(cleanups[i].http01_file, 0644);
-			cleanups[i].active = true;
+			chmod(cur_cl.http01_file, 0644);
+			cur_cl.active = true;
 		} else {
+			if (track_job) {
+				char stg[320];
+				snprintf(stg, sizeof(stg), "正在通过云 API 写入 DNS TXT 记录 (%d/%d: %s)...", i + 1, n_authz, ident_dom);
+				write_acme_job_progress(cid, true, false, stg, NULL, -1);
+			}
 			const char *base_dom = (strncmp(ident_dom, "*.", 2) == 0) ? ident_dom + 2 : ident_dom;
-			snprintf(cleanups[i].fqdn, sizeof(cleanups[i].fqdn), "_acme-challenge.%s", base_dom);
-			lumen_split_fqdn(pkg, cleanups[i].fqdn, cleanups[i].rr, sizeof(cleanups[i].rr), cleanups[i].root, sizeof(cleanups[i].root));
-			snprintf(cleanups[i].val, sizeof(cleanups[i].val), "%s", dns01_val);
+			snprintf(cur_cl.fqdn, sizeof(cur_cl.fqdn), "_acme-challenge.%s", base_dom);
+			lumen_split_fqdn(pkg, cur_cl.fqdn, cur_cl.rr, sizeof(cur_cl.rr), cur_cl.root, sizeof(cur_cl.root));
+			snprintf(cur_cl.val, sizeof(cur_cl.val), "%s", dns01_val);
 			char derr[200];
-			if (lumen_dns_record_op(false, prov, aid, asec, ext, cleanups[i].root, cleanups[i].rr,
-			                        cleanups[i].fqdn, "TXT", dns01_val, 60, derr, sizeof(derr)) != 0) {
+			if (lumen_dns_record_op(false, prov, aid, asec, ext, cur_cl.root, cur_cl.rr,
+			                        cur_cl.fqdn, "TXT", dns01_val, 60, derr, sizeof(derr)) != 0) {
 				snprintf(err, err_sz, "DNS-01 TXT set failed: %s", derr);
-				lumen_http_resp_free(&zresp);
 				goto cleanup;
 			}
-			cleanups[i].active = true;
-			need_dns_sleep = true;
+			cur_cl.active = true;
+
+			lumen_log("INFO", "ACME [%s] (%d/%d) waiting %ds for DNS-01 TXT propagation", cid, i + 1, n_authz, dns_wait);
+			if (track_job) {
+				char stg[320];
+				snprintf(stg, sizeof(stg), "等待 DNS TXT 记录生效 (%d/%d: %s，等待 %d 秒)...", i + 1, n_authz, ident_dom, dns_wait);
+				write_acme_job_progress(cid, true, false, stg, NULL, -1);
+			}
+			sleep((unsigned int)dns_wait);
 		}
-		lumen_http_resp_free(&zresp);
-	}
 
-	if (need_dns_sleep) {
-		lumen_log("INFO", "ACME [%s] waiting %ds for DNS-01 propagation", cid, dns_wait);
-		sleep((unsigned int)dns_wait);
-	}
+		if (track_job) {
+			char stg[320];
+			snprintf(stg, sizeof(stg), "正在向 CA 提交并轮询验证结果 (%d/%d: %s)...", i + 1, n_authz, ident_dom);
+			write_acme_job_progress(cid, true, false, stg, NULL, -1);
+		}
 
-	/* 5. Notify ACME server & poll authorization validity */
-	for (int i = 0; i < n_authz; i++) {
-		if (!chal_urls[i][0]) continue;
 		lumen_http_resp_t tresp;
-		acme_signed_post(&sess, chal_urls[i], "{}", false, &tresp);
+		acme_signed_post(&sess, chal_url, "{}", false, &tresp);
 		lumen_http_resp_free(&tresp);
 
 		bool valid = false;
@@ -510,19 +583,24 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 				break;
 			}
 			if (strcmp(st, "invalid") == 0) {
-				snprintf(err, err_sz, "ACME validation rejected: %.160s", presp.body ? presp.body : "invalid");
+				snprintf(err, err_sz, "ACME validation rejected for %.80s: %.120s", ident_dom, presp.body ? presp.body : "invalid");
 				lumen_http_resp_free(&presp);
 				goto cleanup;
 			}
 			lumen_http_resp_free(&presp);
 		}
 		if (!valid) {
-			snprintf(err, err_sz, "ACME validation timed out");
+			snprintf(err, err_sz, "ACME validation timed out for %s", ident_dom);
 			goto cleanup;
 		}
+
+		cleanup_one_challenge(&cur_cl, prov, aid, asec, ext);
 	}
 
 	/* 6. Generate domain EC P-256 key, CSR & Finalize Order */
+	if (track_job)
+		write_acme_job_progress(cid, true, false, "验证已通过，正在生成 EC P-256 密钥并下载证书链...", NULL, -1);
+
 	char next_key[300], next_cert[300];
 	snprintf(next_key, sizeof(next_key), "%s.next", key_pem);
 	snprintf(next_cert, sizeof(next_cert), "%s.next", cert_pem);
@@ -596,16 +674,7 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 	rc = 0;
 
 cleanup:
-	for (int i = 0; i < n_authz; i++) {
-		if (!cleanups[i].active) continue;
-		if (cleanups[i].http01_file[0]) {
-			unlink(cleanups[i].http01_file);
-		} else if (cleanups[i].fqdn[0]) {
-			char derr[128];
-			lumen_dns_record_op(true, prov, aid, asec, ext, cleanups[i].root, cleanups[i].rr,
-			                    cleanups[i].fqdn, "TXT", cleanups[i].val, 60, derr, sizeof(derr));
-		}
-	}
+	cleanup_one_challenge(&cur_cl, prov, aid, asec, ext);
 	return rc;
 }
 
@@ -615,19 +684,21 @@ int lumen_cmd_acme_issue(const char *cert_id, bool force)
 	struct uci_package *pkg = NULL;
 	if (!ctx || !cert_id || !cert_id[0] || uci_load(ctx, "lumen", &pkg) != UCI_OK || !pkg) {
 		if (ctx) uci_free_context(ctx);
+		write_acme_job_progress(cert_id, false, false, "读取配置失败", "cannot load UCI lumen config", -1);
 		puts("{\"ok\":false,\"error\":\"cannot load UCI lumen config\"}");
 		return 1;
 	}
 	struct uci_section *s = uci_lookup_section(ctx, pkg, cert_id);
 	if (!s || strcmp(s->type, "cert") != 0) {
 		uci_free_context(ctx);
+		write_acme_job_progress(cert_id, false, false, "未找到对应证书配置节", "certificate section not found", -1);
 		puts("{\"ok\":false,\"error\":\"certificate section not found\"}");
 		return 1;
 	}
 
 	char err[256] = {0};
 	bool did_renew = false;
-	int rc = issue_one_cert(ctx, pkg, s, force, &did_renew, err, sizeof(err));
+	int rc = issue_one_cert(ctx, pkg, s, force, true, &did_renew, err, sizeof(err));
 	uci_free_context(ctx);
 
 	char cpath[280];
@@ -636,6 +707,12 @@ int lumen_cmd_acme_issue(const char *cert_id, bool force)
 	struct json_object *res = (rc == 0 && access(cpath, R_OK) == 0) ? lumen_cert_info_json(cpath) : json_object_new_object();
 	json_object_object_add(res, "ok", json_object_new_boolean(rc == 0));
 	json_object_object_add(res, "renewed", json_object_new_boolean(did_renew));
+
+	int dleft = -1;
+	struct json_object *dl_obj = NULL;
+	if (json_object_object_get_ex(res, "days_left", &dl_obj) && dl_obj)
+		dleft = json_object_get_int(dl_obj);
+
 	if (rc != 0) {
 		json_object_object_add(res, "error", json_object_new_string(err));
 		struct json_object *ce = json_object_new_object();
@@ -643,11 +720,13 @@ int lumen_cmd_acme_issue(const char *cert_id, bool force)
 		json_object_object_add(ce, "last_error", json_object_new_string(err));
 		json_object_object_add(ce, "updated_at", json_object_new_int64((int64_t)time(NULL)));
 		json_object_object_add(cstate, cert_id, ce);
+		write_acme_job_progress(cert_id, false, false, "证书签发失败", err, -1);
 	} else {
 		struct json_object *ce = json_object_get(res);
 		json_object_object_add(ce, "mode", json_object_new_string("acme"));
 		json_object_object_add(ce, "updated_at", json_object_new_int64((int64_t)time(NULL)));
 		json_object_object_add(cstate, cert_id, ce);
+		write_acme_job_progress(cert_id, false, true, "证书签发成功并已热加载生效", NULL, dleft);
 	}
 	lumen_save_json_file_obj(LUMEN_CERT_STATE, cstate);
 	json_object_put(cstate);
@@ -679,7 +758,7 @@ int lumen_cmd_acme_renew_all(void)
 		checked++;
 		char err[256] = {0};
 		bool r = false;
-		if (issue_one_cert(ctx, pkg, s, false, &r, err, sizeof(err)) != 0)
+		if (issue_one_cert(ctx, pkg, s, false, false, &r, err, sizeof(err)) != 0)
 			failed++;
 		if (r) renewed_any = true;
 	}

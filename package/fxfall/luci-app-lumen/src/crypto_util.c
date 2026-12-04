@@ -266,7 +266,7 @@ char *lumen_acme_make_csr_alloc(const char *key_pem, const char *domains_csv)
 
 	char dom_copy[1024];
 	snprintf(dom_copy, sizeof(dom_copy), "%s", domains_csv);
-	char san_val[1536] = {0};
+	char san_val[2048] = {0};
 	char primary_cn[128] = {0};
 	size_t san_off = 0;
 	char *saveptr = NULL;
@@ -356,7 +356,7 @@ static void extract_cert_domains(X509 *cert, char domains[][128], int *cnt, int 
 		}
 		GENERAL_NAMES_free(sans);
 	}
-	if (*cnt == 0) {
+	if (*cnt == 0 && max_domains > 0) {
 		X509_NAME *subj = X509_get_subject_name(cert);
 		if (subj) {
 			char cn[128] = {0};
@@ -393,9 +393,9 @@ struct json_object *lumen_cert_info_json(const char *cert_pem)
 	if (subj) X509_NAME_get_text_by_NID(subj, NID_commonName, cn, sizeof(cn));
 	if (iss) X509_NAME_get_text_by_NID(iss, NID_commonName, issuer_cn, sizeof(issuer_cn));
 
-	char domains[16][128];
+	char domains[LUMEN_MAX_CERT_DOMAINS][128];
 	int dcnt = 0;
-	extract_cert_domains(cert, domains, &dcnt, 16);
+	extract_cert_domains(cert, domains, &dcnt, LUMEN_MAX_CERT_DOMAINS);
 
 	time_t nb = 0, na = 0;
 	char nb_iso[64] = {0}, na_iso[64] = {0};

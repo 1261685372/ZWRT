@@ -9,6 +9,7 @@
 			"ubus": {
 				"luci.lumen": [
 					"status",
+					"acme_job_status",
 					"logs",
 					"diag",
 					"export_backup"
@@ -27,6 +28,7 @@
 					"action",
 					"ddns_sync",
 					"acme_issue",
+					"acme_issue_start",
 					"save_manual_cert",
 					"import_backup"
 				]

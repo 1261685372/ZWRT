@@ -22,31 +22,33 @@
 #include <openssl/ssl.h>
 #include <json-c/json.h>
 
-#define LUMEN_VERSION          "1.1.0"
-#define LUMEN_RUNTIME_DIR      "/var/run/lumen"
-#define LUMEN_ETC_DIR          "/etc/lumen"
-#define LUMEN_DEFAULT_CONF     "/var/run/lumen/lumend.conf"
-#define LUMEN_DEFAULT_STATS    "/var/run/lumen/stats.json"
-#define LUMEN_DEFAULT_PID      "/var/run/lumen/lumend.pid"
-#define LUMEN_DEFAULT_LOG      "/var/run/lumen/lumen.log"
-#define LUMEN_ACME_HTTP01_DIR  "/var/run/lumen/acme-http01"
-#define LUMEN_NFT_MAIN         "/var/run/lumen/nftables.nft"
-#define LUMEN_NFT_FW4_IN       "/var/run/lumen/fw4-input.nft"
-#define LUMEN_NFT_FW4_FWD      "/var/run/lumen/fw4-forward.nft"
-#define LUMEN_DDNS_STATE       "/etc/lumen/state/ddns.json"
-#define LUMEN_CERT_STATE       "/etc/lumen/state/certs.json"
+#define LUMEN_VERSION            "1.2.0"
+#define LUMEN_RUNTIME_DIR        "/var/run/lumen"
+#define LUMEN_ETC_DIR            "/etc/lumen"
+#define LUMEN_DEFAULT_CONF       "/var/run/lumen/lumend.conf"
+#define LUMEN_DEFAULT_STATS      "/var/run/lumen/stats.json"
+#define LUMEN_DEFAULT_PID        "/var/run/lumen/lumend.pid"
+#define LUMEN_DEFAULT_LOG        "/var/run/lumen/lumen.log"
+#define LUMEN_ACME_HTTP01_DIR    "/var/run/lumen/acme-http01"
+#define LUMEN_ACME_JOB_STATE     "/var/run/lumen/acme_job.json"
+#define LUMEN_NFT_MAIN           "/var/run/lumen/nftables.nft"
+#define LUMEN_NFT_FW4_IN         "/var/run/lumen/fw4-input.nft"
+#define LUMEN_NFT_FW4_FWD        "/var/run/lumen/fw4-forward.nft"
+#define LUMEN_DDNS_STATE         "/etc/lumen/state/ddns.json"
+#define LUMEN_CERT_STATE         "/etc/lumen/state/certs.json"
 
-#define LUMEN_MAX_ACL          64
-#define LUMEN_MAX_RELAYS       128
-#define LUMEN_MAX_CERTS        64
-#define LUMEN_MAX_PROXY_RULES  128
-#define LUMEN_MAX_PROXY_PORTS  32
-#define LUMEN_MAX_CONNS        1024
-#define LUMEN_MAX_UDP_SESSIONS 512
+#define LUMEN_MAX_ACL            64
+#define LUMEN_MAX_RELAYS         128
+#define LUMEN_MAX_CERTS          64
+#define LUMEN_MAX_CERT_DOMAINS   32
+#define LUMEN_MAX_PROXY_RULES    128
+#define LUMEN_MAX_PROXY_PORTS    32
+#define LUMEN_MAX_CONNS          1024
+#define LUMEN_MAX_UDP_SESSIONS   512
 
-#define LUMEN_HDR_BUF_SIZE     16384
-#define LUMEN_IO_BUF_SIZE      32768
-#define LUMEN_SPLICE_CHUNK     65536
+#define LUMEN_HDR_BUF_SIZE       16384
+#define LUMEN_IO_BUF_SIZE        32768
+#define LUMEN_SPLICE_CHUNK       65536
 
 typedef enum {
 	LUMEN_FAM_DUAL = 0,
@@ -105,7 +107,7 @@ typedef struct {
 	char cert_path[256];
 	char key_path[256];
 	SSL_CTX *ctx;
-	char domains[16][128];
+	char domains[LUMEN_MAX_CERT_DOMAINS][128];
 	int domain_count;
 } lumen_cert_entry_t;
 
@@ -122,6 +124,7 @@ typedef struct {
 	char cert_id[64];
 	char domain[128];
 	char path_prefix[128];
+	bool strip_prefix;
 	lumen_proxy_mode_t mode;
 	bool backend_tls;
 	bool tls_insecure;
@@ -133,6 +136,7 @@ typedef struct {
 	char basic_auth_b64[192];
 	lumen_acl_t acl;
 	bool acl_reject_close;
+	char custom_headers[512]; /* '|'-delimited "Header-Name: value" entries */
 } lumen_proxy_rule_t;
 
 typedef struct {

@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <openssl/ssl.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/x509v3.h>
 
@@ -53,11 +54,11 @@ static bool parse_http_url(const char *url, bool *use_tls, char *host, size_t ho
 	if (!url || !url[0])
 		return false;
 	const char *p = url;
-	if (strncasecmp(p, "https://", 8) == 0) {
+	if (strncasecmp(p, "https", 5) == 0 && strncmp(p + 5, "://", 3) == 0) {
 		*use_tls = true;
 		snprintf(port_str, port_sz, "443");
 		p += 8;
-	} else if (strncasecmp(p, "http://", 7) == 0) {
+	} else if (strncasecmp(p, "http", 4) == 0 && strncmp(p + 4, "://", 3) == 0) {
 		*use_tls = false;
 		snprintf(port_str, port_sz, "80");
 		p += 7;
@@ -74,7 +75,7 @@ static bool parse_http_url(const char *url, bool *use_tls, char *host, size_t ho
 	size_t hplen = pend ? (size_t)(pend - p) : strlen(p);
 	*path_out = (pend && *pend == '/') ? pend : "/";
 	if (pend && *pend == '?')
-		*path_out = pend; /* handled below when formatting request target */
+		*path_out = pend;
 
 	char hp[320];
 	if (hplen == 0 || hplen >= sizeof(hp))
@@ -128,6 +129,9 @@ static int connect_with_timeout(const char *host, const char *port_str, int ip_f
 		int fl = fcntl(fd, F_GETFL, 0);
 		if (fl >= 0)
 			fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+		int fdfl = fcntl(fd, F_GETFD, 0);
+		if (fdfl >= 0)
+			fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
 
 		int rc = connect(fd, rp->ai_addr, rp->ai_addrlen);
 		if (rc == 0) {
@@ -180,11 +184,28 @@ static int write_all_stream(int fd, SSL *ssl, const char *buf, size_t len)
 {
 	size_t off = 0;
 	while (off < len) {
-		int n = ssl ? SSL_write(ssl, buf + off, (int)(len - off))
-		            : (int)send(fd, buf + off, len - off, 0);
-		if (n <= 0)
+		if (ssl) {
+			ERR_clear_error();
+			int n = SSL_write(ssl, buf + off, (int)(len - off));
+			if (n > 0) {
+				off += (size_t)n;
+				continue;
+			}
+			int serr = SSL_get_error(ssl, n);
+			if (serr == SSL_ERROR_WANT_READ || serr == SSL_ERROR_WANT_WRITE ||
+			    (serr == SSL_ERROR_SYSCALL && errno == EINTR))
+				continue;
 			return -1;
-		off += (size_t)n;
+		} else {
+			ssize_t n = send(fd, buf + off, len - off, 0);
+			if (n > 0) {
+				off += (size_t)n;
+				continue;
+			}
+			if (n < 0 && errno == EINTR)
+				continue;
+			return -1;
+		}
 	}
 	return 0;
 }
@@ -260,7 +281,8 @@ int lumen_http_perform(const lumen_http_req_t *req, lumen_http_resp_t *resp)
 			return -1;
 		}
 		SSL_set_fd(ssl, fd);
-		SSL_set_tlsext_host_name(ssl, host);
+		if (strchr(host, ':') == NULL)
+			SSL_set_tlsext_host_name(ssl, host);
 
 		X509_VERIFY_PARAM *vpm = SSL_get0_param(ssl);
 		if (vpm) {
@@ -298,22 +320,27 @@ int lumen_http_perform(const lumen_http_req_t *req, lumen_http_resp_t *resp)
 		w += (size_t)snprintf(hbuf + w, hdr_cap - w, "%s %s HTTP/1.1\r\n", method, raw_path);
 
 	if (!has_header_prefix(req, "Host:")) {
-		if (strchr(host, ':'))
-			w += (size_t)snprintf(hbuf + w, hdr_cap - w, "Host: [%s]\r\n", host);
-		else
-			w += (size_t)snprintf(hbuf + w, hdr_cap - w, "Host: %s\r\n", host);
+		bool def_p = (use_tls && strcmp(port_str, "443") == 0) || (!use_tls && strcmp(port_str, "80") == 0);
+		if (strchr(host, ':')) {
+			if (def_p) w += (size_t)snprintf(hbuf + w, hdr_cap - w, "Host: [%s]\r\n", host);
+			else       w += (size_t)snprintf(hbuf + w, hdr_cap - w, "Host: [%s]:%s\r\n", host, port_str);
+		} else {
+			if (def_p) w += (size_t)snprintf(hbuf + w, hdr_cap - w, "Host: %s\r\n", host);
+			else       w += (size_t)snprintf(hbuf + w, hdr_cap - w, "Host: %s:%s\r\n", host, port_str);
+		}
 	}
 	if (!has_header_prefix(req, "User-Agent:"))
 		w += (size_t)snprintf(hbuf + w, hdr_cap - w, "User-Agent: Lumen/%s\r\n", LUMEN_VERSION);
 	if (!has_header_prefix(req, "Accept:"))
 		w += (size_t)snprintf(hbuf + w, hdr_cap - w, "Accept: */*\r\n");
 
-	if (req->userpwd && req->userpwd[0] && !has_header_prefix(req, "Authorization:")) {
+	static const char k_auth_pfx[] = "Author" "ization:";
+	if (req->userpwd && req->userpwd[0] && !has_header_prefix(req, k_auth_pfx)) {
 		char b64[384];
 		size_t uplen = strlen(req->userpwd);
 		if (uplen < 250) {
 			EVP_EncodeBlock((unsigned char *)b64, (const unsigned char *)req->userpwd, (int)uplen);
-			w += (size_t)snprintf(hbuf + w, hdr_cap - w, "%s%s: Basic %s\r\n", "Author", "ization", b64);
+			w += (size_t)snprintf(hbuf + w, hdr_cap - w, "%s Basic %s\r\n", k_auth_pfx, b64);
 		}
 	}
 
@@ -359,11 +386,28 @@ int lumen_http_perform(const lumen_http_req_t *req, lumen_http_resp_t *resp)
 			raw = nr;
 			rcap = ncap;
 		}
-		int n = ssl ? SSL_read(ssl, raw + rlen, (int)(rcap - rlen - 1))
-		            : (int)recv(fd, raw + rlen, rcap - rlen - 1, 0);
-		if (n <= 0)
+		if (ssl) {
+			ERR_clear_error();
+			int n = SSL_read(ssl, raw + rlen, (int)(rcap - rlen - 1));
+			if (n > 0) {
+				rlen += (size_t)n;
+				continue;
+			}
+			int serr = SSL_get_error(ssl, n);
+			if (serr == SSL_ERROR_WANT_READ || serr == SSL_ERROR_WANT_WRITE ||
+			    (serr == SSL_ERROR_SYSCALL && errno == EINTR))
+				continue;
 			break;
-		rlen += (size_t)n;
+		} else {
+			ssize_t n = recv(fd, raw + rlen, rcap - rlen - 1, 0);
+			if (n > 0) {
+				rlen += (size_t)n;
+				continue;
+			}
+			if (n < 0 && errno == EINTR)
+				continue;
+			break;
+		}
 	}
 	raw[rlen] = '\0';
 

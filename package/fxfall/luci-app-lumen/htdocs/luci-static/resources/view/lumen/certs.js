@@ -7,58 +7,68 @@
 'require ui';
 'require lumen.api as api';
 
-function openManualCertModal(certId) {
+function openManualCertModal(certId, onSaved) {
 	var certTa = E('textarea', {
 		'class': 'cbi-input-textarea',
 		'style': 'width:100%;min-height:130px;font-family:monospace;font-size:12px;',
-		'placeholder': _('在此粘贴 PEM 格式完整证书链 (fullchain)...')
+		'placeholder': _('粘贴完整证书链 PEM (fullchain)...')
 	});
 	var keyTa = E('textarea', {
 		'class': 'cbi-input-textarea',
 		'style': 'width:100%;min-height:130px;font-family:monospace;font-size:12px;',
-		'placeholder': _('在此粘贴 PEM 格式对应私钥...')
+		'placeholder': _('粘贴对应私钥 PEM...')
 	});
 
-	ui.showModal(_('导入手动 PEM 证书 — ') + certId, [
-		E('p', { 'style': 'font-size:12px;opacity:0.85;' },
-			_('后端将通过 OpenSSL 3 校验公私钥匹配性并自动热加载至反向代理引擎。')),
-		E('div', { 'style': 'margin-bottom:8px;' }, [ E('strong', {}, _('证书链 PEM：')), certTa ]),
-		E('div', { 'style': 'margin-bottom:12px;' }, [ E('strong', {}, _('私钥 PEM：')), keyTa ]),
+	ui.showModal(_('导入 PEM 证书 — ') + certId, [
+		E('div', { 'style': 'margin-bottom:8px;' }, [ E('label', { 'style': 'font-weight:600;' }, _('证书链 (Fullchain PEM)')), certTa ]),
+		E('div', { 'style': 'margin-bottom:12px;' }, [ E('label', { 'style': 'font-weight:600;' }, _('私钥 (Private Key PEM)')), keyTa ]),
 		E('div', { 'class': 'right' }, [
 			E('button', {
+				'type': 'button',
 				'class': 'btn cbi-button cbi-button-neutral',
 				'style': 'margin-right:8px;',
 				'click': ui.hideModal
 			}, _('取消')),
 			E('button', {
-				'class': 'btn cbi-button cbi-button-apply',
+				'type': 'button',
+				'class': 'btn cbi-button cbi-button-positive important',
 				'click': function() {
 					var cval = (certTa.value || '').trim();
 					var kval = (keyTa.value || '').trim();
 					if (!cval || !kval) {
-						ui.addNotification(null, E('p', _('证书链与私钥内容均不能为空。')), 'warning');
+						ui.addNotification(null, E('p', _('证书链与私钥均不能为空。')), 'warning');
 						return;
 					}
-					ui.showModal(_('正在校验并保存证书'), [
-						E('p', { 'class': 'spinning' }, _('正在通过 OpenSSL 3 校验公私钥匹配性并写入证书库...'))
+					ui.showModal(_('校验并导入证书'), [
+						E('p', { 'class': 'spinning' }, _('正在校验公私钥匹配性并热加载...'))
 					]);
-					api.saveManualCert(certId, cval, kval).then(function(res) {
+					uci.save().then(function() { return uci.apply(); }).catch(function() {}).then(function() {
+						ui.changes.setIndicator(0);
+						return api.saveManualCert(certId, cval, kval);
+					}).then(function(res) {
 						ui.hideModal();
 						if (res && res.ok) {
-							ui.addNotification(null, E('p', _('证书导入成功：') + (res.cn || certId) +
-								_('（剩余有效期 ') + (res.days_left != null ? res.days_left : '-') + _(' 天）。')), 'info');
-							window.setTimeout(function() { window.location.reload(); }, 700);
+							ui.addTimeLimitedNotification(null, E('p', _('证书导入成功：') + (res.cn || certId)), 3000, 'info');
+							if (typeof onSaved === 'function')
+								onSaved();
 						} else {
 							ui.addNotification(null, E('p', _('证书校验失败：') + ((res && res.error) || 'invalid PEM')), 'danger');
 						}
 					}).catch(function(err) {
 						ui.hideModal();
-						ui.addNotification(null, E('p', _('证书导入异常：') + err), 'danger');
+						ui.addNotification(null, E('p', _('导入异常：') + (err.message || err)), 'danger');
 					});
 				}
-			}, _('校验并保存'))
+			}, _('保存并启用'))
 		])
 	]);
+}
+
+function allocCertSectionId() {
+	var idx = 1;
+	while (uci.get('lumen', 'cert_' + idx))
+		idx++;
+	return 'cert_' + idx;
 }
 
 return view.extend({
@@ -70,54 +80,115 @@ return view.extend({
 
 	render: function(latestSt) {
 		latestSt = latestSt || {};
+		var m, topHost;
+
+		var refreshLiveState = function() {
+			return api.status().then(function(st) {
+				if (!st) return;
+				latestSt = st;
+				if (topHost)
+					dom.content(topHost, makeTopBar(st));
+				if (m && !document.querySelector('body.modal-overlay-active')) {
+					var cells = document.querySelectorAll('td[data-name="_cert_live"]');
+					cells.forEach(function(td) {
+						var tr = td.closest('tr[data-sid]');
+						if (tr)
+							dom.content(td, renderCertLiveCell(tr.getAttribute('data-sid')));
+					});
+				}
+			}).catch(function() {});
+		};
 
 		var makeTopBar = function(st) {
-			return api.renderCompactTopBar(st, [
+			return api.renderStatusBar(st, [
 				E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-action',
 					'click': function() {
-						ui.showModal(_('正在巡检续签证书'), [
-							E('p', { 'class': 'spinning' }, _('正在检查全部 ACME 证书剩余天数并按需自动续签...'))
+						ui.showModal(_('证书续签巡检'), [
+							E('p', { 'class': 'spinning' }, _('正在检查全部 ACME 证书剩余有效期...'))
 						]);
 						api.action('acme_renew_all', '').then(function(r) {
 							ui.hideModal();
-							ui.addTimeLimitedNotification(null, E('p', _('巡检完成（共检查 ') + ((r && r.checked) || 0) + _(' 张证书）。')),
+							ui.addTimeLimitedNotification(null,
+								E('p', _('已巡检 ') + ((r && r.checked) || 0) + _(' 张证书。')),
 								3000, (r && r.ok === false) ? 'warning' : 'info');
-							window.setTimeout(function() { window.location.reload(); }, 800);
+							return refreshLiveState();
 						}).catch(function(err) {
 							ui.hideModal();
-							ui.addNotification(null, E('p', _('续签巡检异常：') + err), 'danger');
+							ui.addNotification(null, E('p', _('巡检失败：') + (err.message || err)), 'danger');
 						});
 					}
-				}, _('巡检续签全部证书'))
+				}, _('巡检续签'))
 			]);
 		};
 
-		var topHost = E('div', {}, [ makeTopBar(latestSt) ]);
-		poll.add(function() {
-			return api.status().then(function(st) {
-				if (st) {
-					latestSt = st;
-					dom.content(topHost, makeTopBar(st));
-				}
-			}).catch(function() {});
-		}, 12);
+		var renderCertLiveCell = function(section_id) {
+			var mode = uci.get('lumen', section_id, 'mode') || 'acme';
+			var info = (latestSt.certs && latestSt.certs[section_id]) || null;
+			var badge;
+			if (info && info.ok && info.days_left != null) {
+				var dl = Number(info.days_left);
+				badge = api.makeBadge(dl > 14 ? 'ok' : (dl > 0 ? 'warn' : 'bad'),
+					dl > 0 ? (_('有效 · 剩 ') + dl + _(' 天')) : _('已过期'));
+			} else if (info && info.last_error) {
+				badge = api.makeBadge('bad', info.last_error);
+			} else {
+				badge = api.makeBadge('muted', mode === 'manual' ? _('待导入') : _('待签发'));
+			}
 
-		var m = new form.Map('lumen', _('第 2 步：SSL 证书管理 (ACME 自动签发与续签)'),
-			_('支持免 80 端口的 DNS-01 泛域名证书（如 *.example.com）自动申请与每日凌晨无感续签，签发后反向代理自动按域名 SNI 匹配，无需在每条反代规则重复选择证书。'));
-
-		var s = m.section(form.GridSection, 'cert', _('SSL 证书库'),
-			_('在下方输入框填写英文标识（如 home_tls）后点击“新增证书标识”创建证书。'));
-		s.addremove = true;
-		s.anonymous = false;
-		s.nodescriptions = true;
-		s.addbtntitle = _('新增证书标识');
-		s.modaltitle = function(section_id) {
-			return _('编辑 SSL 证书 — ') + section_id;
+			var btn;
+			if (mode === 'manual') {
+				btn = E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-neutral',
+					'style': 'padding:1px 8px;font-size:12px;',
+					'click': function(ev) {
+						ev.preventDefault();
+						openManualCertModal(section_id, refreshLiveState);
+					}
+				}, _('导入 PEM'));
+			} else {
+				btn = E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-action',
+					'style': 'padding:1px 8px;font-size:12px;',
+					'click': function(ev) {
+						ev.preventDefault();
+						m.save(null, true).catch(function() {}).then(function() {
+							api.openAcmeIssueModal(section_id, refreshLiveState);
+						});
+					}
+				}, _('签发 / 续签'));
+			}
+			return E('div', { 'style': 'display:flex;align-items:center;flex-wrap:wrap;gap:6px;' }, [ badge, btn ]);
 		};
 
-		s.tab('basic', _('证书与域名'));
-		s.tab('dns', _('DNS-01 / HTTP-01 验证配置'));
+		topHost = E('div', {}, [ makeTopBar(latestSt) ]);
+		poll.add(refreshLiveState, 10);
+
+		m = new form.Map('lumen', _('SSL 证书'),
+			_('支持 ACME v2 DNS-01 泛域名自动签发、每日自动续签与手动 PEM 证书管理，反向代理自动按 SNI 域名匹配。'));
+
+		var s = m.section(form.GridSection, 'cert', _('证书列表'));
+		s.addremove = true;
+		s.anonymous = true;
+		s.cloneable = true;
+		s.nodescriptions = true;
+		s.addbtntitle = _('添加证书');
+		s.handleAdd = function(ev) {
+			return form.GridSection.prototype.handleAdd.call(this, ev, allocCertSectionId());
+		};
+		s.handleClone = function(section_id, put_next, ev) {
+			return form.GridSection.prototype.handleClone.call(this, section_id, put_next, ev, allocCertSectionId());
+		};
+		s.modaltitle = function(section_id) {
+			var nm = uci.get('lumen', section_id, 'name');
+			return _('SSL 证书') + (nm ? (' — ' + nm) : (' (' + section_id + ')'));
+		};
+
+		s.tab('basic', _('基本设置'));
+		s.tab('dns', _('验证设置'));
 
 		var o;
 
@@ -125,16 +196,19 @@ return view.extend({
 		o.default = '1';
 		o.editable = true;
 
-		o = s.taboption('basic', form.Value, 'name', _('备注名称'));
+		o = s.taboption('basic', form.Value, 'name', _('名称'));
 		o.placeholder = '主泛域名证书';
+		o.textvalue = function(section_id) {
+			return uci.get('lumen', section_id, 'name') || section_id;
+		};
 
-		o = s.taboption('basic', form.ListValue, 'mode', _('证书来源'));
-		o.value('acme', _('ACME 自动申请与续签'));
-		o.value('manual', _('手动导入 PEM 证书'));
+		o = s.taboption('basic', form.ListValue, 'mode', _('签发方式'));
+		o.value('acme', _('ACME 自动签发'));
+		o.value('manual', _('手动导入 PEM'));
 		o.default = 'acme';
 
 		o = s.taboption('basic', form.DynamicList, 'domain', _('包含域名 (SAN)'),
-			_('推荐同时添加 *.example.com 与 example.com，一张证书即可覆盖所有子域名反向代理。'));
+			_('支持同时添加 *.example.com 与 example.com（后端串行完成 DNS-01 验证，兼容全部单记录云解析接口）。'));
 		o.placeholder = '*.example.com';
 		o.depends('mode', 'acme');
 		o.textvalue = function(section_id) {
@@ -142,50 +216,49 @@ return view.extend({
 			if (mode === 'manual') {
 				var info = latestSt.certs && latestSt.certs[section_id];
 				var doms = (info && Array.isArray(info.domains)) ? info.domains : [];
-				return doms.length ? E('span', { 'style': 'font-family:monospace;' }, doms.join(', ')) : _('手动导入 PEM');
+				return doms.length ? E('var', {}, doms.join(', ')) : E('em', _('手动 PEM'));
 			}
 			var list = api.toArrayClean(uci.get('lumen', section_id, 'domain'));
-			return list.length ? E('span', { 'style': 'font-family:monospace;font-weight:600;' }, list.join(', ')) : E('em', _('未填写'));
+			return list.length ? E('var', {}, list.join(', ')) : E('em', _('未设置'));
 		};
 
-		o = s.taboption('basic', form.ListValue, 'ca', _('签发机构 (CA)'));
-		o.value('letsencrypt', 'Let\'s Encrypt (正式环境)');
-		o.value('letsencrypt_staging', 'Let\'s Encrypt (Staging 调试环境)');
+		o = s.taboption('basic', form.ListValue, 'ca', _('证书颁发机构'));
+		o.value('letsencrypt', 'Let\'s Encrypt');
+		o.value('letsencrypt_staging', 'Let\'s Encrypt (Staging 测试)');
 		o.default = 'letsencrypt';
 		o.modalonly = true;
 		o.depends('mode', 'acme');
 
-		o = s.taboption('basic', form.Value, 'email', _('到期通知邮箱 (可选，留空继承全局)'));
+		o = s.taboption('basic', form.Value, 'email', _('账户邮箱 (可选)'));
 		o.optional = true;
 		o.modalonly = true;
 		o.depends('mode', 'acme');
 
-		/* Tab 2: Verification & One-click copy from DDNS */
-		o = s.taboption('dns', form.ListValue, 'challenge', _('域名所有权验证方式'),
-			_('家庭宽带通常封锁 80 端口，强烈建议使用 DNS-01 API 验证（支持 *.example.com 泛域名）。'));
+		o = s.taboption('dns', form.ListValue, 'challenge', _('验证类型'));
 		o.value('dns01', _('DNS-01 云解析 API 验证 (免 80 端口 / 支持泛域名)'));
 		o.value('http01', _('HTTP-01 文件验证 (需公网 TCP 80 端口可达)'));
 		o.default = 'dns01';
 		o.modalonly = true;
 		o.depends('mode', 'acme');
 
-		o = s.taboption('dns', form.DummyValue, '_copy_from_ddns', _('快捷复用 DDNS 密钥'));
+		o = s.taboption('dns', form.DummyValue, '_copy_from_ddns', _('复用已有凭据'));
 		o.rawhtml = true;
 		o.modalonly = true;
 		o.depends({ mode: 'acme', challenge: 'dns01' });
 		o.cfgvalue = function(section_id) {
-			var ddnsSecs = uci.sections('lumen', 'ddns') || [];
-			var validSecs = ddnsSecs.filter(function(ds) {
+			var ddnsSecs = (uci.sections('lumen', 'ddns') || []).filter(function(ds) {
 				return ds.provider && ds.provider !== 'callback';
 			});
-			if (!validSecs.length)
-				return E('span', { 'style': 'font-size:12px;opacity:0.75;' }, _('在“动态域名 (DDNS)”页面添加规则后，可在此一键复用其 API 密钥。'));
+			if (!ddnsSecs.length)
+				return E('span', { 'style': 'font-size:12px;color:var(--text-color-medium,#6b7280);' },
+					_('暂无可复用的动态域名 API 凭据'));
 
-			var btns = validSecs.map(function(ds) {
-				var label = (ds.name || ds['.name']) + ' (' + api.providerLabel(ds.provider) + ')';
+			var btns = ddnsSecs.map(function(ds) {
+				var label = (ds.name || ds['.name']) + ' · ' + api.providerLabel(ds.provider);
 				return E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-neutral',
-					'style': 'padding:2px 8px;font-size:12px;',
+					'style': 'padding:1px 8px;font-size:12px;',
 					'click': function(ev) {
 						ev.preventDefault();
 						var setField = function(opt, val) {
@@ -200,14 +273,14 @@ return view.extend({
 						setField('api_id', ds.api_id || '');
 						setField('api_secret', ds.api_secret || '');
 						setField('ext_param', ds.ext_param || '');
-						ui.addTimeLimitedNotification(null, E('p', _('已从 DDNS 规则 [') + (ds.name || ds['.name']) + _('] 自动填入 DNS 服务商与密钥。')), 2500, 'info');
+						ui.addTimeLimitedNotification(null, E('p', _('已填入 [') + (ds.name || ds['.name']) + _('] 的 API 凭据')), 2000, 'info');
 					}
-				}, _('复用：') + label);
+				}, label);
 			});
 			return E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px;' }, btns);
 		};
 
-		o = s.taboption('dns', form.ListValue, 'dns_provider', _('DNS 解析服务商'));
+		o = s.taboption('dns', form.ListValue, 'dns_provider', _('DNS 服务商'));
 		api.DNS_PROVIDERS.forEach(function(p) {
 			if (p[0] !== 'callback')
 				o.value(p[0], p[1]);
@@ -216,85 +289,31 @@ return view.extend({
 		o.modalonly = true;
 		o.depends({ mode: 'acme', challenge: 'dns01' });
 
-		o = s.taboption('dns', form.Value, 'api_id', _('DNS API ID / 账户标识'));
+		o = s.taboption('dns', form.Value, 'api_id', _('API ID / 账户'));
 		o.optional = true;
 		o.modalonly = true;
 		o.depends({ mode: 'acme', challenge: 'dns01' });
 
-		o = s.taboption('dns', form.Value, 'api_secret', _('DNS API Token / 密钥'));
+		o = s.taboption('dns', form.Value, 'api_secret', _('API Token / 密钥'));
 		o.password = true;
 		o.optional = true;
 		o.modalonly = true;
 		o.depends({ mode: 'acme', challenge: 'dns01' });
 
-		o = s.taboption('dns', form.Value, 'ext_param', _('DNS 扩展参数 (可选 Zone ID / teamId / intl)'));
+		o = s.taboption('dns', form.Value, 'ext_param', _('扩展参数 (可选)'));
 		o.optional = true;
 		o.modalonly = true;
 		o.depends({ mode: 'acme', challenge: 'dns01' });
 
-		o = s.taboption('dns', form.Value, 'dns_wait', _('DNS TXT 生效等待时间 (秒)'));
+		o = s.taboption('dns', form.Value, 'dns_wait', _('TXT 传播等待 (秒)'));
 		o.datatype = 'range(5,120)';
-		o.default = '25';
+		o.default = '20';
 		o.modalonly = true;
 		o.depends({ mode: 'acme', challenge: 'dns01' });
 
-		/* Table-only live certificate status & issue/import button */
-		o = s.option(form.DummyValue, '_cert_live', _('证书状态 / 签发操作'));
+		o = s.option(form.DummyValue, '_cert_live', _('状态'));
 		o.modalonly = false;
-		o.textvalue = function(section_id) {
-			var mode = uci.get('lumen', section_id, 'mode') || 'acme';
-			var info = (latestSt.certs && latestSt.certs[section_id]) || null;
-			var badge;
-			if (info && info.ok && info.days_left != null) {
-				var dl = Number(info.days_left);
-				badge = api.makeBadge(dl > 14 ? 'ok' : (dl > 0 ? 'warn' : 'bad'),
-					(dl > 0 ? (_('有效 · 剩 ') + dl + _(' 天')) : _('已过期')) + (info.cn ? (' (' + info.cn + ')') : ''));
-			} else if (info && info.last_error) {
-				badge = api.makeBadge('bad', _('失败：') + info.last_error);
-			} else {
-				badge = api.makeBadge('muted', _('待签发 / 导入'));
-			}
-
-			var actBtn;
-			if (mode === 'manual') {
-				actBtn = E('button', {
-					'class': 'btn cbi-button cbi-button-action',
-					'style': 'padding:1px 8px;font-size:12px;',
-					'click': function(ev) {
-						ev.preventDefault();
-						openManualCertModal(section_id);
-					}
-				}, _('导入 PEM'));
-			} else {
-				actBtn = E('button', {
-					'class': 'btn cbi-button cbi-button-apply',
-					'style': 'padding:1px 8px;font-size:12px;',
-					'click': function(ev) {
-						ev.preventDefault();
-						ui.showModal(_('正在签发 ACME 证书 — ') + section_id, [
-							E('p', { 'class': 'spinning' }, _('正在保存更改并向 CA 发起 DNS-01 / HTTP-01 验证（约需 30~50 秒，请勿关闭窗口）...'))
-						]);
-						uci.save().then(function() { return uci.apply(); }).catch(function() {}).then(function() {
-							return api.acmeIssue(section_id, true);
-						}).then(function(r) {
-							ui.hideModal();
-							if (r && r.ok) {
-								ui.addNotification(null, E('p', _('证书 [') + section_id + _('] 签发成功（剩余 ') +
-									(r.days_left != null ? r.days_left : 90) + _(' 天），反向代理已热加载生效！')), 'info');
-								window.setTimeout(function() { window.location.reload(); }, 800);
-							} else {
-								ui.addNotification(null, E('p', _('证书签发失败：') + ((r && r.error) || 'ACME error')), 'danger');
-							}
-						}).catch(function(err) {
-							ui.hideModal();
-							ui.addNotification(null, E('p', _('ACME 调用异常：') + err), 'danger');
-						});
-					}
-				}, _('立即申请 / 续签'));
-			}
-
-			return E('div', { 'style': 'display:flex;align-items:center;flex-wrap:wrap;gap:4px;' }, [ badge, actBtn ]);
-		};
+		o.textvalue = renderCertLiveCell;
 
 		return m.render().then(function(formEl) {
 			return E('div', {}, [ topHost, formEl ]);

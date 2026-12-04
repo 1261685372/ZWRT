@@ -4,11 +4,12 @@
  * Supports:
  *   - Public IPv6 / IPv4 / Dual-stack listeners (with automatic IPv6 fallback)
  *   - Same-port HTTP & HTTPS multiplexing (plain HTTP on TLS port auto-redirects to HTTPS)
- *   - Multi-domain SNI TLS 1.2/1.3 certificate selection (exact + wildcard *.domain)
+ *   - Multi-domain SNI TLS 1.2/1.3 certificate selection (RFC 6125 single-label wildcard SANs)
  *   - Built-in ACME HTTP-01 responder (/.well-known/acme-challenge/<token>)
  *   - HTTP/1.1 & WebSocket Upgrade bidirectional streaming with decoupled TLS R/W state
  *   - Anti-RST lingering half-close drain for reliable high-RTT WAN IPv6 delivery
- *   - HTTP & HTTPS (verified or insecure self-signed) LAN backends + $backend Host/Origin rewrite
+ *   - HTTP & HTTPS LAN backends + $backend Host/Origin/Referer CSRF rewrite + RFC 7239 Forwarded
+ *   - Sub-path boundary matching, optional path-prefix stripping & custom request headers
  *   - IP/CIDR Whitelist & Blacklist (403 or silent drop) + HTTP Basic Auth
  */
 #include "lumend.h"
@@ -128,6 +129,7 @@ static void strip_brackets_copy(const char *in, char *out, size_t out_sz)
 		out[--n] = '\0';
 }
 
+/* Flexible route host matching: *.example.com matches subdomains and apex convenience */
 static bool domain_matches_pattern(const char *host, const char *pattern)
 {
 	if (!pattern || pattern[0] == '\0' || strcmp(pattern, "*") == 0)
@@ -149,7 +151,6 @@ static bool domain_matches_pattern(const char *host, const char *pattern)
 		const char *root = pclean + 2;   /* "example.com" */
 		size_t hlen = strlen(hclean);
 		size_t slen = strlen(suffix);
-		/* Match subdomain (*.example.com -> a.example.com or a.b.example.com) and apex convenience */
 		if (strcasecmp(hclean, root) == 0)
 			return true;
 		if (hlen > slen && strcasecmp(hclean + hlen - slen, suffix) == 0)
@@ -158,9 +159,33 @@ static bool domain_matches_pattern(const char *host, const char *pattern)
 	return false;
 }
 
+/* Strict RFC 6125 X.509 SAN wildcard matching: *.example.com matches single label only */
+static bool cert_san_matches_host(const char *host, const char *san)
+{
+	char hclean[192], sclean[192];
+	strip_brackets_copy(host, hclean, sizeof(hclean));
+	strip_brackets_copy(san, sclean, sizeof(sclean));
+	if (!hclean[0] || !sclean[0])
+		return false;
+	if (strcasecmp(hclean, sclean) == 0)
+		return true;
+	if (sclean[0] == '*' && sclean[1] == '.') {
+		const char *suffix = sclean + 1; /* ".example.com" */
+		size_t hlen = strlen(hclean);
+		size_t slen = strlen(suffix);
+		if (hlen <= slen || strcasecmp(hclean + hlen - slen, suffix) != 0)
+			return false;
+		/* Leftmost label before suffix must contain zero dots */
+		const char *first_dot = strchr(hclean, '.');
+		return first_dot == (hclean + hlen - slen);
+	}
+	return false;
+}
+
 static SSL_CTX *select_cert_ctx_for_host(const char *servername, uint16_t listen_port)
 {
 	if (servername && servername[0]) {
+		/* 1. Explicit cert_id bound on an exact/matching rule for this port */
 		for (int i = 0; i < g_rule_count; i++) {
 			const lumen_proxy_rule_t *r = &g_rules[i];
 			if (r->tls && r->listen_port == listen_port && r->cert_id[0] != '\0' &&
@@ -171,6 +196,7 @@ static SSL_CTX *select_cert_ctx_for_host(const char *servername, uint16_t listen
 				}
 			}
 		}
+		/* 2. Exact SAN match across loaded certificates */
 		for (int c = 0; c < g_cert_count; c++) {
 			if (!g_certs[c].ctx) continue;
 			for (int d = 0; d < g_certs[c].domain_count; d++) {
@@ -178,10 +204,11 @@ static SSL_CTX *select_cert_ctx_for_host(const char *servername, uint16_t listen
 					return g_certs[c].ctx;
 			}
 		}
+		/* 3. RFC 6125 single-label wildcard SAN match */
 		for (int c = 0; c < g_cert_count; c++) {
 			if (!g_certs[c].ctx) continue;
 			for (int d = 0; d < g_certs[c].domain_count; d++) {
-				if (domain_matches_pattern(servername, g_certs[c].domains[d]))
+				if (cert_san_matches_host(servername, g_certs[c].domains[d]))
 					return g_certs[c].ctx;
 			}
 		}
@@ -311,12 +338,6 @@ static void proxy_conn_close(int epfd, proxy_conn_t *c)
 	lumen_defer_free(c, free_px_conn_cb);
 }
 
-/*
- * Graceful half-close + client recv drain:
- * Prevents Linux tcp_close() from emitting TCP RST when unread client bytes
- * (TLS 1.3 post-handshake messages, unread POST body on 302/401/403, etc.)
- * sit in sk_receive_queue while our HTTP response is still in flight over WAN.
- */
 static void proxy_start_linger_close(int epfd, proxy_conn_t *c)
 {
 	if (!c || c->closing)
@@ -518,6 +539,19 @@ static bool try_serve_acme_http01(proxy_conn_t *c, const char *uri)
 	return true;
 }
 
+static bool path_prefix_matches(const char *uri, const char *pfx)
+{
+	if (!pfx || !pfx[0] || strcmp(pfx, "/") == 0)
+		return true;
+	size_t plen = strlen(pfx);
+	if (strncmp(uri, pfx, plen) != 0)
+		return false;
+	if (pfx[plen - 1] == '/')
+		return true;
+	char nxt = uri[plen];
+	return (nxt == '\0' || nxt == '/' || nxt == '?');
+}
+
 static const lumen_proxy_rule_t *match_proxy_rule(uint16_t port, bool tls, const char *host_only, const char *uri)
 {
 	const lumen_proxy_rule_t *best = NULL;
@@ -530,10 +564,10 @@ static const lumen_proxy_rule_t *match_proxy_rule(uint16_t port, bool tls, const
 		if (!domain_matches_pattern(host_only, r->domain))
 			continue;
 		const char *pfx = r->path_prefix[0] ? r->path_prefix : "/";
-		size_t plen = strlen(pfx);
-		if (strncmp(uri, pfx, plen) != 0)
+		if (!path_prefix_matches(uri, pfx))
 			continue;
 
+		size_t plen = strlen(pfx);
 		int dom_specificity = (strcmp(r->domain, "*") == 0) ? 1 :
 		                      (r->domain[0] == '*' ? 50 : 100);
 		int score = dom_specificity * 1000 + (int)plen;
@@ -543,6 +577,30 @@ static const lumen_proxy_rule_t *match_proxy_rule(uint16_t port, bool tls, const
 		}
 	}
 	return best;
+}
+
+static void rewrite_uri_strip_prefix(const char *uri, const char *pfx, bool strip, char *out, size_t out_sz)
+{
+	if (!strip || !pfx || strlen(pfx) <= 1 || strcmp(pfx, "/") == 0) {
+		snprintf(out, out_sz, "%s", uri);
+		return;
+	}
+	size_t plen = strlen(pfx);
+	if (pfx[plen - 1] == '/')
+		plen--; /* keep the slash as leading '/' of rewritten path */
+	if (strncmp(uri, pfx, plen) != 0) {
+		snprintf(out, out_sz, "%s", uri);
+		return;
+	}
+	const char *rest = uri + plen;
+	if (rest[0] == '\0')
+		snprintf(out, out_sz, "/");
+	else if (rest[0] == '/')
+		snprintf(out, out_sz, "%s", rest);
+	else if (rest[0] == '?')
+		snprintf(out, out_sz, "/%s", rest);
+	else
+		snprintf(out, out_sz, "%s", uri);
 }
 
 static void format_backend_host_hdr(const lumen_proxy_rule_t *rule, char *out, size_t out_sz)
@@ -601,6 +659,7 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 	char auth_hdr[256] = {0};
 	char upgrade_hdr[64] = {0};
 	char prev_xff[256] = {0};
+	char orig_referer[512] = {0};
 	bool is_upgrade = false;
 
 	char *cur = line_end + 2;
@@ -622,6 +681,8 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 				is_upgrade = true;
 			} else if (strcasecmp(cur, "X-Forwarded-For") == 0) {
 				snprintf(prev_xff, sizeof(prev_xff), "%s", val);
+			} else if (strcasecmp(cur, "Referer") == 0) {
+				snprintf(orig_referer, sizeof(orig_referer), "%s", val);
 			}
 			*colon = ':';
 		}
@@ -728,8 +789,11 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 		return true;
 	}
 
+	char out_uri[2048];
+	rewrite_uri_strip_prefix(uri, rule->path_prefix, rule->strip_prefix, out_uri, sizeof(out_uri));
+
 	size_t body_rem = c->c2b_len - hdr_bytes;
-	size_t new_cap = hdr_bytes + 1536 + body_rem;
+	size_t new_cap = hdr_bytes + 2560 + body_rem;
 	uint8_t *new_buf = malloc(new_cap);
 	if (!new_buf) {
 		queue_simple_http_response(c, 500, "Internal Server Error", NULL, "Out of memory\n");
@@ -751,6 +815,13 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 		out_host = raw_host[0] ? raw_host : backend_host_hdr;
 	}
 
+	bool peer_is_v6 = (strchr(c->peer_ip, ':') != NULL);
+	char fwd_for[96];
+	if (peer_is_v6)
+		snprintf(fwd_for, sizeof(fwd_for), "\"[%s]\"", c->peer_ip);
+	else
+		snprintf(fwd_for, sizeof(fwd_for), "%s", c->peer_ip);
+
 	size_t woff = 0;
 	int nw = snprintf((char *)new_buf, new_cap,
 		"%s %s %s\r\n"
@@ -759,14 +830,16 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 		"X-Forwarded-For: %s%s%s\r\n"
 		"X-Forwarded-Proto: %s\r\n"
 		"X-Forwarded-Host: %s\r\n"
-		"X-Forwarded-Port: %u\r\n",
-		method, uri, proto_ver,
+		"X-Forwarded-Port: %u\r\n"
+		"Forwarded: for=%s;proto=%s;host=\"%s\"\r\n",
+		method, out_uri, proto_ver,
 		out_host,
 		c->peer_ip,
 		prev_xff, prev_xff[0] ? ", " : "", c->peer_ip,
 		c->c_tls ? "https" : "http",
 		raw_host[0] ? raw_host : out_host,
-		(unsigned)c->listen_port);
+		(unsigned)c->listen_port,
+		fwd_for, c->c_tls ? "https" : "http", raw_host[0] ? raw_host : out_host);
 	if (nw > 0) woff += (size_t)nw;
 
 	if (is_upgrade) {
@@ -778,10 +851,33 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 	if (nw > 0) woff += (size_t)nw;
 
 	if (rewrite_origin) {
+		const char *b_scheme = rule->backend_tls ? "https" : "http";
 		nw = snprintf((char *)new_buf + woff, new_cap - woff,
-			"Origin: %s%s%s\r\n",
-			rule->backend_tls ? "https" : "http", "://", out_host);
+			"Origin: %s%s%s\r\n", b_scheme, "://", out_host);
 		if (nw > 0) woff += (size_t)nw;
+
+		if (orig_referer[0]) {
+			const char *ref_p = strstr(orig_referer, "://");
+			const char *ref_path = ref_p ? strchr(ref_p + 3, '/') : NULL;
+			nw = snprintf((char *)new_buf + woff, new_cap - woff,
+				"Referer: %s%s%s%s\r\n",
+				b_scheme, "://", out_host, ref_path ? ref_path : "/");
+			if (nw > 0) woff += (size_t)nw;
+		}
+	}
+
+	if (rule->custom_headers[0]) {
+		char chbuf[512];
+		snprintf(chbuf, sizeof(chbuf), "%s", rule->custom_headers);
+		char *csave = NULL;
+		for (char *htok = strtok_r(chbuf, "|", &csave); htok; htok = strtok_r(NULL, "|", &csave)) {
+			while (*htok == ' ') htok++;
+			if (!strchr(htok, ':')) continue;
+			if (woff + strlen(htok) + 4 < new_cap) {
+				nw = snprintf((char *)new_buf + woff, new_cap - woff, "%s\r\n", htok);
+				if (nw > 0) woff += (size_t)nw;
+			}
+		}
 	}
 
 	cur = line_end + 2;
@@ -798,7 +894,9 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 		    strncasecmp(cur, "X-Forwarded-Proto:", 18) != 0 &&
 		    strncasecmp(cur, "X-Forwarded-Host:", 17) != 0 &&
 		    strncasecmp(cur, "X-Forwarded-Port:", 17) != 0 &&
-		    !(rewrite_origin && strncasecmp(cur, "Origin:", 7) == 0)) {
+		    strncasecmp(cur, "Forwarded:", 10) != 0 &&
+		    !(rewrite_origin && (strncasecmp(cur, "Origin:", 7) == 0 ||
+		                         strncasecmp(cur, "Referer:", 8) == 0))) {
 			if (woff + lsz + 4 < new_cap) {
 				memcpy(new_buf + woff, cur, lsz);
 				woff += lsz;
@@ -896,10 +994,6 @@ static void accept_proxy_conn(int epfd, proxy_listener_t *ln)
 			continue;
 		}
 
-		/*
-		 * Fast pre-TLS drop when every sub-rule on this port has acl_reject_close=true
-		 * and none of them permits this peer IP.
-		 */
 		int port_rules = 0, silent_denied = 0;
 		for (int i = 0; i < g_rule_count; i++) {
 			const lumen_proxy_rule_t *r = &g_rules[i];
@@ -993,7 +1087,6 @@ bool lumen_proxy_handle_event(int epfd, lumen_ev_tag_t *tag, uint32_t events)
 			close_backend_side(epfd, c);
 			queue_simple_http_response(c, 502, "Bad Gateway", "Content-Type: text/plain\r\n",
 				"502 Bad Gateway: backend unreachable\n");
-			/* Fall through to PX_FLUSH_DIRECT_RESP below */
 		} else if (c->state == PX_STREAMING && tag->kind == EV_PROXY_BACKEND && c->b2c_len > c->b2c_off) {
 			c->b_eof = true;
 		} else {
@@ -1150,7 +1243,6 @@ bool lumen_proxy_handle_event(int epfd, lumen_ev_tag_t *tag, uint32_t events)
 				ssize_t r = io_read_side(c->c_fd, c->c_ssl, &c->c_rd_want_r, &c->c_rd_want_w,
 					c->c2b_buf + c->c2b_len, 8192, &c->c_eof);
 				if (r < 0) {
-					/* Client disconnected abruptly */
 					proxy_conn_close(epfd, c);
 					return true;
 				}
@@ -1236,7 +1328,7 @@ int lumen_proxy_reload(int epfd, lumen_config_t *cfg)
 		lumen_cert_entry_t *dst = &g_certs[g_cert_count];
 		*dst = cfg->certs[i];
 		dst->ctx = lumen_create_cert_ssl_ctx(dst->cert_path, dst->key_path,
-			dst->domains, &dst->domain_count, 16);
+			dst->domains, &dst->domain_count, LUMEN_MAX_CERT_DOMAINS);
 		if (dst->ctx) {
 			SSL_CTX_set_tlsext_servername_callback(dst->ctx, sni_servername_cb);
 			lumen_log("INFO", "cert[%s]: loaded %s (%d SANs)", dst->id, dst->cert_path, dst->domain_count);

@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 # lumen-ctl - Thin shell wrapper delegating core logic to /usr/sbin/lumend
-# plus atomic FW4 / nftables reconciliation under /var/run/fw4.lock
+# plus atomic FW4 / nftables reconciliation, flock serialization & async ACME worker
 
 set -u
 
@@ -10,6 +10,9 @@ RUNTIME_DIR="/var/run/lumen"
 ETC_DIR="/etc/lumen"
 PID_FILE="/var/run/lumen/lumend.pid"
 LOG_FILE="/var/run/lumen/lumen.log"
+ACME_JOB_FILE="/var/run/lumen/acme_job.json"
+DDNS_LOCK_FILE="/var/run/lumen/ddns.lock"
+ACME_LOCK_FILE="/var/run/lumen/acme.lock"
 NFT_MAIN="/var/run/lumen/nftables.nft"
 NFT_FW4_IN="/var/run/lumen/fw4-input.nft"
 NFT_FW4_FWD="/var/run/lumen/fw4-forward.nft"
@@ -38,8 +41,33 @@ with_fw4_lock() {
 	return "$_rc"
 }
 
+with_ddns_lock() {
+	exec 6>"$DDNS_LOCK_FILE"
+	local _w=0
+	while ! flock -n 6 2>/dev/null; do
+		_w=$((_w + 1))
+		if [ "$_w" -ge 30 ]; then
+			exec 6>&- 2>/dev/null || true
+			printf '{"ok":false,"error":"ddns sync lock busy"}\n'
+			return 1
+		fi
+		sleep 0.5 2>/dev/null || sleep 1
+	done
+	"$@"
+	local _rc=$?
+	flock -u 6 2>/dev/null || true
+	exec 6>&- 2>/dev/null || true
+	return "$_rc"
+}
+
+is_acme_locked() {
+	(
+		exec 8>"$ACME_LOCK_FILE"
+		! flock -n 8 2>/dev/null
+	)
+}
+
 ensure_fw4_hooks() {
-	# Clean up legacy v1.0.0 input_wan/forward_wan symlinks
 	rm -f /usr/share/nftables.d/chain-pre/input_wan/96-lumen.nft \
 	      /usr/share/nftables.d/chain-pre/forward_wan/96-lumen.nft 2>/dev/null || true
 
@@ -74,7 +102,7 @@ append_lumen_delete_handles() {
 	done
 }
 
-# Atomically reconcile Lumen rules inside `inet fw4` input & forward chains (zero fw4 restart lag!)
+# Atomically reconcile Lumen rules inside `inet fw4` input & forward chains (zero fw4 restart lag)
 reconcile_fw4_locked() {
 	local batch="$RUNTIME_DIR/fw4-sync.$$.nft" line
 	: > "$batch"
@@ -195,6 +223,60 @@ remove_cron() {
 	fi
 }
 
+acme_issue_worker() {
+	local cid="$1" force="${2:-0}" res
+	exec 8>"$ACME_LOCK_FILE"
+	flock -n 8 2>/dev/null || exit 0
+	res="$("$LUMEND" acme-issue "$cid" "$force" 2>>"$LOG_FILE" || true)"
+	case "$res" in
+		*'"ok":true'*|*'"ok": true'*)
+			/etc/init.d/lumen reload >/dev/null 2>&1 || true
+			;;
+	esac
+	flock -u 8 2>/dev/null || true
+	exec 8>&- 2>/dev/null || true
+}
+
+acme_issue_start() {
+	local cid="$1" force="${2:-1}"
+	if is_acme_locked; then
+		printf '{"ok":false,"already_running":true,"error":"已有证书签发任务正在后台运行，请稍候"}\n'
+		return 0
+	fi
+	local now
+	now="$(date +%s 2>/dev/null || echo 0)"
+	printf '{"id":"%s","running":true,"done":false,"ok":false,"stage":"已启动后台 ACME 证书签发引擎...","updated_at":%s}\n' \
+		"$cid" "$now" > "${ACME_JOB_FILE}.tmp.$$" && mv -f "${ACME_JOB_FILE}.tmp.$$" "$ACME_JOB_FILE"
+
+	(
+		exec </dev/null >/dev/null 2>&1
+		for _fd in 3 4 5 6 7 8 9 10 11 12 1000; do
+			eval "exec ${_fd}>&-" 2>/dev/null || true
+		done
+		/usr/libexec/lumen/lumen-ctl acme-issue-worker "$cid" "$force" &
+	)
+	printf '{"ok":true,"started":true,"id":"%s"}\n' "$cid"
+}
+
+acme_job_status() {
+	if [ ! -s "$ACME_JOB_FILE" ]; then
+		printf '{"ok":true,"running":false,"done":false,"id":"","stage":""}\n'
+		return 0
+	fi
+	if grep -q '"running":true' "$ACME_JOB_FILE" 2>/dev/null && ! is_acme_locked; then
+		# Worker already exited without holding lock; allow 3s startup grace
+		local now mtime age
+		now="$(date +%s 2>/dev/null || echo 0)"
+		mtime="$(date -r "$ACME_JOB_FILE" +%s 2>/dev/null || echo "$now")"
+		age=$((now - mtime))
+		if [ "$age" -gt 4 ]; then
+			printf '{"ok":false,"running":false,"done":true,"stage":"签发进程异常退出","error":"ACME worker exited unexpectedly"}\n' > "$ACME_JOB_FILE"
+		fi
+	fi
+	cat "$ACME_JOB_FILE"
+	echo ""
+}
+
 export_backup() {
 	local out_file="${1:-/tmp/lumen_backup.tar.gz}"
 	rm -f "$out_file"
@@ -218,10 +300,16 @@ import_backup() {
 		return 1
 	fi
 
-	local list bad=""
-	if ! list="$(tar -tzf "$src_file" 2>/dev/null)"; then
+	local list vlist bad=""
+	if ! list="$(tar -tzf "$src_file" 2>/dev/null)" || ! vlist="$(tar -tvzf "$src_file" 2>/dev/null)"; then
 		rm -f "$src_file"
 		printf '{"ok":false,"error":"invalid tar.gz archive"}\n'
+		return 1
+	fi
+
+	if printf '%s\n' "$vlist" | grep -Eq '^[lhbcps]'; then
+		rm -f "$src_file"
+		printf '{"ok":false,"error":"archive contains disallowed symlink or special file"}\n'
 		return 1
 	fi
 
@@ -277,6 +365,10 @@ import_backup() {
 	printf '{"ok":true,"reloaded":%s}\n' "$reloaded"
 }
 
+run_ddns_sync() {
+	"$LUMEND" ddns-sync "$@"
+}
+
 case "${1:-status}" in
 	apply-dataplane)
 		apply_dataplane
@@ -294,7 +386,7 @@ case "${1:-status}" in
 		enabled="$(uci -q get lumen.config.enabled || echo '0')"
 		if [ "$enabled" = "1" ]; then
 			apply_dataplane >/dev/null 2>&1 || true
-			"$LUMEND" ddns-sync >/dev/null 2>&1 || true
+			with_ddns_lock run_ddns_sync >/dev/null 2>&1 || true
 		fi
 		;;
 	status)
@@ -302,25 +394,50 @@ case "${1:-status}" in
 		;;
 	ddns-sync)
 		shift
-		"$LUMEND" ddns-sync "$@"
+		with_ddns_lock run_ddns_sync "$@"
 		;;
 	acme-issue)
 		shift
+		exec 8>"$ACME_LOCK_FILE"
+		if ! flock -n 8 2>/dev/null; then
+			printf '{"ok":false,"error":"ACME job already running"}\n'
+			exit 1
+		fi
 		res="$("$LUMEND" acme-issue "$@")"
 		case "$res" in
 			*'"ok":true'*|*'"ok": true'*)
 				/etc/init.d/lumen reload >/dev/null 2>&1 || true
 				;;
 		esac
+		flock -u 8 2>/dev/null || true
+		exec 8>&- 2>/dev/null || true
 		printf '%s\n' "$res"
 		;;
+	acme-issue-start)
+		shift
+		acme_issue_start "${1:-}" "${2:-1}"
+		;;
+	acme-issue-worker)
+		shift
+		acme_issue_worker "${1:-}" "${2:-1}"
+		;;
+	acme-job-status)
+		acme_job_status
+		;;
 	acme-renew-all)
+		exec 8>"$ACME_LOCK_FILE"
+		if ! flock -n 8 2>/dev/null; then
+			printf '{"ok":false,"renewed_any":false,"error":"ACME job already running"}\n'
+			exit 0
+		fi
 		res="$("$LUMEND" acme-renew-all)"
 		case "$res" in
 			*'"renewed_any":true'*|*'"renewed_any": true'*)
 				/etc/init.d/lumen reload >/dev/null 2>&1 || true
 				;;
 		esac
+		flock -u 8 2>/dev/null || true
+		exec 8>&- 2>/dev/null || true
 		printf '%s\n' "$res"
 		;;
 	save-manual-cert)
@@ -359,7 +476,7 @@ case "${1:-status}" in
 		nft -a list chain inet fw4 input 2>/dev/null | grep 'lumen_fw_' || echo "(no lumen rules in inet fw4 input)"
 		nft -a list chain inet fw4 forward 2>/dev/null | grep 'lumen_fw_' || echo "(no lumen rules in inet fw4 forward)"
 		echo ""
-		echo "=== nftables table inet lumen (ACL sets & pure-nft DNAT) ==="
+		echo "=== nftables table inet lumen (input_acl / forward_acl / pure-nft DNAT) ==="
 		nft list table inet lumen 2>/dev/null || echo "(no table inet lumen active)"
 		;;
 	*)
