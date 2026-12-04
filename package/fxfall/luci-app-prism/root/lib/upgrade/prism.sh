@@ -139,6 +139,11 @@ prism_filter_conffiles() {
 								sz="$(prism_upgrade_file_size "$real_f")"
 								[ "$sz" -gt 0 ] && [ "$sz" -le "$max_mmdb_bytes" ] || continue
 								;;
+							geoip.dat)
+								[ "$has_geoip_metadb" -eq 0 ] || continue
+								sz="$(prism_upgrade_file_size "$real_f")"
+								[ "$sz" -gt 0 ] && [ "$sz" -le "$max_mmdb_bytes" ] || continue
+								;;
 							geoip-lite.metadb)
 								[ "$has_geoip_metadb" -eq 0 ] || continue
 								sz="$(prism_upgrade_file_size "$real_f")"

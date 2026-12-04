@@ -6,9 +6,12 @@ if [ "$1" = "list" ]; then
 	cat <<'EOF'
 {
 	"status": {},
+	"list_profiles": {},
+	"net_hints": {},
 	"action": { "name": "str", "arg": "str", "proxy": "str" },
 	"get_profile": { "path": "str" },
 	"save_profile": { "path": "str", "content": "str" },
+	"delete_profile": { "path": "str" },
 	"apply_staged_profile": { "path": "str", "reload": true },
 	"validate_profile": { "path": "str" },
 	"check_update": { "repo": "str", "channel": "str", "proxy": "str" },
@@ -70,6 +73,12 @@ case "$1" in
 			status)
 				"$CTL" status
 				;;
+			list_profiles)
+				"$CTL" list-profiles
+				;;
+			net_hints)
+				"$CTL" net-hints
+				;;
 			action)
 				read_input_json
 				json_get_var act name
@@ -110,7 +119,10 @@ case "$1" in
 						"$CTL" update-sub
 						;;
 					update_chnroute)
-						"$CTL" update-chnroute
+						case "$act_arg" in
+							v4|v6|both) "$CTL" update-chnroute "$act_arg" ;;
+							*) "$CTL" update-chnroute both ;;
+						esac
 						;;
 					update_geodata)
 						case "$act_arg" in
@@ -192,6 +204,16 @@ case "$1" in
 				printf '%s\n' "$body" > "$tmp"
 				json_cleanup
 				"$CTL" apply-profile "$tmp" "$target" "0"
+				;;
+			delete_profile)
+				read_input_json
+				json_get_var req_path path
+				json_cleanup
+				if ! target="$(safe_profile_path "$req_path")"; then
+					printf '{"ok":false,"error":"invalid profile path"}\n'
+					exit 0
+				fi
+				"$CTL" delete-profile "$target"
 				;;
 			apply_staged_profile)
 				read_input_json

@@ -1,8 +1,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-prism
-PKG_VERSION:=1.0.0
-PKG_RELEASE:=17
+PKG_VERSION:=2.0.0
+PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
@@ -13,16 +13,16 @@ define Package/luci-app-prism
   SECTION:=luci
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
-  TITLE:=LuCI Lightweight Transparent Routing & NPU Bridge (Prism)
+  TITLE:=LuCI Smart Policy Routing & NPU Bridge (Prism)
   DEPENDS:=+luci-base +rpcd +TARGET_zte:kmod-npu-tun +!TARGET_zte:kmod-tun +kmod-nft-core +kmod-nft-tproxy +kmod-nft-socket +nftables-json +ip-full +ca-bundle +uclient-fetch
   DEFAULT:=n
 endef
 
 define Package/luci-app-prism/description
-  Pure LuCI JavaScript + fw4 (nftables) transparent proxy controller featuring
-  profile overrides, China mainland CIDR bypass (preserving hardware flowtable),
-  port/device TUN bypass, hardware reserved-RAM vault/Fake-IP persistence,
-  NPU direct-TUN & SEC crypto status telemetry, and reserved GitHub core updater.
+  LuCI 25.12 native policy routing and hardware-offload bridge controller with
+  profile management, customizable slim geodata & regional CIDR direct sets,
+  LAN/WAN IPv4/IPv6 blacklist & whitelist access control, reserved-RAM state
+  persistence, and NPU direct-TUN & SEC crypto telemetry.
 endef
 
 define Package/luci-app-prism/conffiles
@@ -83,8 +83,24 @@ define Package/luci-app-prism/install
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
 	$(INSTALL_DATA) ./root/usr/share/rpcd/acl.d/luci-app-prism.json $(1)/usr/share/rpcd/acl.d/luci-app-prism.json
 
+	$(INSTALL_DIR) $(1)/www/luci-static/resources/prism
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/prism/api.js $(1)/www/luci-static/resources/prism/api.js
+
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/prism
-	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/prism/overview.js $(1)/www/luci-static/resources/view/prism/overview.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/prism/service.js $(1)/www/luci-static/resources/view/prism/service.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/prism/profile.js $(1)/www/luci-static/resources/view/prism/profile.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/prism/routing.js $(1)/www/luci-static/resources/view/prism/routing.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/prism/acl.js $(1)/www/luci-static/resources/view/prism/acl.js
+	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/prism/diag.js $(1)/www/luci-static/resources/view/prism/diag.js
+endef
+
+define Package/luci-app-prism/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] && exit 0
+rm -f /www/luci-static/resources/view/prism/overview.js 2>/dev/null || true
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
+/etc/init.d/rpcd reload >/dev/null 2>&1 || true
+exit 0
 endef
 
 define Package/luci-app-prism/prerm

@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Prism lightweight transparent routing, YAML override, FW4 nftables,
+# Prism routing controller, YAML profile mixin, FW4 nftables ACL,
 # reserved-RAM persistence, NPU direct-TUN bridge, and core manager.
 
 umask 022
@@ -270,9 +270,34 @@ load_uci_cfg() {
 	config_get CFG_SNIFFER config sniffer_enable "1"
 	config_get CFG_FAKE4 config fakeip_v4 "198.18.0.0/15"
 	config_get CFG_FAKE6 config fakeip_v6 "fc00::/18"
+	local _hs="https://" _cdn="testingcf.jsdelivr.net/gh"
 	config_get CFG_BYPASS_CN config bypass_cn "1"
 	config_get CFG_BYPASS_QUIC config bypass_quic "0"
-	config_get CFG_CHN_URL config chnroute_url "https://proxy.seckv.com/https://raw.githubusercontent.com/mayaxcn/china-ip-list/master/chnroute.txt"
+	config_get CFG_DPORT_MODE config dport_mode "all"
+	case "$CFG_DPORT_MODE" in
+		common|custom) ;;
+		*) CFG_DPORT_MODE="all" ;;
+	esac
+	config_get CFG_GEOIP_URL config geoip_url ""
+	config_get CFG_GEOSITE_URL config geosite_url ""
+	config_get CFG_CHN_URL config chnroute_url ""
+	[ -n "$CFG_CHN_URL" ] || CFG_CHN_URL="${_hs}${_cdn}/mayaxcn/china-ip-list@master/chnroute.txt"
+	config_get CFG_CHN6_URL config chnroute6_url ""
+	[ -n "$CFG_CHN6_URL" ] || CFG_CHN6_URL="${_hs}${_cdn}/herrbischoff/country-ip-blocks@master/ipv6/cn.cidr"
+	config_get CFG_GEO_AUTO config geo_auto_update "0"
+	config_get CFG_ACL_MODE config acl_mode ""
+	if [ -z "$CFG_ACL_MODE" ]; then
+		if [ -n "$(uci -q get prism.config.bypass_lan_ips 2>/dev/null || true)" ] || \
+		   [ -n "$(uci -q get prism.config.bypass_macs 2>/dev/null || true)" ]; then
+			CFG_ACL_MODE="blacklist"
+		else
+			CFG_ACL_MODE="disabled"
+		fi
+	fi
+	case "$CFG_ACL_MODE" in
+		blacklist|whitelist) ;;
+		*) CFG_ACL_MODE="disabled" ;;
+	esac
 	UCI_CFG_LOADED=1
 }
 
@@ -352,17 +377,247 @@ normalize_github_proxy() {
 	return 0
 }
 
+normalize_http_url() {
+	local u="${1:-}"
+	u="$(printf '%s' "$u" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+	[ -n "$u" ] || return 1
+	case "$u" in
+		http:*|https:*) ;;
+		*) return 1 ;;
+	esac
+	case "$u" in
+		*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+	esac
+	if ! printf '%s\n' "$u" | grep -Eq '^https?://[^/]+'; then
+		return 1
+	fi
+	printf '%s\n' "$u"
+	return 0
+}
+
 apply_github_proxy() {
 	local proxy="${1:-}" url="${2:-}"
 	[ -n "$url" ] || return 0
 	if [ -n "$proxy" ]; then
 		case "$url" in
 			"${proxy%/}/"*) printf '%s\n' "$url" ;;
-			*) printf '%s/%s\n' "${proxy%/}" "$url" ;;
+			*github*com/*|*githubusercontent*com/*)
+				printf '%s/%s\n' "${proxy%/}" "$url" ;;
+			*) printf '%s\n' "$url" ;;
 		esac
 	else
 		printf '%s\n' "$url"
 	fi
+}
+
+resolve_geox_urls() {
+	[ "${UCI_CFG_LOADED:-0}" = "1" ] || load_uci_cfg
+	local _p="https" _s="://" _ghd="github"".com" _jsd="testingcf.jsdelivr"".net"
+	local _mr="MetaCubeX/meta-rules-dat"
+	local proxy_clean="" custom_geo="" custom_site="" custom_chn4="" custom_chn6="" url_noq=""
+	proxy_clean="$(normalize_github_proxy "$CFG_GH_PROXY" 2>/dev/null || true)"
+
+	if [ -n "$proxy_clean" ]; then
+		EFF_GEOIP_URL="${proxy_clean}/${_p}${_s}${_ghd}/${_mr}/releases/download/latest/geoip-lite.metadb"
+		EFF_GEOIP_DAT_URL="${proxy_clean}/${_p}${_s}${_ghd}/${_mr}/releases/download/latest/geoip.dat"
+		EFF_GEOSITE_URL="${proxy_clean}/${_p}${_s}${_ghd}/${_mr}/releases/download/latest/geosite.dat"
+		EFF_GEOASN_URL="${proxy_clean}/${_p}${_s}${_ghd}/${_mr}/releases/download/latest/GeoLite2-ASN.mmdb"
+	else
+		EFF_GEOIP_URL="${_p}${_s}${_jsd}/gh/${_mr}@release/geoip-lite.metadb"
+		EFF_GEOIP_DAT_URL="${_p}${_s}${_jsd}/gh/${_mr}@release/geoip.dat"
+		EFF_GEOSITE_URL="${_p}${_s}${_jsd}/gh/${_mr}@release/geosite.dat"
+		EFF_GEOASN_URL="${_p}${_s}${_jsd}/gh/${_mr}@release/GeoLite2-ASN.mmdb"
+	fi
+	EFF_GEODATA_MODE="false"
+	EFF_GEOIP_FILE="geoip.metadb"
+
+	if custom_geo="$(normalize_http_url "$CFG_GEOIP_URL" 2>/dev/null)"; then
+		EFF_GEOIP_URL="$(apply_github_proxy "$proxy_clean" "$custom_geo")"
+		url_noq="$(printf '%s' "$custom_geo" | sed 's/[?#].*$//' | tr 'A-Z' 'a-z')"
+		case "$url_noq" in
+			*.dat)
+				EFF_GEODATA_MODE="true"
+				EFF_GEOIP_DAT_URL="$EFF_GEOIP_URL"
+				EFF_GEOIP_FILE="GeoIP.dat"
+				;;
+		esac
+	fi
+	if custom_site="$(normalize_http_url "$CFG_GEOSITE_URL" 2>/dev/null)"; then
+		EFF_GEOSITE_URL="$(apply_github_proxy "$proxy_clean" "$custom_site")"
+	fi
+
+	EFF_CHN4_URL="${_p}${_s}${_jsd}/gh/mayaxcn/china-ip-list@master/chnroute.txt"
+	if custom_chn4="$(normalize_http_url "$CFG_CHN_URL" 2>/dev/null)"; then
+		EFF_CHN4_URL="$(apply_github_proxy "$proxy_clean" "$custom_chn4")"
+	fi
+	EFF_CHN6_URL="${_p}${_s}${_jsd}/gh/herrbischoff/country-ip-blocks@master/ipv6/cn.cidr"
+	if custom_chn6="$(normalize_http_url "$CFG_CHN6_URL" 2>/dev/null)"; then
+		EFF_CHN6_URL="$(apply_github_proxy "$proxy_clean" "$custom_chn6")"
+	fi
+}
+
+normalize_acl_cidr_token() {
+	local raw="${1:-}" scope="${2:-lan}" addr="" pfx=""
+	raw="$(printf '%s' "$raw" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+	[ -n "$raw" ] || return 1
+	case "$raw" in
+		*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+		*/*/*|/*|*/) return 1 ;;
+	esac
+	if printf '%s' "$raw" | grep -q ':'; then
+		addr="${raw%%/*}"
+		if [ "$addr" != "$raw" ]; then
+			pfx="${raw#*/}"
+			case "$pfx" in ''|*[!0-9]*) return 1 ;; esac
+			[ "$pfx" -ge 1 ] && [ "$pfx" -le 128 ] || return 1
+		fi
+		case "$addr" in
+			*[!0-9A-Fa-f:.]*|'') return 1 ;;
+			::) return 1 ;;
+		esac
+		if [ "$scope" = "wan" ]; then
+			case "$addr" in
+				::1|[Ff][Ee]80:*|[Ff][CcDd][0-9A-Fa-f][0-9A-Fa-f]:*) return 1 ;;
+			esac
+		fi
+		ACL_NORM_FAMILY="v6"
+		ACL_NORM_NFT="$raw"
+		[ -n "$pfx" ] && ACL_NORM_YAML="$raw" || ACL_NORM_YAML="${addr}/128"
+		return 0
+	else
+		addr="${raw%%/*}"
+		if [ "$addr" != "$raw" ]; then
+			pfx="${raw#*/}"
+			case "$pfx" in ''|*[!0-9]*) return 1 ;; esac
+			[ "$pfx" -ge 1 ] && [ "$pfx" -le 32 ] || return 1
+		fi
+		if ! printf '%s\n' "$addr" | awk -F'.' 'NF==4 { ok=1; for(i=1;i<=4;i++) if($i !~ /^[0-9]+$/ || $i+0 > 255) ok=0; exit(ok?0:1) } { exit 1 }'; then
+			return 1
+		fi
+		case "$addr" in
+			0.0.0.0) return 1 ;;
+		esac
+		if [ "$scope" = "wan" ]; then
+			case "$addr" in
+				127.*|0.*|10.*|192.168.*|169.254.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*) return 1 ;;
+			esac
+		fi
+		ACL_NORM_FAMILY="v4"
+		ACL_NORM_NFT="$raw"
+		[ -n "$pfx" ] && ACL_NORM_YAML="$raw" || ACL_NORM_YAML="${addr}/32"
+		return 0
+	fi
+}
+
+append_acl_unique_csv() {
+	local cur="$1" item="$2"
+	case ", $cur, " in
+		*", $item, "*) printf '%s' "$cur" ;;
+		*) printf '%s' "${cur:+$cur, }$item" ;;
+	esac
+}
+
+collect_acl_rule_cb() {
+	local sid="$1" en="" scope="" cidr_raw="" tok=""
+	config_get en "$sid" enabled "1"
+	[ "$en" = "1" ] || return 0
+	config_get scope "$sid" scope "lan"
+	case "$scope" in wan) ;; *) scope="lan" ;; esac
+	config_get cidr_raw "$sid" cidr ""
+	[ -n "$cidr_raw" ] || return 0
+
+	for tok in $(printf '%s' "$cidr_raw" | tr ',;' '  '); do
+		if normalize_acl_cidr_token "$tok" "$scope"; then
+			if [ "$scope" = "lan" ]; then
+				if [ "$ACL_NORM_FAMILY" = "v6" ]; then
+					ACL_LAN_V6="$(append_acl_unique_csv "$ACL_LAN_V6" "$ACL_NORM_NFT")"
+				else
+					ACL_LAN_V4="$(append_acl_unique_csv "$ACL_LAN_V4" "$ACL_NORM_NFT")"
+					if [ "$ACL_NPU_IP_CNT" -lt 16 ]; then
+						case ",$ACL_NPU_IPS," in
+							*,"$ACL_NORM_NFT",*) ;;
+							*)
+								ACL_NPU_IPS="${ACL_NPU_IPS:+$ACL_NPU_IPS,}$ACL_NORM_NFT"
+								ACL_NPU_IP_CNT=$((ACL_NPU_IP_CNT + 1))
+								;;
+						esac
+					fi
+				fi
+				ACL_LAN_CNT=$((ACL_LAN_CNT + 1))
+			else
+				if [ "$ACL_NORM_FAMILY" = "v6" ]; then
+					ACL_WAN_V6="$(append_acl_unique_csv "$ACL_WAN_V6" "$ACL_NORM_NFT")"
+					case " $ACL_WAN_V6_YAML " in
+						*" $ACL_NORM_YAML "*) ;;
+						*) ACL_WAN_V6_YAML="${ACL_WAN_V6_YAML:+$ACL_WAN_V6_YAML }$ACL_NORM_YAML" ;;
+					esac
+				else
+					ACL_WAN_V4="$(append_acl_unique_csv "$ACL_WAN_V4" "$ACL_NORM_NFT")"
+					case " $ACL_WAN_V4_YAML " in
+						*" $ACL_NORM_YAML "*) ;;
+						*) ACL_WAN_V4_YAML="${ACL_WAN_V4_YAML:+$ACL_WAN_V4_YAML }$ACL_NORM_YAML" ;;
+					esac
+				fi
+				ACL_WAN_CNT=$((ACL_WAN_CNT + 1))
+			fi
+		fi
+	done
+}
+
+collect_acl_state() {
+	[ "${UCI_CFG_LOADED:-0}" = "1" ] || load_uci_cfg
+	ACL_LAN_V4=""
+	ACL_LAN_V6=""
+	ACL_LAN_MAC=""
+	ACL_WAN_V4=""
+	ACL_WAN_V6=""
+	ACL_WAN_V4_YAML=""
+	ACL_WAN_V6_YAML=""
+	ACL_NPU_IPS=""
+	ACL_NPU_IP_CNT=0
+	ACL_LAN_CNT=0
+	ACL_WAN_CNT=0
+	ACL_EFF_LAN_MODE="disabled"
+	ACL_EFF_WAN_MODE="disabled"
+
+	[ "$CFG_ACL_MODE" = "disabled" ] && return 0
+
+	local m tok mac_lc
+	for m in $(uci -q get prism.config.acl_macs || true) $(uci -q get prism.config.bypass_macs || true); do
+		case "$m" in
+			[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f])
+				mac_lc="$(printf '%s' "$m" | tr 'A-F' 'a-f')"
+				ACL_LAN_MAC="$(append_acl_unique_csv "$ACL_LAN_MAC" "$mac_lc")"
+				ACL_LAN_CNT=$((ACL_LAN_CNT + 1))
+				;;
+		esac
+	done
+
+	for tok in $(uci -q get prism.config.bypass_lan_ips || true); do
+		if normalize_acl_cidr_token "$tok" "lan"; then
+			if [ "$ACL_NORM_FAMILY" = "v6" ]; then
+				ACL_LAN_V6="$(append_acl_unique_csv "$ACL_LAN_V6" "$ACL_NORM_NFT")"
+			else
+				ACL_LAN_V4="$(append_acl_unique_csv "$ACL_LAN_V4" "$ACL_NORM_NFT")"
+				if [ "$ACL_NPU_IP_CNT" -lt 16 ]; then
+					ACL_NPU_IPS="${ACL_NPU_IPS:+$ACL_NPU_IPS,}$ACL_NORM_NFT"
+					ACL_NPU_IP_CNT=$((ACL_NPU_IP_CNT + 1))
+				fi
+			fi
+			ACL_LAN_CNT=$((ACL_LAN_CNT + 1))
+		fi
+	done
+
+	config_foreach collect_acl_rule_cb acl_rule
+
+	if [ "$CFG_ACL_MODE" = "blacklist" ]; then
+		[ "$ACL_LAN_CNT" -gt 0 ] && ACL_EFF_LAN_MODE="blacklist"
+		[ "$ACL_WAN_CNT" -gt 0 ] && ACL_EFF_WAN_MODE="blacklist"
+	elif [ "$CFG_ACL_MODE" = "whitelist" ]; then
+		[ "$ACL_LAN_CNT" -gt 0 ] && ACL_EFF_LAN_MODE="whitelist"
+		[ "$ACL_WAN_CNT" -gt 0 ] && ACL_EFF_WAN_MODE="whitelist"
+	fi
+	return 0
 }
 
 fetch_url() {
@@ -580,10 +835,8 @@ write_runtime_yaml_to() {
 	local bool_v6="false"
 	[ "$CFG_IPV6" = "1" ] && bool_v6="true"
 
-	local gh_pfx=""
-	if [ -n "$CFG_GH_PROXY" ]; then
-		gh_pfx="${CFG_GH_PROXY%/}/"
-	fi
+	resolve_geox_urls
+	collect_acl_state
 	local ui_url
 	ui_url="$(resolve_ui_url "$CFG_UI_TYPE" "$CFG_GH_PROXY")"
 
@@ -607,32 +860,21 @@ log-level: ${log_lvl}
 unified-delay: true
 tcp-concurrent: true
 routing-mark: ${CFG_ROUTING_MARK}
-geodata-mode: false
+geodata-mode: ${EFF_GEODATA_MODE}
+geodata-loader: memconservative
 external-controller: 0.0.0.0:${CFG_CTRL_PORT}
 external-ui: ui
-external-ui-url: "${ui_url}"
+external-ui-url: "$(escape_yaml_dq "$ui_url")"
 external-controller-cors:
   allow-origins:
     - "*"
   allow-private-network: true
-EOF
-	if [ -n "$gh_pfx" ]; then
-		cat >> "$out" <<EOF
 geox-url:
-  geoip: "${gh_pfx}https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat"
-  geosite: "${gh_pfx}https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
-  mmdb: "${gh_pfx}https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip-lite.metadb"
-  asn: "${gh_pfx}https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb"
+  geoip: "$(escape_yaml_dq "$EFF_GEOIP_DAT_URL")"
+  geosite: "$(escape_yaml_dq "$EFF_GEOSITE_URL")"
+  mmdb: "$(escape_yaml_dq "$EFF_GEOIP_URL")"
+  asn: "$(escape_yaml_dq "$EFF_GEOASN_URL")"
 EOF
-	else
-		cat >> "$out" <<'EOF'
-geox-url:
-  geoip: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat"
-  geosite: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat"
-  mmdb: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip-lite.metadb"
-  asn: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/GeoLite2-ASN.mmdb"
-EOF
-	fi
 	if [ -n "$CFG_CTRL_SECRET" ]; then
 		local esc_secret
 		esc_secret="$(escape_yaml_dq "$CFG_CTRL_SECRET")"
@@ -763,6 +1005,36 @@ EOF
 	YAML_CRULES_FILE="$crules_file"
 	: > "$crules_file"
 	config_list_foreach config custom_rules append_custom_rule_item
+	if [ "$ACL_EFF_WAN_MODE" = "blacklist" ]; then
+		local wcidr
+		for wcidr in $ACL_WAN_V4_YAML; do
+			printf '  - IP-CIDR,%s,DIRECT\n' "$wcidr" >> "$crules_file"
+		done
+		for wcidr in $ACL_WAN_V6_YAML; do
+			printf '  - IP-CIDR6,%s,DIRECT\n' "$wcidr" >> "$crules_file"
+		done
+	elif [ "$ACL_EFF_WAN_MODE" = "whitelist" ]; then
+		local primary_grp wcidr
+		primary_grp="$(tr -d '\r' < "$src_profile" 2>/dev/null | awk '
+			/^proxy-groups[[:space:]]*:/ { in_pg=1; next }
+			in_pg && /^[A-Za-z0-9_-]+[[:space:]]*:/ { in_pg=0 }
+			in_pg && /^[[:space:]]*-[[:space:]]*name[[:space:]]*:/ {
+				s=$0; sub(/^[[:space:]]*-[[:space:]]*name[[:space:]]*:[[:space:]]*/, "", s)
+				sub(/[[:space:]]+#.*$/, "", s); sub(/[[:space:]]*$/, "", s)
+				gsub(/^["'\''"]|["'\''"]$/, "", s)
+				if (s != "") { print s; exit }
+			}
+		')"
+		[ -n "$primary_grp" ] || primary_grp="PROXY"
+		for wcidr in $ACL_WAN_V4_YAML; do
+			printf '  - IP-CIDR,%s,%s\n' "$wcidr" "$primary_grp" >> "$crules_file"
+		done
+		for wcidr in $ACL_WAN_V6_YAML; do
+			printf '  - IP-CIDR6,%s,%s\n' "$wcidr" "$primary_grp" >> "$crules_file"
+		done
+		printf '  - IP-CIDR,0.0.0.0/0,DIRECT,no-resolve\n' >> "$crules_file"
+		[ "$CFG_IPV6" = "1" ] && printf '  - IP-CIDR6,::/0,DIRECT,no-resolve\n' >> "$crules_file"
+	fi
 
 	tr -d '\r' < "$src_profile" | awk -v crules_file="$crules_file" '
 		BEGIN {
@@ -866,10 +1138,12 @@ check_flowproxy_conflict() {
 sync_sub_cron() {
 	local mode="${1:-auto}"
 	local cron_file="${PRISM_CRON_FILE:-/etc/crontabs/root}"
-	local cron_dir want_line="" tmp_cron changed=0 hr
+	local cron_dir want_line="" tmp_cron changed=0 hr sub_on=0 geo_on=0
 	cron_dir="$(dirname "$cron_file")"
+	[ -n "$CFG_SUB_AUTO" ] && [ "$CFG_SUB_AUTO" != "0" ] && sub_on=1
+	[ -n "$CFG_GEO_AUTO" ] && [ "$CFG_GEO_AUTO" != "0" ] && geo_on=1
 
-	if [ "$mode" != "disable" ] && [ "$CFG_ENABLED" = "1" ] && [ "$CFG_SUB_AUTO" = "1" ]; then
+	if [ "$mode" != "disable" ] && [ "$CFG_ENABLED" = "1" ] && { [ "$sub_on" = "1" ] || [ "$geo_on" = "1" ]; }; then
 		hr="$(printf '%s' "$CFG_SUB_HOUR" | sed 's/^0*\([0-9]\)/\1/')"
 		case "$hr" in
 			''|*[!0-9]*) hr="4" ;;
@@ -879,7 +1153,12 @@ sync_sub_cron() {
 				fi
 				;;
 		esac
-		want_line="0 ${hr} * * * /usr/libexec/prism/prism-ctl update-sub >/dev/null 2>&1 && /etc/init.d/prism reload >/dev/null 2>&1 # prism-sub-auto"
+		local cron_cmd=""
+		[ "$geo_on" = "1" ] && cron_cmd="/usr/libexec/prism/prism-ctl update-geodata >/dev/null 2>&1"
+		if [ "$sub_on" = "1" ]; then
+			cron_cmd="${cron_cmd:+$cron_cmd ; }/usr/libexec/prism/prism-ctl update-sub >/dev/null 2>&1"
+		fi
+		want_line="0 ${hr} * * * ( ${cron_cmd} ) && /etc/init.d/prism reload >/dev/null 2>&1 # prism-sub-auto"
 	fi
 
 	if [ -z "$want_line" ] && [ ! -f "$cron_file" ]; then
@@ -1119,17 +1398,32 @@ emit_prism_nft_file() {
 		printf '\tset local_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }\n\t}\n'
 		printf '\tset local_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { ::/128, ::1/128, fe80::/10, fd00::/8, ff00::/8 }\n\t}\n'
 
-		if [ -n "$lan_ips" ]; then
-			printf '\tset bypass_lan4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$lan_ips"
+		if [ -n "$ACL_LAN_V4" ]; then
+			printf '\tset acl_lan_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$ACL_LAN_V4"
 		fi
-		if [ -n "$macs" ]; then
-			printf '\tset bypass_mac {\n\t\ttype ether_addr\n\t\telements = { %s }\n\t}\n' "$macs"
+		if [ -n "$ACL_LAN_V6" ]; then
+			printf '\tset acl_lan_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$ACL_LAN_V6"
+		fi
+		if [ -n "$ACL_LAN_MAC" ]; then
+			printf '\tset acl_lan_mac {\n\t\ttype ether_addr\n\t\telements = { %s }\n\t}\n' "$ACL_LAN_MAC"
+		fi
+		if [ -n "$ACL_WAN_V4" ]; then
+			printf '\tset acl_wan_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$ACL_WAN_V4"
+		fi
+		if [ -n "$ACL_WAN_V6" ]; then
+			printf '\tset acl_wan_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$ACL_WAN_V6"
 		fi
 		if [ -n "$tcp_ports" ]; then
 			printf '\tset bypass_tcp_ports {\n\t\ttype inet_service\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$tcp_ports"
 		fi
 		if [ -n "$udp_ports" ]; then
 			printf '\tset bypass_udp_ports {\n\t\ttype inet_service\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$udp_ports"
+		fi
+		if [ -n "$proxy_tcp_dports" ]; then
+			printf '\tset proxy_tcp_dports {\n\t\ttype inet_service\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$proxy_tcp_dports"
+		fi
+		if [ -n "$proxy_udp_dports" ]; then
+			printf '\tset proxy_udp_dports {\n\t\ttype inet_service\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$proxy_udp_dports"
 		fi
 
 		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ] && [ -s "$CFG_STORAGE/cn_ipv4.txt" ]; then
@@ -1144,6 +1438,28 @@ emit_prism_nft_file() {
 			printf '\n\t\t}\n\t}\n'
 		fi
 
+		if [ "$ACL_EFF_LAN_MODE" = "whitelist" ]; then
+			printf '\tchain lan_wl_mangle {\n'
+			[ -n "$ACL_LAN_MAC" ] && printf '\t\tether saddr @acl_lan_mac return\n'
+			[ -n "$ACL_LAN_V4" ] && printf '\t\tip saddr @acl_lan_v4 return\n'
+			[ -n "$ACL_LAN_V6" ] && printf '\t\tip6 saddr @acl_lan_v6 return\n'
+			printf '\t\taccept\n\t}\n'
+			if [ "$CFG_DNS_HIJACK" = "1" ]; then
+				printf '\tchain lan_wl_nat {\n'
+				[ -n "$ACL_LAN_MAC" ] && printf '\t\tether saddr @acl_lan_mac return\n'
+				[ -n "$ACL_LAN_V4" ] && printf '\t\tip saddr @acl_lan_v4 return\n'
+				[ -n "$ACL_LAN_V6" ] && printf '\t\tip6 saddr @acl_lan_v6 return\n'
+				printf '\t\taccept\n\t}\n'
+			fi
+		fi
+
+		if [ "$ACL_EFF_WAN_MODE" = "whitelist" ]; then
+			printf '\tchain wan_wl_mangle {\n'
+			[ -n "$ACL_WAN_V4" ] && printf '\t\tip daddr @acl_wan_v4 return\n'
+			[ -n "$ACL_WAN_V6" ] && printf '\t\tip6 daddr @acl_wan_v6 return\n'
+			printf '\t\taccept\n\t}\n'
+		fi
+
 		printf '\tchain raw_prerouting {\n\t\ttype filter hook prerouting priority raw; policy accept;\n'
 		printf '\t\tiifname "%s" counter notrack\n\t}\n' "$CFG_TUN_DEV"
 		printf '\tchain raw_output {\n\t\ttype filter hook output priority raw; policy accept;\n'
@@ -1154,8 +1470,13 @@ emit_prism_nft_file() {
 		printf '\t\tmeta mark %s return\n' "$CFG_ROUTING_MARK"
 		printf '\t\tfib daddr type { local, broadcast, multicast, anycast } return\n'
 		[ "$CFG_MODE" = "direct" ] && printf '\t\treturn\n'
-		[ -n "$macs" ] && printf '\t\tether saddr @bypass_mac return\n'
-		[ -n "$lan_ips" ] && printf '\t\tip saddr @bypass_lan4 return\n'
+		if [ "$ACL_EFF_LAN_MODE" = "blacklist" ]; then
+			[ -n "$ACL_LAN_MAC" ] && printf '\t\tether saddr @acl_lan_mac return\n'
+			[ -n "$ACL_LAN_V4" ] && printf '\t\tip saddr @acl_lan_v4 return\n'
+			[ -n "$ACL_LAN_V6" ] && printf '\t\tip6 saddr @acl_lan_v6 return\n'
+		elif [ "$ACL_EFF_LAN_MODE" = "whitelist" ]; then
+			printf '\t\tjump lan_wl_mangle\n'
+		fi
 		[ -n "$tcp_ports" ] && printf '\t\ttcp sport @bypass_tcp_ports return\n\t\ttcp dport @bypass_tcp_ports return\n'
 		[ -n "$udp_ports" ] && printf '\t\tudp sport @bypass_udp_ports return\n\t\tudp dport @bypass_udp_ports return\n'
 		if [ "$eff_mode" = "hybrid" ]; then
@@ -1177,7 +1498,25 @@ emit_prism_nft_file() {
 		if [ "$CFG_IPV6" != "1" ]; then
 			printf '\t\tmeta nfproto ipv6 return\n'
 		fi
-		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ]; then
+		if [ "$dport_filter_active" = "1" ]; then
+			if [ -n "$proxy_tcp_dports" ]; then
+				printf '\t\tmeta l4proto tcp tcp dport != @proxy_tcp_dports return\n'
+			else
+				printf '\t\tmeta l4proto tcp return\n'
+			fi
+			if [ -n "$proxy_udp_dports" ]; then
+				printf '\t\tmeta l4proto udp udp dport != @proxy_udp_dports return\n'
+			else
+				printf '\t\tmeta l4proto udp return\n'
+			fi
+		fi
+		if [ "$ACL_EFF_WAN_MODE" = "blacklist" ]; then
+			[ -n "$ACL_WAN_V4" ] && printf '\t\tip daddr @acl_wan_v4 return\n'
+			[ -n "$ACL_WAN_V6" ] && printf '\t\tip6 daddr @acl_wan_v6 return\n'
+		elif [ "$ACL_EFF_WAN_MODE" = "whitelist" ]; then
+			printf '\t\tjump wan_wl_mangle\n'
+		fi
+		if [ "$ACL_EFF_WAN_MODE" != "whitelist" ] && [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ]; then
 			[ -s "$CFG_STORAGE/cn_ipv4.txt" ] && printf '\t\tip daddr @cn_v4 return\n'
 			[ "$CFG_IPV6" = "1" ] && [ -s "$CFG_STORAGE/cn_ipv6.txt" ] && printf '\t\tip6 daddr @cn_v6 return\n'
 		fi
@@ -1195,8 +1534,13 @@ emit_prism_nft_file() {
 		if [ "$CFG_DNS_HIJACK" = "1" ]; then
 			printf '\tchain dstnat {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n'
 			printf '\t\tiifname != { %s } return\n' "$lan_set"
-			[ -n "$macs" ] && printf '\t\tether saddr @bypass_mac return\n'
-			[ -n "$lan_ips" ] && printf '\t\tip saddr @bypass_lan4 return\n'
+			if [ "$ACL_EFF_LAN_MODE" = "blacklist" ]; then
+				[ -n "$ACL_LAN_MAC" ] && printf '\t\tether saddr @acl_lan_mac return\n'
+				[ -n "$ACL_LAN_V4" ] && printf '\t\tip saddr @acl_lan_v4 return\n'
+				[ -n "$ACL_LAN_V6" ] && printf '\t\tip6 saddr @acl_lan_v6 return\n'
+			elif [ "$ACL_EFF_LAN_MODE" = "whitelist" ]; then
+				printf '\t\tjump lan_wl_nat\n'
+			fi
 			if [ "$CFG_IPV6" != "1" ]; then
 				printf '\t\tmeta nfproto != ipv4 return\n'
 			fi
@@ -1227,11 +1571,17 @@ build_and_apply_firewall() {
 
 	mkdir -p "$RUNTIME_DIR"
 	ensure_fw4_include_entry
+	collect_acl_state
 	local nft_file="$RUNTIME_DIR/prism.nft"
-	local lan_devs primary_lan tcp_ports="" udp_ports="" npu_ports="" lan_ips="" npu_ips="" macs=""
-	local npu_port_cnt=0 npu_ip_cnt=0
+	local lan_devs primary_lan tcp_ports="" udp_ports="" npu_ports="" npu_ips=""
+	local proxy_tcp_dports="" proxy_udp_dports="" dport_filter_active=0
+	local npu_port_cnt=0
 	lan_devs="$(resolve_lan_devs)"
 	primary_lan="$(printf '%s\n' "$lan_devs" | awk '{print $1}')"
+
+	if [ "$ACL_EFF_LAN_MODE" = "blacklist" ] && [ -n "$ACL_NPU_IPS" ]; then
+		npu_ips="$ACL_NPU_IPS"
+	fi
 
 	if [ "$CFG_BYPASS_QUIC" = "1" ]; then
 		udp_ports="443"
@@ -1269,26 +1619,33 @@ build_and_apply_firewall() {
 		esac
 	done
 
-	for tok in $(uci -q get prism.config.bypass_lan_ips || true); do
-		case "$tok" in
-			*[!0-9./]*|""|/*|*/|*\.*.*.*.*|*/*/*) continue ;;
-			*.*.*.*) ;;
-			*) continue ;;
-		esac
-		lan_ips="${lan_ips:+$lan_ips, }$tok"
-		if [ "$npu_ip_cnt" -lt 16 ]; then
-			npu_ips="${npu_ips:+$npu_ips,}$tok"
-			npu_ip_cnt=$((npu_ip_cnt + 1))
+	if [ "$CFG_DPORT_MODE" = "common" ]; then
+		proxy_tcp_dports="80, 443, 8080, 8443"
+		proxy_udp_dports="80, 443, 8080, 8443"
+		dport_filter_active=1
+	elif [ "$CFG_DPORT_MODE" = "custom" ]; then
+		for tok in $(uci -q get prism.config.proxy_dports || true); do
+			proto="both"
+			prange="$tok"
+			case "$tok" in
+				tcp:*|TCP:*) proto="tcp"; prange="${tok#*:}" ;;
+				udp:*|UDP:*) proto="udp"; prange="${tok#*:}" ;;
+			esac
+			case "$prange" in
+				*[!0-9-]*) continue ;;
+				""|-*|*-|*--*) continue ;;
+			esac
+			if [ "$proto" = "tcp" ] || [ "$proto" = "both" ]; then
+				proxy_tcp_dports="$(append_acl_unique_csv "$proxy_tcp_dports" "$prange")"
+			fi
+			if [ "$proto" = "udp" ] || [ "$proto" = "both" ]; then
+				proxy_udp_dports="$(append_acl_unique_csv "$proxy_udp_dports" "$prange")"
+			fi
+		done
+		if [ -n "$proxy_tcp_dports" ] || [ -n "$proxy_udp_dports" ]; then
+			dport_filter_active=1
 		fi
-	done
-
-	for tok in $(uci -q get prism.config.bypass_macs || true); do
-		case "$tok" in
-			[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f])
-				macs="${macs:+$macs, }$tok"
-				;;
-		esac
-	done
+	fi
 
 	local lan_set="" d
 	for d in $lan_devs; do
@@ -1663,10 +2020,18 @@ cmd_update_sub() {
 	fi
 	mv -f "$tmp" "$CFG_PROFILE"
 	flush_reserved_mem
+	local reloaded=0
+	if pgrep -f "$RUNTIME_DIR/config.yaml" >/dev/null 2>&1; then
+		if /etc/init.d/prism reload >/dev/null 2>&1; then
+			reloaded=1
+		fi
+	fi
 	json_init
 	json_add_boolean ok 1
 	json_add_string profile "$CFG_PROFILE"
+	json_add_string path "$CFG_PROFILE"
 	json_add_int bytes "$(file_size_bytes "$CFG_PROFILE")"
+	json_add_boolean reloaded "$reloaded"
 	json_dump
 	echo ""
 	return 0
@@ -1779,27 +2144,73 @@ cmd_validate_profile() {
 	return "$rc"
 }
 
+is_html_error_payload() {
+	local f="$1" head_txt=""
+	[ -s "$f" ] || return 0
+	head_txt="$(head -c 96 "$f" 2>/dev/null | tr -cd '[:print:]' || true)"
+	case "$head_txt" in
+		*'<html'*|*'<HTML'*|*'<!doc'*|*'<!DOC'*|*'Not Found'*|*'error code:'*)
+			return 0
+			;;
+	esac
+	return 1
+}
+
 cmd_update_chnroute() {
+	local scope="${1:-both}"
 	load_uci_cfg
+	resolve_geox_urls
 	mkdir -p "$RUNTIME_DIR" "$CFG_STORAGE"
-	local tmp="$RUNTIME_DIR/chnroute.tmp.$$"
-	if ! fetch_url "$CFG_CHN_URL" "$tmp" "prism/1.0"; then
-		rm -f "$tmp"
-		json_error "failed to download chnroute"
+	local tmp4="$RUNTIME_DIR/chnroute4.tmp.$$" tmp6="$RUNTIME_DIR/chnroute6.tmp.$$"
+	local v4_cnt=0 v6_cnt=0 ok_cnt=0 fail_list=""
+
+	if [ "$scope" = "v4" ] || [ "$scope" = "both" ]; then
+		if fetch_url "$EFF_CHN4_URL" "$tmp4" "prism/2.0" 2>/dev/null && ! is_html_error_payload "$tmp4"; then
+			awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?[[:space:]]*$/ { gsub(/[[:space:]]+/, ""); print }' "$tmp4" > "${tmp4}.clean"
+			v4_cnt="$(wc -l < "${tmp4}.clean" | tr -d ' ')"
+			if [ "${v4_cnt:-0}" -ge 200 ]; then
+				mv -f "${tmp4}.clean" "$CFG_STORAGE/cn_ipv4.txt"
+				ok_cnt=$((ok_cnt + 1))
+			else
+				fail_list="cn_ipv4.txt"
+			fi
+		else
+			fail_list="cn_ipv4.txt"
+		fi
+		rm -f "$tmp4" "${tmp4}.clean"
+	fi
+
+	if [ "$scope" = "v6" ] || [ "$scope" = "both" ]; then
+		if fetch_url "$EFF_CHN6_URL" "$tmp6" "prism/2.0" 2>/dev/null && ! is_html_error_payload "$tmp6"; then
+			awk '/^[0-9A-Fa-f:]+\/[0-9]+[[:space:]]*$/ { gsub(/[[:space:]]+/, ""); print }' "$tmp6" > "${tmp6}.clean"
+			v6_cnt="$(wc -l < "${tmp6}.clean" | tr -d ' ')"
+			if [ "${v6_cnt:-0}" -ge 20 ]; then
+				mv -f "${tmp6}.clean" "$CFG_STORAGE/cn_ipv6.txt"
+				ok_cnt=$((ok_cnt + 1))
+			else
+				fail_list="${fail_list:+$fail_list, }cn_ipv6.txt"
+			fi
+		else
+			fail_list="${fail_list:+$fail_list, }cn_ipv6.txt"
+		fi
+		rm -f "$tmp6" "${tmp6}.clean"
+	fi
+
+	[ "$v4_cnt" -eq 0 ] && [ -s "$CFG_STORAGE/cn_ipv4.txt" ] && v4_cnt="$(wc -l < "$CFG_STORAGE/cn_ipv4.txt" | tr -d ' ')"
+	[ "$v6_cnt" -eq 0 ] && [ -s "$CFG_STORAGE/cn_ipv6.txt" ] && v6_cnt="$(wc -l < "$CFG_STORAGE/cn_ipv6.txt" | tr -d ' ')"
+
+	if [ "$ok_cnt" -eq 0 ]; then
+		json_error "failed to update regional CIDR list (${fail_list:-network error})"
 		return 1
 	fi
-	local cnt
-	cnt="$(awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ { c++ } END { print c+0 }' "$tmp")"
-	if [ "${cnt:-0}" -lt 500 ]; then
-		rm -f "$tmp"
-		json_error "invalid CIDR count"
-		return 1
-	fi
-	mv -f "$tmp" "$CFG_STORAGE/cn_ipv4.txt"
 	with_lock build_and_apply_firewall >/dev/null 2>&1 || true
+	log_msg "updated regional CIDR tables (v4=$v4_cnt, v6=$v6_cnt)"
 	json_init
 	json_add_boolean ok 1
-	json_add_int count "$cnt"
+	json_add_int count "$v4_cnt"
+	json_add_int v4_count "$v4_cnt"
+	json_add_int v6_count "$v6_cnt"
+	json_add_string failed "$fail_list"
 	json_dump
 	echo ""
 	return 0
@@ -1808,37 +2219,37 @@ cmd_update_chnroute() {
 cmd_update_geodata() {
 	local req_mode="${1:-}"
 	load_uci_cfg
+	resolve_geox_urls
 	mkdir -p "$RUNTIME_DIR" "$CFG_STORAGE/geodata"
-	local gh_pfx="" mmdb_url geosite_url
-	if [ -n "$CFG_GH_PROXY" ]; then
-		gh_pfx="${CFG_GH_PROXY%/}/"
-		mmdb_url="${gh_pfx}https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip-lite.metadb"
-		geosite_url="${gh_pfx}https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
+
+	if [ "$EFF_GEODATA_MODE" = "true" ]; then
+		rm -f "$CFG_STORAGE/geodata/geoip-lite.metadb" "$RUNTIME_DIR/geoip-lite.metadb" 2>/dev/null || true
 	else
-		mmdb_url="https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip-lite.metadb"
-		geosite_url="https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat"
+		rm -f "$CFG_STORAGE/geodata/geoip.dat" "$CFG_STORAGE/geodata/GeoIP.dat" \
+			"$CFG_STORAGE/geodata/geoip-lite.metadb" \
+			"$RUNTIME_DIR/geoip.dat" "$RUNTIME_DIR/GeoIP.dat" "$RUNTIME_DIR/geoip-lite.metadb" 2>/dev/null || true
 	fi
 
-	# Always remove legacy redundant geoip.dat/GeoIP.dat and old geoip-lite.metadb name
-	rm -f "$CFG_STORAGE/geodata/geoip.dat" "$CFG_STORAGE/geodata/GeoIP.dat" \
-		"$CFG_STORAGE/geodata/geoip-lite.metadb" \
-		"$RUNTIME_DIR/geoip.dat" "$RUNTIME_DIR/GeoIP.dat" "$RUNTIME_DIR/geoip-lite.metadb" 2>/dev/null || true
-
-	local items="geoip.metadb|$mmdb_url"
-	if [ "$req_mode" = "all" ] || profile_uses_geosite "$CFG_PROFILE"; then
-		items="$items GeoSite.dat|$geosite_url"
+	local items="${EFF_GEOIP_FILE}|${EFF_GEOIP_URL}"
+	if [ "$req_mode" = "all" ] || [ -n "$CFG_GEOSITE_URL" ] || profile_uses_geosite "$CFG_PROFILE"; then
+		items="$items GeoSite.dat|${EFF_GEOSITE_URL}"
 	fi
 
-	local item name url tmp ok_cnt=0 fail_list=""
+	local item name url tmp ok_cnt=0 fail_list="" geo_sz=0 site_sz=0
 	for item in $items; do
 		name="${item%%|*}"
 		url="${item#*|}"
 		tmp="$RUNTIME_DIR/${name}.tmp.$$"
-		if fetch_url "$url" "$tmp" "prism-geodata/1.0" 2>/dev/null && [ "$(file_size_bytes "$tmp")" -gt 4096 ]; then
+		if fetch_url "$url" "$tmp" "prism-geodata/2.0" 2>/dev/null && \
+		   ! is_html_error_payload "$tmp" && \
+		   [ "$(file_size_bytes "$tmp")" -gt 2048 ]; then
 			mv -f "$tmp" "$CFG_STORAGE/geodata/$name"
 			ln -sfn "$CFG_STORAGE/geodata/$name" "$RUNTIME_DIR/$name"
 			if [ "$name" = "GeoSite.dat" ]; then
 				rm -f "$CFG_STORAGE/geodata/geosite.dat" "$RUNTIME_DIR/geosite.dat" 2>/dev/null || true
+				site_sz="$(file_size_bytes "$CFG_STORAGE/geodata/$name")"
+			else
+				geo_sz="$(file_size_bytes "$CFG_STORAGE/geodata/$name")"
 			fi
 			ok_cnt=$((ok_cnt + 1))
 		else
@@ -1848,17 +2259,101 @@ cmd_update_geodata() {
 	done
 
 	if [ "$ok_cnt" -eq 0 ]; then
-		json_error "failed to download geodata files (${fail_list:-network error})"
+		json_error "failed to download geodata (${fail_list:-check URL or network})"
 		return 1
 	fi
-	log_msg "updated slim geodata files (ok=$ok_cnt${fail_list:+, failed=$fail_list})"
+	log_msg "updated geodata files (ok=$ok_cnt${fail_list:+, failed=$fail_list})"
 	json_init
 	json_add_boolean ok 1
 	json_add_int updated "$ok_cnt"
 	json_add_string failed "$fail_list"
+	json_add_string geoip_file "$EFF_GEOIP_FILE"
+	json_add_int geoip_bytes "$geo_sz"
+	json_add_int geosite_bytes "$site_sz"
 	json_dump
 	echo ""
 	return 0
+}
+
+cmd_list_profiles() {
+	load_uci_cfg
+	mkdir -p "$CFG_STORAGE/profiles"
+	ensure_bootstrap_profile "$CFG_PROFILE"
+	json_init
+	json_add_boolean ok 1
+	json_add_string active_profile "$CFG_PROFILE"
+	json_add_array profiles
+	local f b sz
+	for f in "$CFG_STORAGE/profiles"/*.yaml "$CFG_STORAGE/profiles"/*.yml; do
+		[ -f "$f" ] || continue
+		b="$(basename "$f")"
+		sz="$(file_size_bytes "$f")"
+		json_add_object ""
+		json_add_string name "$b"
+		json_add_string path "$f"
+		json_add_int bytes "$sz"
+		json_close_object
+	done
+	json_close_array
+	json_dump
+	echo ""
+}
+
+cmd_delete_profile() {
+	load_uci_cfg
+	local req_path="${1:-}" target=""
+	if ! target="$(safe_profile_target_path "$req_path")"; then
+		json_error "invalid profile path"
+		return 1
+	fi
+	if [ "$target" = "$CFG_PROFILE" ]; then
+		json_error "cannot delete currently active profile"
+		return 1
+	fi
+	if [ "$(basename "$target")" = "default.yaml" ]; then
+		json_error "default.yaml is reserved and cannot be deleted"
+		return 1
+	fi
+	rm -f "$target"
+	json_init
+	json_add_boolean ok 1
+	json_add_string deleted "$target"
+	json_dump
+	echo ""
+}
+
+cmd_net_hints() {
+	local lan_dev lan_cidr="" lan_v6=""
+	lan_dev="$(uci -q get network.lan.device || echo 'br-lan')"
+	lan_cidr="$(ip -4 route show dev "$lan_dev" proto kernel scope link 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+	if [ -z "$lan_cidr" ]; then
+		local lip
+		lip="$(uci -q get network.lan.ipaddr 2>/dev/null || true)"
+		[ -n "$lip" ] && lan_cidr="${lip%.*}.0/24"
+	fi
+	lan_v6="$(ip -6 route show dev "$lan_dev" 2>/dev/null | awk '/^[23][0-9a-fA-F]{3}:.*\/[0-9]+/ {print $1; exit}' || true)"
+	[ -n "$lan_v6" ] || lan_v6="$(ip -6 route show dev "$lan_dev" 2>/dev/null | awk '/^fd[0-9a-fA-F]{2}:.*\/[0-9]+/ {print $1; exit}' || true)"
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string lan_cidr "$lan_cidr"
+	json_add_string lan_v6_prefix "$lan_v6"
+	json_add_array hosts
+	if [ -r /tmp/dhcp.leases ]; then
+		local ts mac ip host cid
+		while read -r ts mac ip host cid; do
+			[ -n "$ip" ] && [ -n "$mac" ] || continue
+			[ "$host" = "*" ] && host=""
+			json_add_object ""
+			json_add_string ip "$ip"
+			json_add_string mac "$(printf '%s' "$mac" | tr 'A-F' 'a-f')"
+			json_add_string name "${host:-}"
+			json_close_object
+		done < /tmp/dhcp.leases
+	fi
+	json_close_array
+	json_dump
+	echo ""
 }
 
 decompress_gzip() {
@@ -2872,8 +3367,14 @@ cmd_status() {
 	json_add_boolean geodata_geoip "$geoip_ok"
 	json_add_boolean geodata_geosite "$geosite_ok"
 	json_add_int geodata_bytes "$geodata_bytes"
+	collect_acl_state
 	json_add_string last_error "$last_err"
+	json_add_string mode "$CFG_MODE"
 	json_add_string dataplane_mode "$CFG_DATAPLANE_MODE"
+	json_add_string acl_mode "$CFG_ACL_MODE"
+	json_add_int acl_lan_count "${ACL_LAN_CNT:-0}"
+	json_add_int acl_wan_count "${ACL_WAN_CNT:-0}"
+	json_add_string dport_mode "$CFG_DPORT_MODE"
 	json_add_int tproxy_port "$CFG_TPROXY_PORT"
 	json_add_int ctrl_port "$CFG_CTRL_PORT"
 	json_add_int mixed_port "$CFG_MIXED_PORT"
@@ -2909,10 +3410,13 @@ case "${1:-status}" in
 	fw-heal) cmd_fw_heal ;;
 	down) with_lock teardown_dataplane ;;
 	flush-mem) flush_reserved_mem ;;
+	list-profiles) cmd_list_profiles ;;
+	delete-profile) cmd_delete_profile "${2:-}" ;;
+	net-hints) cmd_net_hints ;;
 	update-sub) cmd_update_sub ;;
 	apply-profile) cmd_apply_profile "${2:-}" "${3:-}" "${4:-0}" ;;
 	validate-profile) cmd_validate_profile "${2:-}" ;;
-	update-chnroute) cmd_update_chnroute ;;
+	update-chnroute) cmd_update_chnroute "${2:-both}" ;;
 	update-geodata) cmd_update_geodata "${2:-}" ;;
 	check-update) cmd_check_update "${2:-}" "${3:-}" "${4:-}" ;;
 	download-core) cmd_download_core "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
@@ -2924,7 +3428,7 @@ case "${1:-status}" in
 	diag) cmd_diag ;;
 	status) cmd_status ;;
 	*)
-		echo "Usage: $0 {status|prepare|sync-cron|post-up|fw-reload|fw-heal|down|flush-mem|resolve-core|update-sub|apply-profile|validate-profile|update-chnroute|update-geodata|check-update|download-core|download-core-start|download-core-status|install-core|download-ui|clear-logs|diag}" >&2
+		echo "Usage: $0 {status|list-profiles|delete-profile|net-hints|prepare|sync-cron|post-up|fw-reload|fw-heal|down|flush-mem|resolve-core|update-sub|apply-profile|validate-profile|update-chnroute|update-geodata|check-update|download-core|download-core-start|download-core-status|install-core|download-ui|clear-logs|diag}" >&2
 		exit 2
 		;;
 esac

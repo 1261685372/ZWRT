@@ -3,12 +3,51 @@
 		"title": "Prism",
 		"order": 58,
 		"action": {
-			"type": "view",
-			"path": "prism/overview"
+			"type": "firstchild"
 		},
 		"depends": {
 			"acl": [ "luci-app-prism" ],
 			"uci": { "prism": true }
+		}
+	},
+	"admin/services/prism/service": {
+		"title": "基本设置",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "prism/service"
+		}
+	},
+	"admin/services/prism/profile": {
+		"title": "配置文件",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "prism/profile"
+		}
+	},
+	"admin/services/prism/routing": {
+		"title": "路由与地理库",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "prism/routing"
+		}
+	},
+	"admin/services/prism/acl": {
+		"title": "访问控制",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "prism/acl"
+		}
+	},
+	"admin/services/prism/diag": {
+		"title": "运行诊断",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "prism/diag"
 		}
 	}
 }

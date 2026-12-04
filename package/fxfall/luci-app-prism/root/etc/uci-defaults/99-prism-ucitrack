@@ -20,18 +20,69 @@ commit firewall
 EOF
 fi
 
-rm -f /etc/hotplug.d/firewall/95-prism 2>/dev/null || true
+rm -f /etc/hotplug.d/firewall/95-prism \
+      /www/luci-static/resources/view/prism/overview.js 2>/dev/null || true
+
+prism_dirty=0
 
 cur_repo="$(uci -q get prism.config.github_repo 2>/dev/null || true)"
 if [ -z "$cur_repo" ] || [ "$cur_repo" = "MetaCubeX/mihomo" ]; then
 	uci -q set prism.config.github_repo='v62p7w24s9-pixel/mihomo-zte'
-	uci -q commit prism
+	prism_dirty=1
 fi
+
 cur_mode="$(uci -q get prism.config.core_mode 2>/dev/null || true)"
 if [ -z "$cur_mode" ]; then
 	uci -q set prism.config.core_mode='github'
-	uci -q commit prism
+	prism_dirty=1
 fi
+
+if [ -z "$(uci -q get prism.config.dport_mode 2>/dev/null || true)" ]; then
+	uci -q set prism.config.dport_mode='all'
+	prism_dirty=1
+fi
+
+# Migrate legacy bypass_lan_ips / bypass_ips / bypass_macs into unified ACL rules
+old_lan_ips="$(uci -q get prism.config.bypass_lan_ips 2>/dev/null || true)"
+old_wan_ips="$(uci -q get prism.config.bypass_ips 2>/dev/null || true)"
+old_macs="$(uci -q get prism.config.bypass_macs 2>/dev/null || true)"
+
+if [ -n "$old_lan_ips" ] || [ -n "$old_wan_ips" ] || [ -n "$old_macs" ]; then
+	cur_acl_mode="$(uci -q get prism.config.acl_mode 2>/dev/null || true)"
+	if [ -z "$cur_acl_mode" ] || [ "$cur_acl_mode" = "disabled" ]; then
+		uci -q set prism.config.acl_mode='blacklist'
+	fi
+	for ip in $old_lan_ips; do
+		sec="$(uci -q add prism acl_rule)"
+		if [ -n "$sec" ]; then
+			uci -q set "prism.${sec}.enabled=1"
+			uci -q set "prism.${sec}.scope=lan"
+			uci -q set "prism.${sec}.cidr=${ip}"
+			uci -q set "prism.${sec}.remark=迁移内网规则"
+		fi
+	done
+	for ip in $old_wan_ips; do
+		sec="$(uci -q add prism acl_rule)"
+		if [ -n "$sec" ]; then
+			uci -q set "prism.${sec}.enabled=1"
+			uci -q set "prism.${sec}.scope=wan"
+			uci -q set "prism.${sec}.cidr=${ip}"
+			uci -q set "prism.${sec}.remark=迁移外网规则"
+		fi
+	done
+	for mac in $old_macs; do
+		uci -q add_list "prism.config.acl_macs=${mac}"
+	done
+	uci -q delete prism.config.bypass_lan_ips 2>/dev/null || true
+	uci -q delete prism.config.bypass_ips 2>/dev/null || true
+	uci -q delete prism.config.bypass_macs 2>/dev/null || true
+	prism_dirty=1
+elif [ -z "$(uci -q get prism.config.acl_mode 2>/dev/null || true)" ]; then
+	uci -q set prism.config.acl_mode='disabled'
+	prism_dirty=1
+fi
+
+[ "$prism_dirty" -eq 1 ] && uci -q commit prism
 
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/*
 exit 0
