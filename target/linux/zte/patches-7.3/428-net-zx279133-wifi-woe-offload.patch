@@ -5884,36 +5884,6 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -2501,10 +2501,10 @@
- 	rcu_read_lock();
- 	pon = READ_ONCE(eth->pon_ndev);
- 	if (pon)
--		/* Keep PON primary while ADMIN UP (O1..O5) to protect ranging */
--		up = netif_running(pon);
-+		up = netif_running(pon) &&
-+		     (netif_carrier_ok(pon) || READ_ONCE(eth->pon_o5_active));
- 	else
--		up = true;
-+		up = READ_ONCE(eth->pon_o5_active);
- 	rcu_read_unlock();
- 	return up;
- }
-@@ -2521,11 +2521,11 @@
- 		/*
- 		 * Keep PON as the primary USCH/UOPC WAN port when any pure-L2
- 		 * PON optical bridge (D-13) is active, when no Ethernet L3 WAN
--		 * is configured, or while PON is configured as an L3 WAN and
--		 * ADMIN UP (protecting O1..O4 ranging from Ethernet preemption).
-+		 * is configured, or when PON is configured as an L3 WAN and is
-+		 * actually online (running with carrier or O5 ready).
- 		 *
--		 * Yield global WAN to Ethernet only when PON is not in wan_mask
--		 * or explicitly ADMIN DOWN (Ethernet WAN egress uses SSCH).
-+		 * Do not let an offline/unplugged PON port pin the global WAN
-+		 * port over a link-up Ethernet WAN.
- 		 */
- 		if (READ_ONCE(eth->l2br_active_count) > 0 ||
- 		    !(wan_mask & ~BIT(pon_port)) ||
 @@ -5718,6 +5718,997 @@
  	return 0;
  }
