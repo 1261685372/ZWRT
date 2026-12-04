@@ -6,6 +6,22 @@ set ucitrack.@prism[-1].init=prism
 commit ucitrack
 EOF
 
+if [ "$(uci -q get firewall.prism 2>/dev/null || true)" != "include" ] || \
+   [ "$(uci -q get firewall.prism.type 2>/dev/null || true)" != "script" ] || \
+   [ "$(uci -q get firewall.prism.path 2>/dev/null || true)" != "/usr/libexec/prism/fw4-include.sh" ] || \
+   [ "$(uci -q get firewall.prism.fw4_compatible 2>/dev/null || true)" != "1" ]; then
+	uci -q batch <<'EOF'
+delete firewall.prism
+set firewall.prism=include
+set firewall.prism.type='script'
+set firewall.prism.path='/usr/libexec/prism/fw4-include.sh'
+set firewall.prism.fw4_compatible='1'
+commit firewall
+EOF
+fi
+
+rm -f /etc/hotplug.d/firewall/95-prism 2>/dev/null || true
+
 cur_repo="$(uci -q get prism.config.github_repo 2>/dev/null || true)"
 if [ -z "$cur_repo" ] || [ "$cur_repo" = "MetaCubeX/mihomo" ]; then
 	uci -q set prism.config.github_repo='v62p7w24s9-pixel/mihomo-zte'

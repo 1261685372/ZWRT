@@ -67,12 +67,14 @@ start_service() {
 	fi
 
 	if ! "$PROG_CTL" prepare; then
+		"$PROG_CTL" down >/dev/null 2>&1 || true
 		logger -t prism "prepare failed (missing core binary, invalid profile, or flowproxy DNS conflict)"
 		return 1
 	fi
 
 	core_bin="$("$PROG_CTL" resolve-core)"
 	[ -n "$core_bin" ] && [ -x "$core_bin" ] || {
+		"$PROG_CTL" down >/dev/null 2>&1 || true
 		"$PROG_CTL" set-error "core binary not found or not executable (upload or download core in Core tab)" >/dev/null 2>&1 || true
 		logger -t prism "core binary not found or not executable"
 		return 1
@@ -92,8 +94,20 @@ start_service() {
 	procd_close_instance
 
 	mkdir -p "$RUNTIME_DIR"
-	"$PROG_CTL" post-up </dev/null >/dev/null 2>&1 &
-	echo "$!" > "$POSTUP_PID_FILE"
+	(
+		_has_multifd="$(printf ok 10>&- 2>/dev/null || true)"
+		exec 5>&- 6>&- 7>&- 8>&- 9>&- </dev/null >/dev/null 2>&1
+		if [ -n "$_has_multifd" ]; then
+			exec 1000>&-
+			exec "$PROG_CTL" post-up
+		elif [ -x /bin/busybox ]; then
+			exec /bin/busybox ash -c 'exec 1000>&-; exec "$@"' -- "$PROG_CTL" post-up
+		elif [ -x /bin/bash ]; then
+			exec /bin/bash -c 'exec 1000>&-; exec "$@"' -- "$PROG_CTL" post-up
+		else
+			exec "$PROG_CTL" post-up
+		fi
+	) &
 }
 
 stop_service() {

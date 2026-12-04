@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-prism
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=16
+PKG_RELEASE:=17
 PKG_LICENSE:=MIT
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
@@ -45,6 +45,7 @@ define Package/luci-app-prism/install
 	$(INSTALL_DIR) $(1)/usr/libexec/prism
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/prism-mem $(1)/usr/libexec/prism/prism-mem
 	$(INSTALL_BIN) ./root/usr/libexec/prism/prism-ctl $(1)/usr/libexec/prism/prism-ctl
+	$(INSTALL_BIN) ./root/usr/libexec/prism/fw4-include.sh $(1)/usr/libexec/prism/fw4-include.sh
 
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./root/etc/config/prism $(1)/etc/config/prism
@@ -55,8 +56,8 @@ define Package/luci-app-prism/install
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./root/etc/uci-defaults/99-prism-ucitrack $(1)/etc/uci-defaults/99-prism-ucitrack
 
-	$(INSTALL_DIR) $(1)/etc/hotplug.d/firewall
-	$(INSTALL_DATA) ./root/etc/hotplug.d/firewall/95-prism $(1)/etc/hotplug.d/firewall/95-prism
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/net
+	$(INSTALL_DATA) ./root/etc/hotplug.d/net/95-prism $(1)/etc/hotplug.d/net/95-prism
 
 	$(INSTALL_DIR) $(1)/usr/share/nftables.d/chain-pre/input
 	$(INSTALL_DIR) $(1)/usr/share/nftables.d/chain-pre/forward
@@ -84,6 +85,15 @@ define Package/luci-app-prism/install
 
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/prism
 	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/prism/overview.js $(1)/www/luci-static/resources/view/prism/overview.js
+endef
+
+define Package/luci-app-prism/prerm
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] && exit 0
+if [ "$${PKG_UPGRADE}" != "1" ]; then
+	uci -q delete firewall.prism >/dev/null 2>&1 && uci -q commit firewall >/dev/null 2>&1 || true
+fi
+exit 0
 endef
 
 $(eval $(call BuildPackage,luci-app-prism))

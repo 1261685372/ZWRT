@@ -1,0 +1,26 @@
+#!/bin/sh
+# Re-arm Prism routes, fw4 rules, and NPU direct-TUN if procd respawns mihomo
+# and recreates the TUN netdev without running /etc/init.d/prism start_service.
+
+[ "$ACTION" = "add" ] || exit 0
+[ -x /usr/libexec/prism/prism-ctl ] || exit 0
+[ "$(uci -q get prism.config.enabled 2>/dev/null || echo 0)" = "1" ] || exit 0
+
+_prism_tun="$(uci -q get prism.config.tun_device 2>/dev/null || echo prism0)"
+[ -n "$_prism_tun" ] || _prism_tun="prism0"
+[ "${INTERFACE:-${DEVICENAME:-}}" = "$_prism_tun" ] || exit 0
+
+(
+	_has_multifd="$(printf ok 10>&- 2>/dev/null || true)"
+	exec 5>&- 6>&- 7>&- 8>&- 9>&- </dev/null >/dev/null 2>&1
+	if [ -n "$_has_multifd" ]; then
+		exec 1000>&-
+		exec /usr/libexec/prism/prism-ctl post-up
+	elif [ -x /bin/busybox ]; then
+		exec /bin/busybox ash -c 'exec 1000>&-; exec "$@"' -- /usr/libexec/prism/prism-ctl post-up
+	elif [ -x /bin/bash ]; then
+		exec /bin/bash -c 'exec 1000>&-; exec "$@"' -- /usr/libexec/prism/prism-ctl post-up
+	else
+		exec /usr/libexec/prism/prism-ctl post-up
+	fi
+) &
