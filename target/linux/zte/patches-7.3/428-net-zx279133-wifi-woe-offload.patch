@@ -2736,7 +2736,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +}
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
-@@ -0,0 +1,3059 @@
+@@ -0,0 +1,3068 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279132 / ZX279133 Hardware Wi-Fi Offload Engine (WOE) Backend
@@ -5638,9 +5638,18 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	if (!res)
 +		return -ENODEV;
 +
-+	w->base = devm_ioremap_resource(dev, res);
-+	if (IS_ERR(w->base))
-+		return PTR_ERR(w->base);
++	/*
++	 * WOE is a sub-window of the nppt register block: 0x19200000..0x1927ffff
++	 * sits inside 0x19000000 + 16 MiB, which the NPU driver claims as a whole
++	 * with devm_platform_ioremap_resource().  Reserving it here with
++	 * devm_ioremap_resource() makes whichever driver probes second fail
++	 * with -EBUSY, so map it without claiming the range; the NPU keeps
++	 * ownership of the enclosing window (and must never reset it
++	 * wholesale, or it would wipe these registers).
++	 */
++	w->base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!w->base)
++		return -ENOMEM;
 +	w->reg_phys = res->start;
 +	w->reg_size = resource_size(res);
 +
