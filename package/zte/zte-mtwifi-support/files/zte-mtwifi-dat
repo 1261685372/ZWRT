@@ -1,0 +1,628 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# zte-mtwifi-dat - Standard OpenWrt /etc/config/wireless <-> MediaTek MT7916
+# DBDC (.dat) profile generator & DBDC reload helper for mt_wifi 7.6.7.3.
+#
+# Coexists cleanly with mac80211/mt76: only touches wifi-device sections with
+# option type 'mtwifi', and never creates mtwifi UCI sections if a mac80211
+# wiphy (/sys/class/ieee80211/phy*) is present.
+
+. /lib/functions.sh
+
+MTWIFI_DIR="/etc/wireless/mt7916"
+DAT_B0="${MTWIFI_DIR}/mt7916.dbdc.b0.dat"
+DAT_B1="${MTWIFI_DIR}/mt7916.dbdc.b1.dat"
+STATE_DIR="/tmp/zte-mtwifi"
+HASH_FILE="${STATE_DIR}/applied.sha256"
+LOCK_FILE="/var/lock/zte-mtwifi.lock"
+
+mtwifi_present() {
+	[ -d /sys/module/mt_wifi ] || [ -d /sys/class/net/ra0 ] || [ -d /sys/class/net/rax0 ]
+}
+
+mac80211_present() {
+	local p
+	for p in /sys/class/ieee80211/phy*; do
+		[ -e "$p" ] && return 0
+	done
+	return 1
+}
+
+# Detect MT7916 mt_wifi and seed standard OpenWrt /etc/config/wireless (aligned with mt76)
+cmd_detect() {
+	mtwifi_present || return 0
+	mac80211_present && return 0
+
+	[ -f /etc/config/wireless ] || touch /etc/config/wireless
+
+	# Do not overwrite existing wireless devices
+	local existing=""
+	config_load wireless
+	check_dev() { existing="1"; }
+	config_foreach check_dev wifi-device
+	[ -n "$existing" ] && return 0
+
+	uci -q batch <<'EOF'
+set wireless.radio0=wifi-device
+set wireless.radio0.type='mtwifi'
+set wireless.radio0.band='2g'
+set wireless.radio0.channel='auto'
+set wireless.radio0.htmode='HE40'
+set wireless.radio0.country='CN'
+set wireless.radio0.txpower='100'
+set wireless.radio0.txbf='1'
+set wireless.radio0.mu_mimo='1'
+set wireless.radio0.twt='1'
+set wireless.radio0.disabled='0'
+
+set wireless.default_radio0=wifi-iface
+set wireless.default_radio0.device='radio0'
+set wireless.default_radio0.network='lan'
+set wireless.default_radio0.mode='ap'
+set wireless.default_radio0.ssid='ImmortalWrt-2.4G'
+set wireless.default_radio0.encryption='none'
+set wireless.default_radio0.wmm='1'
+set wireless.default_radio0.disabled='0'
+
+set wireless.radio1=wifi-device
+set wireless.radio1.type='mtwifi'
+set wireless.radio1.band='5g'
+set wireless.radio1.channel='auto'
+set wireless.radio1.htmode='HE160'
+set wireless.radio1.country='CN'
+set wireless.radio1.txpower='100'
+set wireless.radio1.txbf='1'
+set wireless.radio1.mu_mimo='1'
+set wireless.radio1.twt='1'
+set wireless.radio1.dfs='1'
+set wireless.radio1.disabled='0'
+
+set wireless.default_radio1=wifi-iface
+set wireless.default_radio1.device='radio1'
+set wireless.default_radio1.network='lan'
+set wireless.default_radio1.mode='ap'
+set wireless.default_radio1.ssid='ImmortalWrt-5G'
+set wireless.default_radio1.encryption='none'
+set wireless.default_radio1.wmm='1'
+set wireless.default_radio1.disabled='0'
+
+commit wireless
+EOF
+}
+
+country_to_region_2g() {
+	case "$1" in
+	US|CA|TW) echo 0 ;;
+	JP)       echo 5 ;;
+	*)        echo 1 ;;
+	esac
+}
+
+country_to_region_5g() {
+	case "$1" in
+	CN|TW|HK|SG) echo 0 ;;
+	US|CA)       echo 10 ;;
+	JP)          echo 9 ;;
+	DE|GB|FR|EU) echo 1 ;;
+	*)           echo 0 ;;
+	esac
+}
+
+# Map unified OpenWrt encryption + ieee80211w -> mt_wifi AuthMode, EncrypType, PMF flags
+map_security() {
+	local enc="$1" pmf="$2"
+	MAP_AUTH="OPEN"
+	MAP_ENC="NONE"
+	MAP_MFPC="0"
+	MAP_MFPR="0"
+	MAP_SHA256="0"
+
+	case "$enc" in
+	none|"")
+		MAP_AUTH="OPEN"
+		MAP_ENC="NONE"
+		;;
+	psk|psk+tkip|psk+ccmp|psk+aes)
+		MAP_AUTH="WPAPSK"
+		MAP_ENC="AES"
+		;;
+	psk-mixed|psk-mixed+ccmp|psk-mixed+aes)
+		MAP_AUTH="WPAPSKWPA2PSK"
+		MAP_ENC="AES"
+		;;
+	psk-mixed+tkip+ccmp|psk-mixed+tkip+aes)
+		MAP_AUTH="WPAPSKWPA2PSK"
+		MAP_ENC="TKIPAES"
+		;;
+	psk2|psk2+ccmp|psk2+aes)
+		MAP_AUTH="WPA2PSK"
+		MAP_ENC="AES"
+		case "$pmf" in
+		1) MAP_MFPC="1"; MAP_MFPR="0"; MAP_SHA256="0" ;;
+		2) MAP_MFPC="1"; MAP_MFPR="1"; MAP_SHA256="1" ;;
+		esac
+		;;
+	psk2+tkip+ccmp|psk2+tkip+aes)
+		MAP_AUTH="WPA2PSK"
+		MAP_ENC="TKIPAES"
+		;;
+	sae-mixed)
+		MAP_AUTH="WPA2PSKWPA3PSK"
+		MAP_ENC="AES"
+		MAP_MFPC="1"
+		MAP_MFPR="0"
+		MAP_SHA256="0"
+		[ "$pmf" = "2" ] && { MAP_MFPR="1"; MAP_SHA256="1"; }
+		;;
+	sae)
+		MAP_AUTH="WPA3PSK"
+		MAP_ENC="AES"
+		MAP_MFPC="1"
+		MAP_MFPR="1"
+		MAP_SHA256="1"
+		;;
+	owe)
+		MAP_AUTH="OWE"
+		MAP_ENC="AES"
+		MAP_MFPC="1"
+		MAP_MFPR="1"
+		MAP_SHA256="1"
+		;;
+	*)
+		MAP_AUTH="WPA2PSK"
+		MAP_ENC="AES"
+		;;
+	esac
+}
+
+append_semi() {
+	local cur="$1" val="$2"
+	if [ -z "$cur" ]; then
+		echo "$val"
+	else
+		echo "${cur};${val}"
+	fi
+}
+
+# Generate one band's .dat profile (args: band target_dat)
+gen_band_dat() {
+	local target_band="$1" out_dat="$2"
+	local dev_sec=""
+	local band htmode channel country txpower txbf mu_mimo twt dfs noscan
+
+	config_load wireless
+
+	find_band_dev() {
+		local sec="$1" t b
+		config_get t "$sec" type
+		[ "$t" = "mtwifi" ] || return
+		config_get b "$sec" band
+		if [ -z "$b" ]; then
+			case "$sec" in
+			*1|*5g*) b="5g" ;;
+			*)       b="2g" ;;
+			esac
+		fi
+		[ "$b" = "$target_band" ] && [ -z "$dev_sec" ] && dev_sec="$sec"
+	}
+	config_foreach find_band_dev wifi-device
+
+	# Sensible defaults when radio section is not yet configured
+	if [ -n "$dev_sec" ]; then
+		config_get htmode  "$dev_sec" htmode  ""
+		config_get channel "$dev_sec" channel "auto"
+		config_get country "$dev_sec" country "CN"
+		config_get txpower "$dev_sec" txpower "100"
+		config_get_bool txbf    "$dev_sec" txbf    1
+		config_get_bool mu_mimo "$dev_sec" mu_mimo 1
+		config_get_bool twt     "$dev_sec" twt     1
+		config_get_bool dfs     "$dev_sec" dfs     1
+		config_get_bool noscan  "$dev_sec" noscan  1
+	else
+		htmode=""
+		channel="auto"
+		country="CN"
+		txpower="100"
+		txbf=1; mu_mimo=1; twt=1; dfs=1; noscan=1
+	fi
+
+	[ -n "$country" ] || country="CN"
+	case "$txpower" in
+	""|auto|0) txpower="100" ;;
+	esac
+	# Convert dBm-style values (<=30) cleanly if user enters dBm, otherwise keep 1..100%
+	if [ "$txpower" -gt 100 ] 2>/dev/null; then
+		txpower="100"
+	elif [ "$txpower" -lt 1 ] 2>/dev/null; then
+		txpower="100"
+	fi
+
+	local wmode ht_bw=1 vht_bw=0 bss_coex=0
+	if [ "$target_band" = "2g" ]; then
+		[ -n "$htmode" ] || htmode="HE40"
+		case "$htmode" in
+		NOHT)       wmode=0;  ht_bw=0; vht_bw=0 ;;
+		HT20)       wmode=9;  ht_bw=0; vht_bw=0 ;;
+		HT40*)      wmode=9;  ht_bw=1; vht_bw=0 ;;
+		HE20)       wmode=16; ht_bw=0; vht_bw=0 ;;
+		HE40*|*)    wmode=16; ht_bw=1; vht_bw=0 ;;
+		esac
+		[ "$noscan" = "0" ] && [ "$ht_bw" = "1" ] && bss_coex=1 || bss_coex=0
+	else
+		[ -n "$htmode" ] || htmode="HE160"
+		case "$htmode" in
+		NOHT)       wmode=2;  ht_bw=0; vht_bw=0 ;;
+		HT20)       wmode=8;  ht_bw=0; vht_bw=0 ;;
+		HT40*)      wmode=8;  ht_bw=1; vht_bw=0 ;;
+		VHT20)      wmode=14; ht_bw=0; vht_bw=0 ;;
+		VHT40*)     wmode=14; ht_bw=1; vht_bw=0 ;;
+		VHT80)      wmode=14; ht_bw=1; vht_bw=1 ;;
+		VHT160)     wmode=14; ht_bw=1; vht_bw=2 ;;
+		HE20)       wmode=17; ht_bw=0; vht_bw=0 ;;
+		HE40*)      wmode=17; ht_bw=1; vht_bw=0 ;;
+		HE80)       wmode=17; ht_bw=1; vht_bw=1 ;;
+		HE160|*)    wmode=17; ht_bw=1; vht_bw=2 ;;
+		esac
+	fi
+
+	local ch_num=0 auto_ch=3
+	case "$channel" in
+	""|auto|0) ch_num=0; auto_ch=3 ;;
+	*[!0-9]*)  ch_num=0; auto_ch=3 ;;
+	*)         ch_num="$channel"; auto_ch=0 ;;
+	esac
+
+	# Collect AP wifi-iface sections for this device (max 4 per band)
+	local bss_cnt=0
+	local list_wmode="" list_auth="" list_enc="" list_hide="" list_nofwd=""
+	local list_wmm="" list_mfpc="" list_mfpr="" list_sha256=""
+	local list_ft="" list_rrm="" list_maxsta="" list_rekey=""
+	local tmp_ssids="${STATE_DIR}/ssids_${target_band}.tmp"
+	mkdir -p "$STATE_DIR" "$MTWIFI_DIR"
+	: > "$tmp_ssids"
+
+	collect_vif() {
+		local sec="$1" d m dis ssid enc key hidden isolate wmm pmf ft rrm maxassoc
+		[ -n "$dev_sec" ] || return
+		[ "$bss_cnt" -ge 4 ] && return
+		config_get d "$sec" device
+		[ "$d" = "$dev_sec" ] || return
+		config_get m "$sec" mode "ap"
+		[ "$m" = "ap" ] || return
+		config_get_bool dis "$sec" disabled 0
+		[ "$dis" = "1" ] && return
+
+		bss_cnt=$((bss_cnt + 1))
+		config_get ssid "$sec" ssid "ImmortalWrt-${target_band}"
+		config_get enc  "$sec" encryption "none"
+		config_get key  "$sec" key ""
+		config_get_bool hidden  "$sec" hidden  0
+		config_get_bool isolate "$sec" isolate 0
+		config_get_bool wmm     "$sec" wmm     1
+		config_get pmf "$sec" ieee80211w "0"
+		config_get_bool ft  "$sec" ieee80211r 0
+		config_get_bool rrm "$sec" ieee80211k 0
+		config_get maxassoc "$sec" maxassoc "0"
+		case "$maxassoc" in
+		""|*[!0-9]*) maxassoc="0" ;;
+		esac
+
+		# Fallback to OPEN if PSK/SAE selected without a valid key
+		if [ "$enc" != "none" ] && [ "$enc" != "owe" ] && [ -z "$key" ]; then
+			enc="none"
+		fi
+		map_security "$enc" "$pmf"
+
+		printf 'SSID%d=%s\n' "$bss_cnt" "$ssid" >> "$tmp_ssids"
+		if [ "$MAP_AUTH" != "OPEN" ] && [ "$MAP_AUTH" != "OWE" ] && [ -n "$key" ]; then
+			printf 'WPAPSK%d=%s\n' "$bss_cnt" "$key" >> "$tmp_ssids"
+		fi
+
+		list_wmode="$(append_semi "$list_wmode" "$wmode")"
+		list_auth="$(append_semi "$list_auth" "$MAP_AUTH")"
+		list_enc="$(append_semi "$list_enc" "$MAP_ENC")"
+		list_hide="$(append_semi "$list_hide" "$hidden")"
+		list_nofwd="$(append_semi "$list_nofwd" "$isolate")"
+		list_wmm="$(append_semi "$list_wmm" "$wmm")"
+		list_mfpc="$(append_semi "$list_mfpc" "$MAP_MFPC")"
+		list_mfpr="$(append_semi "$list_mfpr" "$MAP_MFPR")"
+		list_sha256="$(append_semi "$list_sha256" "$MAP_SHA256")"
+		list_ft="$(append_semi "$list_ft" "$ft")"
+		list_rrm="$(append_semi "$list_rrm" "$rrm")"
+		list_maxsta="$(append_semi "$list_maxsta" "$maxassoc")"
+		list_rekey="$(append_semi "$list_rekey" "TIME")"
+	}
+	config_foreach collect_vif wifi-iface
+
+	if [ "$bss_cnt" -eq 0 ]; then
+		bss_cnt=1
+		local def_ssid="ImmortalWrt-2.4G"
+		[ "$target_band" = "5g" ] && def_ssid="ImmortalWrt-5G"
+		printf 'SSID1=%s\n' "$def_ssid" > "$tmp_ssids"
+		list_wmode="$wmode"
+		list_auth="OPEN"
+		list_enc="NONE"
+		list_hide="0"
+		list_nofwd="0"
+		list_wmm="1"
+		list_mfpc="0"
+		list_mfpr="0"
+		list_sha256="0"
+		list_ft="0"
+		list_rrm="0"
+		list_maxsta="0"
+		list_rekey="TIME"
+	fi
+
+	local reg2g reg5g
+	reg2g="$(country_to_region_2g "$country")"
+	reg5g="$(country_to_region_5g "$country")"
+
+	local tmp_dat="${out_dat}.tmp"
+	{
+		echo "Default"
+		echo "DBDC_MODE=1"
+		echo "E2pAccessMode=2"
+		echo "CountryCode=${country}"
+		echo "CountryRegion=${reg2g}"
+		echo "CountryRegionABand=${reg5g}"
+		echo "BssidNum=${bss_cnt}"
+		echo "WirelessMode=${list_wmode}"
+		echo "Channel=${ch_num}"
+		echo "AutoChannelSelect=${auto_ch}"
+		echo "HT_BW=${ht_bw}"
+		echo "HT_BSSCoexistence=${bss_coex}"
+		echo "VHT_BW=${vht_bw}"
+		echo "HT_GI=1"
+		echo "VHT_SGI=1"
+		echo "TxPower=${txpower}"
+		cat "$tmp_ssids"
+		echo "AuthMode=${list_auth}"
+		echo "EncrypType=${list_enc}"
+		echo "IEEE8021X=0"
+		echo "RekeyMethod=${list_rekey}"
+		echo "RekeyInterval=3600"
+		echo "PMFMFPC=${list_mfpc}"
+		echo "PMFMFPR=${list_mfpr}"
+		echo "PMFSHA256=${list_sha256}"
+		echo "HideSSID=${list_hide}"
+		echo "NoForwarding=${list_nofwd}"
+		echo "WmmCapable=${list_wmm}"
+		echo "FtSupport=${list_ft}"
+		echo "RRMEnable=${list_rrm}"
+		echo "MbssMaxStaNum=${list_maxsta}"
+		echo "ETxBfEnCond=${txbf}"
+		echo "ITxBfEn=${txbf}"
+		echo "MuMimoDlEnable=${mu_mimo}"
+		echo "MuOfdmaDlEnable=${mu_mimo}"
+		echo "TWTSupport=${twt}"
+		if [ "$target_band" = "5g" ]; then
+			echo "IEEE80211H=${dfs}"
+			echo "DfsEnable=${dfs}"
+			echo "APAifsn=3;7;1;1"
+			echo "APCwmin=4;4;3;2"
+			echo "APTxop=94;0;94;47"
+			echo "BSSTxop=94;0;94;47"
+			echo "VOW_RX_En=1"
+			echo "VOW_Airtime_Fairness_En=1"
+			echo "HT_MpduDensity=0"
+			echo "HT_RDG=1"
+			echo "RED_Enable=0"
+			echo "MuOfdmaUlEnable=0"
+		else
+			echo "RED_Enable=1"
+		fi
+		echo "SKUenable=0"
+	} > "$tmp_dat"
+	mv -f "$tmp_dat" "$out_dat"
+	rm -f "$tmp_ssids"
+}
+
+cmd_gen() {
+	gen_band_dat "2g" "$DAT_B0"
+	gen_band_dat "5g" "$DAT_B1"
+}
+
+resolve_bridge_dev() {
+	local net="$1" dev=""
+	[ -n "$net" ] || net="lan"
+	dev="$(uci -q get "network.${net}.device" 2>/dev/null)"
+	if [ -n "$dev" ] && [ -d "/sys/class/net/${dev}/bridge" ]; then
+		echo "$dev"
+		return 0
+	fi
+	if [ -d "/sys/class/net/br-${net}/bridge" ]; then
+		echo "br-${net}"
+		return 0
+	fi
+	if [ -d "/sys/class/net/br-lan/bridge" ]; then
+		echo "br-lan"
+		return 0
+	fi
+	return 1
+}
+
+down_all_mtwifi() {
+	local d ifn
+	for d in /sys/class/net/ra[0-9]* /sys/class/net/rax[0-9]*; do
+		[ -e "$d" ] || continue
+		ifn="${d##*/}"
+		ip link set dev "$ifn" down 2>/dev/null || ifconfig "$ifn" down 2>/dev/null || true
+	done
+}
+
+down_band_mtwifi() {
+	local band="$1" pat d ifn
+	[ "$band" = "5g" ] && pat="/sys/class/net/rax[0-9]*" || pat="/sys/class/net/ra[0-9]*"
+	for d in $pat; do
+		[ -e "$d" ] || continue
+		ifn="${d##*/}"
+		ip link set dev "$ifn" down 2>/dev/null || ifconfig "$ifn" down 2>/dev/null || true
+	done
+}
+
+apply_band_vifs() {
+	local target_band="$1" prefix="ra"
+	[ "$target_band" = "5g" ] && prefix="rax"
+
+	local dev_sec="" dev_dis=0
+	config_load wireless
+
+	find_dev() {
+		local sec="$1" t b
+		config_get t "$sec" type
+		[ "$t" = "mtwifi" ] || return
+		config_get b "$sec" band
+		if [ -z "$b" ]; then
+			case "$sec" in
+			*1|*5g*) b="5g" ;;
+			*)       b="2g" ;;
+			esac
+		fi
+		[ "$b" = "$target_band" ] && [ -z "$dev_sec" ] && dev_sec="$sec"
+	}
+	config_foreach find_dev wifi-device
+	[ -n "$dev_sec" ] || return 0
+
+	config_get_bool dev_dis "$dev_sec" disabled 0
+	if [ "$dev_dis" = "1" ]; then
+		down_band_mtwifi "$target_band"
+		return 0
+	fi
+
+	local idx=0
+	bring_vif() {
+		local sec="$1" d m dis net iso mc2uc ifn br
+		[ "$idx" -ge 4 ] && return
+		config_get d "$sec" device
+		[ "$d" = "$dev_sec" ] || return
+		config_get m "$sec" mode "ap"
+		[ "$m" = "ap" ] || return
+		config_get_bool dis "$sec" disabled 0
+		[ "$dis" = "1" ] && return
+
+		ifn="${prefix}${idx}"
+		idx=$((idx + 1))
+
+		config_get net        "$sec" network  "lan"
+		config_get_bool iso   "$sec" isolate  0
+		config_get_bool mc2uc "$sec" multicast_to_unicast 0
+
+		[ -d "/sys/class/net/${ifn}" ] || return
+
+		ip link set dev "$ifn" up 2>/dev/null || ifconfig "$ifn" up 2>/dev/null || true
+
+		# Attach to configured bridge (or move if UCI network changed)
+		br="$(resolve_bridge_dev "$net" 2>/dev/null)" || br=""
+		if [ -n "$br" ]; then
+			local cur_br=""
+			[ -L "/sys/class/net/${ifn}/master" ] && \
+				cur_br="$(basename "$(readlink "/sys/class/net/${ifn}/master" 2>/dev/null)" 2>/dev/null)"
+			if [ "$cur_br" != "$br" ]; then
+				[ -n "$cur_br" ] && ip link set dev "$ifn" nomaster 2>/dev/null || true
+				ip link set dev "$ifn" master "$br" 2>/dev/null || brctl addif "$br" "$ifn" 2>/dev/null || true
+			fi
+			# Sync switchdev flags -> ZTE NPU D-17a (isolation) & D-17c (MC2UC)
+			if command -v bridge >/dev/null 2>&1; then
+				if [ "$iso" = "1" ]; then
+					bridge link set dev "$ifn" isolated on 2>/dev/null || true
+				else
+					bridge link set dev "$ifn" isolated off 2>/dev/null || true
+				fi
+				if [ "$mc2uc" = "1" ]; then
+					bridge link set dev "$ifn" mcast_to_unicast on 2>/dev/null || true
+				else
+					bridge link set dev "$ifn" mcast_to_unicast off 2>/dev/null || true
+				fi
+			fi
+		fi
+	}
+	config_foreach bring_vif wifi-iface
+
+	# Bring down any leftover unused VIF slots on this band
+	while [ "$idx" -lt 4 ]; do
+		local unused="${prefix}${idx}"
+		[ -d "/sys/class/net/${unused}" ] && ip link set dev "$unused" down 2>/dev/null || true
+		idx=$((idx + 1))
+	done
+}
+
+cmd_apply() {
+	local force_reload="${1:-0}"
+	mtwifi_present || return 0
+	mkdir -p "$STATE_DIR" /var/lock
+
+	(
+		flock -x 9 2>/dev/null || true
+
+		# Ensure EEPROM & l1profile.dat are staged
+		if [ ! -s /etc/wireless/l1profile.dat ] && [ -r /lib/preinit/81_zte_mtwifi_caldata ]; then
+			boot_hook_add() { :; }
+			. /lib/preinit/81_zte_mtwifi_caldata
+			zte_mtwifi_stage_caldata
+		fi
+
+		cmd_gen
+
+		local new_hash="" old_hash=""
+		new_hash="$(sha256sum "$DAT_B0" "$DAT_B1" 2>/dev/null | sha256sum | awk '{print $1}')"
+		[ -r "$HASH_FILE" ] && old_hash="$(cat "$HASH_FILE" 2>/dev/null)"
+
+		# In MT7916 DBDC mode, mt_wifi re-reads .dat profiles only when
+		# VIRTUAL_IF_NUM drops to 0 (all ra*/rax* down -> mt_wifi_close -> mt_wifi_open).
+		if [ "$force_reload" = "1" ] || [ "$new_hash" != "$old_hash" ]; then
+			down_all_mtwifi
+			sleep 1
+			echo "$new_hash" > "$HASH_FILE"
+		fi
+
+		apply_band_vifs "2g"
+		apply_band_vifs "5g"
+
+		if [ -r /lib/preinit/81_zte_mtwifi_caldata ]; then
+			boot_hook_add() { :; }
+			. /lib/preinit/81_zte_mtwifi_caldata
+			zte_mtwifi_tune_irq_affinity
+		fi
+
+		if [ -x /sbin/fw4 ] && [ "$(uci -q get firewall.@defaults[0].flow_offloading || echo 0)" = "1" ]; then
+			/etc/init.d/firewall enabled 2>/dev/null && fw4 reload >/dev/null 2>&1 &
+		fi
+	) 9>"$LOCK_FILE"
+}
+
+cmd_down() {
+	local target_dev="$1"
+	mtwifi_present || return 0
+	mkdir -p /var/lock
+	(
+		flock -x 9 2>/dev/null || true
+		if [ -z "$target_dev" ]; then
+			down_all_mtwifi
+			rm -f "$HASH_FILE"
+		else
+			local b
+			b="$(uci -q get "wireless.${target_dev}.band" 2>/dev/null)"
+			if [ -z "$b" ]; then
+				case "$target_dev" in
+				*1|*5g*) b="5g" ;;
+				*)       b="2g" ;;
+				esac
+			fi
+			down_band_mtwifi "$b"
+		fi
+	) 9>"$LOCK_FILE"
+}
+
+case "$1" in
+detect) cmd_detect ;;
+gen)    cmd_gen ;;
+apply)  cmd_apply 0 ;;
+reload) cmd_apply 1 ;;
+down)   cmd_down "$2" ;;
+*)
+	echo "Usage: $0 {detect|gen|apply|reload|down [radio]}" >&2
+	exit 1
+	;;
+esac

@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+append DRIVERS "mtwifi"
+
+detect_mtwifi() {
+	[ -x /usr/sbin/zte-mtwifi-dat ] && /usr/sbin/zte-mtwifi-dat detect
+}

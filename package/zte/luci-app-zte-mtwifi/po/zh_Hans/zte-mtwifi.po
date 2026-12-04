@@ -1,0 +1,229 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: zh_Hans\n"
+
+msgid "Wireless (MTK)"
+msgstr "无线 (MTK)"
+
+msgid "Wireless Overview"
+msgstr "无线概览"
+
+msgid "Restart Wireless"
+msgstr "重启无线"
+
+msgid "Detect Radios"
+msgstr "检测射频"
+
+msgid "NPU WOE Offload: Active (%d STA)"
+msgstr "NPU WOE 硬件卸载：已激活（%d 终端）"
+
+msgid "NPU WOE Offload: Standby"
+msgstr "NPU WOE 硬件卸载：待机"
+
+msgid "Radios"
+msgstr "射频设备"
+
+msgid "Wireless Networks"
+msgstr "无线网络 (SSID)"
+
+msgid "Add SSID"
+msgstr "添加 SSID"
+
+msgid "Associated Stations"
+msgstr "已连接站点"
+
+msgid "No associated clients"
+msgstr "当前无已连接客户端"
+
+msgid "Radio"
+msgstr "射频"
+
+msgid "Status"
+msgstr "状态"
+
+msgid "Mode / Width"
+msgstr "模式 / 频宽"
+
+msgid "TX Power"
+msgstr "发射功率"
+
+msgid "Interfaces / BSSID"
+msgstr "接口 / BSSID"
+
+msgid "Disable Radio"
+msgstr "禁用射频"
+
+msgid "Band"
+msgstr "频段"
+
+msgid "Operating Mode / Width"
+msgstr "工作模式 / 频宽"
+
+msgid "Width"
+msgstr "频宽"
+
+msgid "Channel"
+msgstr "信道"
+
+msgid "Country Code"
+msgstr "国家代码"
+
+msgid "Transmit Power"
+msgstr "发射功率"
+
+msgid "Maximum"
+msgstr "最大"
+
+msgid "TX Beamforming"
+msgstr "波束成形 (Beamforming)"
+
+msgid "MU-MIMO / DL OFDMA"
+msgstr "MU-MIMO / 下行 OFDMA"
+
+msgid "Target Wake Time (802.11ax TWT)"
+msgstr "目标唤醒时间 (802.11ax TWT)"
+
+msgid "DFS / 802.11h"
+msgstr "DFS 雷达避让 / 802.11h"
+
+msgid "Force 40 MHz mode"
+msgstr "强制 40 MHz 频宽"
+
+msgid "Disable 20/40 MHz BSS coexistence fallback on 2.4 GHz."
+msgstr "关闭 2.4 GHz 下的 20/40 MHz 邻频共存回退。"
+
+msgid "Interface"
+msgstr "接口"
+
+msgid "Mode"
+msgstr "模式"
+
+msgid "Access Point"
+msgstr "接入点 (AP)"
+
+msgid "ESSID"
+msgstr "无线名称 (ESSID)"
+
+msgid "Network"
+msgstr "网络"
+
+msgid "Choose the network interface (bridge) to attach this wireless network to."
+msgstr "选择此无线网络要桥接到的网络接口。"
+
+msgid "Hide ESSID"
+msgstr "隐藏 ESSID"
+
+msgid "Disable"
+msgstr "禁用"
+
+msgid "Wireless Security"
+msgstr "无线安全"
+
+msgid "Encryption"
+msgstr "加密方式"
+
+msgid "Key"
+msgstr "密码"
+
+msgid "802.11w Management Frame Protection"
+msgstr "802.11w 管理帧保护 (PMF)"
+
+msgid "Disabled"
+msgstr "禁用"
+
+msgid "Optional"
+msgstr "可选"
+
+msgid "Required"
+msgstr "强制"
+
+msgid "Isolate Clients"
+msgstr "客户端隔离"
+
+msgid "Prevents client-to-client communication on this SSID (also enables ZTE NPU D-17a hardware isolation)."
+msgstr "禁止同一 SSID 下的无线客户端互相通信（同时联动 ZTE NPU D-17a 硬件隔离）。"
+
+msgid "WMM Mode"
+msgstr "WMM 模式"
+
+msgid "802.11r Fast Transition"
+msgstr "802.11r 快速漫游"
+
+msgid "802.11k Radio Resource Management"
+msgstr "802.11k 无线资源管理"
+
+msgid "Multicast to Unicast"
+msgstr "组播转单播"
+
+msgid "Convert multicast frames to unicast on this bridge port (syncs with ZTE NPU D-17c)."
+msgstr "在此桥接端口上将组播转为单播（联动 ZTE NPU D-17c 硬件卸载）。"
+
+msgid "Maximum Associated Clients"
+msgstr "最大客户端连接数"
+
+msgid "Unlimited"
+msgstr "不限制"
+
+msgid "No Encryption"
+msgstr "不加密"
+
+msgid "WPA2-PSK (CCMP)"
+msgstr "WPA2-PSK (CCMP)"
+
+msgid "WPA2-PSK/WPA3-SAE Mixed"
+msgstr "WPA2-PSK/WPA3-SAE 混合"
+
+msgid "WPA3-SAE (CCMP)"
+msgstr "WPA3-SAE (CCMP)"
+
+msgid "WPA-PSK/WPA2-PSK Mixed"
+msgstr "WPA-PSK/WPA2-PSK 混合"
+
+msgid "MAC Address"
+msgstr "MAC 地址"
+
+msgid "Host"
+msgstr "主机 / IP"
+
+msgid "Signal"
+msgstr "信号"
+
+msgid "TX / RX Rate"
+msgstr "发送 / 接收速率"
+
+msgid "Connected"
+msgstr "在线时长"
+
+msgid "Restarting Wireless"
+msgstr "正在重启无线"
+
+msgid "Applying MT7916 DBDC profiles and restarting wireless interfaces..."
+msgstr "正在生成 MT7916 DBDC 配置并重启无线接口..."
+
+msgid "MTK wireless reloaded."
+msgstr "MTK 无线已重载。"
+
+msgid "Reload failed: %s"
+msgstr "重载失败：%s"
+
+msgid "Detect failed: %s"
+msgstr "检测失败：%s"
+
+msgid "No mtwifi radio configured yet. Click \"Detect Radios\" to initialize radio0 / radio1."
+msgstr "尚未配置 mtwifi 射频，点击“检测射频”初始化 radio0 / radio1。"
+
+msgid "mt_wifi kernel module is not loaded on this device."
+msgstr "当前设备未加载 mt_wifi 内核模块。"
+
+msgid "Configure MediaTek MT7916 DBDC radios and SSIDs using the unified OpenWrt wireless configuration (/etc/config/wireless)."
+msgstr "使用与 OpenWrt/mt76 统一的 /etc/config/wireless 配置 MediaTek MT7916 双频射频与无线网络。"
+
+msgid "Radio Configuration: %s"
+msgstr "射频配置：%s"
+
+msgid "Interface Configuration: %s"
+msgstr "接口配置：%s"
+
+msgid "New Wireless Network"
+msgstr "新建无线网络"

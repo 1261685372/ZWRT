@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-mtwifi-support
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 
 PKG_MAINTAINER:=ZWRT Project <dev@zwrt.local>
 PKG_LICENSE:=GPL-2.0-only
@@ -39,19 +39,31 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/zte-wlan-caldata.c \
 		$(TARGET_LDFLAGS) -lz \
 		-o $(PKG_BUILD_DIR)/zte-wlan-caldata
+	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) -std=gnu11 -O2 -Wall -Wextra -Werror \
+		-D_GNU_SOURCE \
+		$(PKG_BUILD_DIR)/zte-mtwifi-info.c \
+		$(TARGET_LDFLAGS) \
+		-o $(PKG_BUILD_DIR)/zte-mtwifi-info
 endef
 
 define Package/zte-mtwifi-support/install
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zte-wlan-caldata $(1)/usr/sbin/zte-wlan-caldata
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zte-mtwifi-info $(1)/usr/sbin/zte-mtwifi-info
+	$(INSTALL_BIN) ./files/zte-mtwifi-dat $(1)/usr/sbin/zte-mtwifi-dat
 	$(INSTALL_DIR) $(1)/lib/preinit
 	$(INSTALL_DATA) ./files/81_zte_mtwifi_caldata $(1)/lib/preinit/81_zte_mtwifi_caldata
+	$(INSTALL_DIR) $(1)/lib/netifd/wireless
+	$(INSTALL_BIN) ./files/mtwifi.netifd $(1)/lib/netifd/wireless/mtwifi.sh
+	$(INSTALL_DIR) $(1)/lib/wifi
+	$(INSTALL_DATA) ./files/mtwifi.wifi $(1)/lib/wifi/mtwifi.sh
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/firmware
 	$(INSTALL_DATA) ./files/11-zte-mtwifi-caldata $(1)/etc/hotplug.d/firmware/11-zte-mtwifi-caldata
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/net
 	$(INSTALL_DATA) ./files/99-zte-mtwifi-fw4 $(1)/etc/hotplug.d/net/99-zte-mtwifi-fw4
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/zte-mtwifi-caldata.init $(1)/etc/init.d/zte-mtwifi-caldata
+	$(INSTALL_BIN) ./files/zte-mtwifi.init $(1)/etc/init.d/zte-mtwifi
 endef
 
 $(eval $(call BuildPackage,zte-mtwifi-support))

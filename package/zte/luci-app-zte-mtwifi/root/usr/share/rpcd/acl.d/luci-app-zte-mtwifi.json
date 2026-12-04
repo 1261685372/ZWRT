@@ -1,0 +1,28 @@
+{
+	"luci-app-zte-mtwifi": {
+		"description": "Manage MediaTek MT7916 mtwifi wireless radios, SSIDs, and view associated stations",
+		"read": {
+			"uci": [ "wireless", "network", "firewall" ],
+			"ubus": {
+				"file": [ "exec" ],
+				"luci-rpc": [ "getHostHints", "getNetworkDevices" ],
+				"network.device": [ "status" ],
+				"network.interface": [ "dump" ],
+				"network.wireless": [ "status" ]
+			},
+			"file": {
+				"/usr/sbin/zte-mtwifi-info": [ "exec" ]
+			}
+		},
+		"write": {
+			"uci": [ "wireless" ],
+			"ubus": {
+				"file": [ "exec" ]
+			},
+			"file": {
+				"/usr/sbin/zte-mtwifi-dat": [ "exec" ],
+				"/usr/sbin/zte-mtwifi-dat *": [ "exec" ]
+			}
+		}
+	}
+}

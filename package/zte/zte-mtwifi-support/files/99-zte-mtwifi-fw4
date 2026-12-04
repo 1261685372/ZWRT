@@ -36,6 +36,12 @@ fi
 		. /lib/preinit/81_zte_mtwifi_caldata
 		zte_mtwifi_tune_irq_affinity
 	fi
+	if [ "$need_fw4_reload" = "1" ] && [ -x /usr/sbin/zte-mtwifi-dat ]; then
+		if ! uci -q get wireless.@wifi-device[0] >/dev/null 2>&1; then
+			/usr/sbin/zte-mtwifi-dat detect >/dev/null 2>&1
+			ubus call network reload >/dev/null 2>&1 || /usr/sbin/zte-mtwifi-dat apply >/dev/null 2>&1
+		fi
+	fi
 	if [ "$need_fw4_reload" = "1" ] && [ -x /sbin/fw4 ] && \
 	   [ "$(uci -q get firewall.@defaults[0].flow_offloading || echo 0)" = "1" ]; then
 		/etc/init.d/firewall enabled 2>/dev/null && fw4 reload >/dev/null 2>&1

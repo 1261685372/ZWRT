@@ -1,0 +1,79 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# netifd wireless protocol handler for MediaTek mt_wifi 7.6.7.3 (MT7916 DBDC)
+# Driven by standard OpenWrt /etc/config/wireless (aligned with mac80211/mt76).
+
+. /lib/netifd/netifd-wireless.sh
+
+init_wireless_driver "$@"
+
+drv_mtwifi_init_device_config() {
+	config_add_string country txpower
+	config_add_boolean disabled txbf mu_mimo twt dfs
+}
+
+drv_mtwifi_init_iface_config() {
+	config_add_string network ifname
+	config_add_boolean disabled hidden isolate wmm ieee80211r ieee80211k multicast_to_unicast
+	config_add_int ieee80211w maxassoc
+}
+
+drv_mtwifi_init_vlan_config() {
+	return 0
+}
+
+drv_mtwifi_init_station_config() {
+	return 0
+}
+
+drv_mtwifi_cleanup() {
+	return 0
+}
+
+drv_mtwifi_setup() {
+	local device="$1"
+	local band prefix idx=0
+
+	json_select config
+	json_get_vars band
+	json_select ..
+
+	if [ -z "$band" ]; then
+		case "$device" in
+		*1|*5g*) band="5g" ;;
+		*)       band="2g" ;;
+		esac
+	fi
+	[ "$band" = "5g" ] && prefix="rax" || prefix="ra"
+
+	/usr/sbin/zte-mtwifi-dat apply
+
+	_mtwifi_register_vif() {
+		local name="$1" mode disabled ifn
+		[ "$idx" -ge 4 ] && return
+		json_select config
+		json_get_vars mode
+		json_get_vars disabled
+		json_select ..
+		[ "${mode:-ap}" = "ap" ] || return
+
+		ifn="${prefix}${idx}"
+		idx=$((idx + 1))
+
+		[ "${disabled:-0}" = "1" ] && return
+		[ -d "/sys/class/net/${ifn}" ] || return
+
+		wireless_add_vif "$name" "$ifn"
+	}
+
+	for_each_interface "ap" _mtwifi_register_vif
+	wireless_set_up
+}
+
+drv_mtwifi_teardown() {
+	local device="$1"
+	/usr/sbin/zte-mtwifi-dat down "$device"
+}
+
+add_driver mtwifi

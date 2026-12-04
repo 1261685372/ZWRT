@@ -1,0 +1,45 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=96
+STOP=15
+USE_PROCD=1
+
+has_mtwifi_uci() {
+	local found=""
+	. /lib/functions.sh
+	config_load wireless
+	_chk() {
+		local t
+		config_get t "$1" type
+		[ "$t" = "mtwifi" ] && found="1"
+	}
+	config_foreach _chk wifi-device
+	[ -n "$found" ]
+}
+
+start_service() {
+	[ -x /usr/sbin/zte-mtwifi-dat ] || return 0
+	[ -d /sys/module/mt_wifi ] || [ -d /sys/class/net/ra0 ] || [ -d /sys/class/net/rax0 ] || return 0
+
+	/usr/sbin/zte-mtwifi-dat detect
+	has_mtwifi_uci && /usr/sbin/zte-mtwifi-dat apply
+}
+
+reload_service() {
+	[ -x /usr/sbin/zte-mtwifi-dat ] || return 0
+	[ -d /sys/module/mt_wifi ] || [ -d /sys/class/net/ra0 ] || [ -d /sys/class/net/rax0 ] || return 0
+
+	has_mtwifi_uci && /usr/sbin/zte-mtwifi-dat reload
+}
+
+stop_service() {
+	[ -x /usr/sbin/zte-mtwifi-dat ] || return 0
+	[ -d /sys/module/mt_wifi ] || [ -d /sys/class/net/ra0 ] || [ -d /sys/class/net/rax0 ] || return 0
+
+	has_mtwifi_uci && /usr/sbin/zte-mtwifi-dat down
+}
+
+service_triggers() {
+	procd_add_reload_trigger "wireless"
+}

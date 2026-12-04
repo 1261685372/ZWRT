@@ -1,0 +1,110 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "Wireless (MTK)"
+msgstr ""
+
+msgid "Wireless Overview"
+msgstr ""
+
+msgid "Restart Wireless"
+msgstr ""
+
+msgid "Detect Radios"
+msgstr ""
+
+msgid "NPU WOE Offload: Active (%d STA)"
+msgstr ""
+
+msgid "NPU WOE Offload: Standby"
+msgstr ""
+
+msgid "Radios"
+msgstr ""
+
+msgid "Wireless Networks"
+msgstr ""
+
+msgid "Add SSID"
+msgstr ""
+
+msgid "Associated Stations"
+msgstr ""
+
+msgid "No associated clients"
+msgstr ""
+
+msgid "Disable Radio"
+msgstr ""
+
+msgid "Band"
+msgstr ""
+
+msgid "Operating Mode / Width"
+msgstr ""
+
+msgid "Width"
+msgstr ""
+
+msgid "Channel"
+msgstr ""
+
+msgid "Country Code"
+msgstr ""
+
+msgid "Transmit Power"
+msgstr ""
+
+msgid "TX Beamforming"
+msgstr ""
+
+msgid "MU-MIMO / DL OFDMA"
+msgstr ""
+
+msgid "Target Wake Time (802.11ax TWT)"
+msgstr ""
+
+msgid "DFS / 802.11h"
+msgstr ""
+
+msgid "Force 40 MHz mode"
+msgstr ""
+
+msgid "Hide ESSID"
+msgstr ""
+
+msgid "Wireless Security"
+msgstr ""
+
+msgid "Isolate Clients"
+msgstr ""
+
+msgid "WMM Mode"
+msgstr ""
+
+msgid "802.11r Fast Transition"
+msgstr ""
+
+msgid "802.11k Radio Resource Management"
+msgstr ""
+
+msgid "Multicast to Unicast"
+msgstr ""
+
+msgid "Maximum Associated Clients"
+msgstr ""
+
+msgid "No Encryption"
+msgstr ""
+
+msgid "WPA2-PSK (CCMP)"
+msgstr ""
+
+msgid "WPA2-PSK/WPA3-SAE Mixed"
+msgstr ""
+
+msgid "WPA3-SAE (CCMP)"
+msgstr ""
+
+msgid "WPA-PSK/WPA2-PSK Mixed"
+msgstr ""
