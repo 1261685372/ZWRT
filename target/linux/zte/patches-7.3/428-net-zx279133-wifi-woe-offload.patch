@@ -693,7 +693,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +#endif /* _ZX279133_WIFI_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -0,0 +1,2040 @@
+@@ -0,0 +1,2034 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 unified WLAN vport & WLTBL hardware offload manager
@@ -992,9 +992,10 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +
 +/*
 + * Fast upstream ingress check in __netif_receive_skb_core().
-+ * Only steers unicast non-SYN/FIN/RST IPv4/IPv6/PPPoE data frames into PPU
-+ * when hardware flowtable or D-13 optical bridge is active; control frames
-+ * (ARP, 802.1X EAPOL 0x888e, DHCP broadcast, ICMP/ICMPv6 ND, TCP SYN/FIN/RST)
++ * Only steers unicast non-SYN/FIN/RST IPv4/IPv6/PPPoE TCP/UDP data frames
++ * into PPU when hardware flowtable offload is active (D-13 v2 only accelerates
++ * wired/PON ports 0..6, never Wi-Fi vports 16..47); control frames (ARP,
++ * 802.1X EAPOL 0x888e, DHCP broadcast, ICMP/ICMPv6 ND, TCP SYN/FIN/RST)
 + * stay on the native Linux stack with zero interference.
 + */
 +static bool zx279133_wifi_offload_rx_cb(struct sk_buff *skb)
@@ -1004,7 +1005,6 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	const struct ethhdr *eh;
 +	const u8 *l3;
 +	unsigned int l3_avail;
-+	bool l2br_on, ft_on;
 +	__be16 proto;
 +	u32 pkt_bytes;
 +
@@ -1014,9 +1014,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +		     READ_ONCE(eth->tx_stopping)))
 +		return false;
 +
-+	ft_on = zx279133_flow_offload_active(eth);
-+	l2br_on = READ_ONCE(eth->l2br_active_count) > 0;
-+	if (!ft_on && !l2br_on)
++	if (!zx279133_flow_offload_active(eth))
 +		return false;
 +
 +	slot = zx279133_wifi_find_slot_by_dev_rcu(eth, skb->dev);
@@ -1081,17 +1079,15 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +			return false;
 +		if (ipv4_is_multicast(iph->daddr) || ipv4_is_lbcast(iph->daddr))
 +			return false;
-+		if (!l2br_on) {
-+			if (iph->frag_off & htons(IP_MF | IP_OFFSET))
++		if (iph->frag_off & htons(IP_MF | IP_OFFSET))
++			return false;
++		if (iph->protocol == IPPROTO_TCP) {
++			if (unlikely(l3_avail < ihl + sizeof(struct tcphdr)))
 +				return false;
-+			if (iph->protocol == IPPROTO_TCP) {
-+				if (unlikely(l3_avail < ihl + sizeof(struct tcphdr)))
-+					return false;
-+				if (l3[ihl + 13] & 0x07U) /* SYN | FIN | RST */
-+					return false;
-+			} else if (iph->protocol != IPPROTO_UDP) {
++			if (l3[ihl + 13] & 0x07U) /* SYN | FIN | RST */
 +				return false;
-+			}
++		} else if (iph->protocol != IPPROTO_UDP) {
++			return false;
 +		}
 +	} else if (proto == htons(ETH_P_IPV6)) {
 +		const struct ipv6hdr *ip6h = (const struct ipv6hdr *)l3;
@@ -1101,15 +1097,13 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +		if (ipv6_addr_is_multicast(&ip6h->daddr) ||
 +		    (ntohs(ip6h->daddr.s6_addr16[0]) & 0xffc0U) == 0xfe80U)
 +			return false;
-+		if (!l2br_on) {
-+			if (ip6h->nexthdr == IPPROTO_TCP) {
-+				if (unlikely(l3_avail < sizeof(*ip6h) + sizeof(struct tcphdr)))
-+					return false;
-+				if (l3[sizeof(*ip6h) + 13] & 0x07U)
-+					return false;
-+			} else if (ip6h->nexthdr != IPPROTO_UDP) {
++		if (ip6h->nexthdr == IPPROTO_TCP) {
++			if (unlikely(l3_avail < sizeof(*ip6h) + sizeof(struct tcphdr)))
 +				return false;
-+			}
++			if (l3[sizeof(*ip6h) + 13] & 0x07U)
++				return false;
++		} else if (ip6h->nexthdr != IPPROTO_UDP) {
++			return false;
 +		}
 +	} else {
 +		return false;
@@ -5842,7 +5836,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  #include "zx279133-qos.h"
  #include "zx279133-seddr.h"
  
-@@ -1201,6 +1202,39 @@
+@@ -1212,6 +1213,39 @@
  	bool xpcs_runtime_held;
  	bool tx_stopping;
  	bool ptp_agc_prepared;
@@ -5884,7 +5878,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -5718,6 +5718,997 @@
+@@ -5721,6 +5721,997 @@
  	return 0;
  }
  
@@ -6882,7 +6876,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  static int zx279133_ppu_sqm_write_checked(struct zx279133_eth *eth, u32 pc_base,
  					  const u64 blk[4], unsigned int slot,
  					  u64 expected)
-@@ -6103,6 +7094,7 @@
+@@ -6106,6 +7097,7 @@
  			goto err_rollback;
  		zx279133_flow_offload_sqm_sync(eth, true);
  	}
@@ -6890,7 +6884,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	return 0;
  
  err_rollback:
-@@ -7205,6 +8197,9 @@
+@@ -7242,6 +8234,9 @@
  		ret = zx279133_ppu_sqm_ext_prepare(eth, fw);
  		if (ret)
  			goto out_gate;
@@ -6900,7 +6894,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	}
  	p = fw->data + 8 * inst_num + 16;
  	end = fw->data + fw->size;
-@@ -7323,6 +8318,7 @@
+@@ -7360,6 +8355,7 @@
  {
  	eth->ppu_mcode_prepared = false;
  	eth->ppu_sqm_ext_loaded = false;
@@ -7208,7 +7202,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	if (eth->multi_port_mode) {
  		int p;
  		u32 val;
-@@ -1838,6 +1839,9 @@
+@@ -1839,6 +1840,9 @@
  	ret = zx279133_wanid_debugfs_init(eth);
  	if (ret)
  		return ret;
@@ -7218,7 +7212,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	ret = zx279133_ptp_init(eth);
  	if (ret)
  		return dev_err_probe(dev, ret, "failed to register PHC\n");
-@@ -2037,7 +2041,25 @@
+@@ -2038,7 +2042,25 @@
  		.of_match_table = zx279133_eth_of_match,
  	},
  };
@@ -7247,7 +7241,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  MODULE_DESCRIPTION("ZTE ZX279133 NPPT Ethernet driver");
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -161,7 +161,9 @@
+@@ -163,7 +163,9 @@
  				(np->eth && READ_ONCE(np->eth->ipv6_vid_key_active) ?
  				 ZTE_NPPT_CAP_IPV6_VID_KEY : 0) |
  				(np->eth && np->eth->multi_port_mode ?
@@ -7258,7 +7252,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  		.ppu_version_major = np->eth ? np->eth->ppu_version_major : 0,
  		.ppu_version_minor = np->eth ? np->eth->ppu_version_minor : 0,
  		.ppu_version_valid = np->eth && np->eth->ppu_mcode_prepared &&
-@@ -479,12 +481,21 @@
+@@ -481,12 +483,21 @@
  
  bool zx279133_nppt_host_port_valid(struct zte_nppt *np, u16 port)
  {
@@ -7280,7 +7274,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  bool zx279133_nppt_dev_owned(struct zte_nppt *np, struct net_device *dev)
  {
  	struct zx279133_eth *eth = np ? np->eth : NULL;
-@@ -492,6 +503,8 @@
+@@ -494,6 +505,8 @@
  
  	if (!eth || !dev)
  		return false;
@@ -7289,7 +7283,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	if (eth->multi_port_mode) {
  		for (depth = 0; dev && is_vlan_dev(dev) && depth < 4; depth++)
  			dev = vlan_dev_real_dev(dev);
-@@ -526,6 +539,21 @@
+@@ -528,6 +541,21 @@
  		*pon_rc = 0;
  	if (!eth || !dev || !gemport)
  		return ZX279133_FLOW_PORT_NONE;
@@ -7685,3 +7679,71 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  }
  
  static const u32 zx279133_ssch_offsets[] = {
+--- a/drivers/net/ethernet/zte/zx279133-host.c
++++ b/drivers/net/ethernet/zte/zx279133-host.c
+@@ -866,6 +866,30 @@
+ 	return zx279133_host_device_owned(priv->data, dev);
+ }
+ 
++static int zx279133_host_lower_wifi(struct net_device *dev,
++				    struct netdev_nested_priv *priv)
++{
++	struct zx279133_host_manager *manager = priv->data;
++
++	return zte_nppt_is_wifi_dev(manager->np, dev);
++}
++
++static bool zx279133_host_wifi_path(struct zx279133_host_manager *manager,
++				    struct net_device *dev)
++{
++	struct netdev_nested_priv priv = { .data = manager };
++	bool is_wifi;
++
++	if (!manager || !dev)
++		return false;
++	rcu_read_lock();
++	is_wifi = zte_nppt_is_wifi_dev(manager->np, dev) ||
++		  netdev_walk_all_lower_dev_rcu(dev, zx279133_host_lower_wifi,
++						&priv);
++	rcu_read_unlock();
++	return is_wifi;
++}
++
+ static bool zx279133_host_path_owned(struct zx279133_host_manager *manager,
+ 				     struct net_device *dev)
+ {
+@@ -1060,7 +1084,7 @@
+ 	struct net_device *dev = switchdev_notifier_info_to_dev(&info->info);
+ 	struct net_device *master;
+ 	struct zte_nppt_host *host;
+-	bool owned, port_healthy = false, learning_ok = false;
++	bool owned, l2_owned, port_healthy = false, learning_ok = false;
+ 	bool pure_l2_domain = false;
+ 	bool sw_age_retained = false;
+ 	bool l3_affected = false, l2_changed = false;
+@@ -1073,6 +1097,7 @@
+ 		return NOTIFY_DONE;
+ 
+ 	owned = zx279133_host_path_owned(manager, dev);
++	l2_owned = owned && !zx279133_host_wifi_path(manager, dev);
+ 	rcu_read_lock();
+ 	master = netdev_master_upper_dev_get_rcu(dev);
+ 	if (master && netif_is_bridge_master(master)) {
+@@ -1086,7 +1111,7 @@
+ 		 * 300s. Preserve active NPU bridge FDB entries across SW ageing
+ 		 * while carrier, learning, and bridge membership remain healthy.
+ 		 */
+-		if (owned && learning_ok && !info->added_by_user &&
++		if (l2_owned && learning_ok && !info->added_by_user &&
+ 		    netif_running(master) &&
+ 		    netif_running(dev) && netif_carrier_ok(dev) &&
+ 		    (!is_vlan_dev(dev) ||
+@@ -1129,7 +1154,7 @@
+ 					aged_lru_idx = (int)i;
+ 				}
+ 			}
+-			if (owned && learning_ok) {
++			if (l2_owned && learning_ok) {
+ 				if (hit_idx >= 0) {
+ 					struct zx279133_l2_fdb_rec *r =
+ 						&manager->l2_fdb_cache[hit_idx];
