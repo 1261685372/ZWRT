@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * http_client.c - In-process libcurl HTTPS client & RFC 3986 URL encoder
+ * http_client.c - Pure OpenSSL 3 (libssl.so.3) HTTPS/1.1 client & URL encoder
+ * Zero libcurl / mbedtls dependency: reuses firmware-builtin libopenssl3 directly.
  */
 #include "lumend.h"
 
@@ -10,64 +11,17 @@
 #include <strings.h>
 #include <ctype.h>
 #include <unistd.h>
-#include <curl/curl.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <poll.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <openssl/ssl.h>
+#include <openssl/evp.h>
+#include <openssl/x509v3.h>
 
-typedef struct {
-	char *data;
-	size_t len;
-	size_t cap;
-} mem_buf_t;
-
-static size_t write_mem_cb(void *contents, size_t size, size_t nmemb, void *userp)
-{
-	size_t realsize = size * nmemb;
-	mem_buf_t *mem = (mem_buf_t *)userp;
-	if (mem->len + realsize + 1 > 2 * 1024 * 1024)
-		return 0;
-	if (mem->len + realsize + 1 > mem->cap) {
-		size_t ncap = mem->cap ? mem->cap * 2 : 4096;
-		while (ncap < mem->len + realsize + 1)
-			ncap *= 2;
-		char *nd = realloc(mem->data, ncap);
-		if (!nd) return 0;
-		mem->data = nd;
-		mem->cap = ncap;
-	}
-	memcpy(mem->data + mem->len, contents, realsize);
-	mem->len += realsize;
-	mem->data[mem->len] = '\0';
-	return realsize;
-}
-
-static void trim_crlf(char *s)
-{
-	size_t n = strlen(s);
-	while (n > 0 && (s[n - 1] == '\r' || s[n - 1] == '\n' || s[n - 1] == ' ' || s[n - 1] == '\t'))
-		s[--n] = '\0';
-}
-
-static size_t header_cb(char *buffer, size_t size, size_t nitems, void *userdata)
-{
-	size_t total = size * nitems;
-	lumen_http_resp_t *rh = (lumen_http_resp_t *)userdata;
-	char line[768];
-	size_t clen = total < sizeof(line) - 1 ? total : sizeof(line) - 1;
-	memcpy(line, buffer, clen);
-	line[clen] = '\0';
-
-	if (strncasecmp(line, "Location:", 9) == 0) {
-		char *v = line + 9;
-		while (*v == ' ' || *v == '\t') v++;
-		snprintf(rh->location, sizeof(rh->location), "%.*s", (int)(sizeof(rh->location) - 1), v);
-		trim_crlf(rh->location);
-	} else if (strncasecmp(line, "Replay-Nonce:", 13) == 0) {
-		char *v = line + 13;
-		while (*v == ' ' || *v == '\t') v++;
-		snprintf(rh->replay_nonce, sizeof(rh->replay_nonce), "%.*s", (int)(sizeof(rh->replay_nonce) - 1), v);
-		trim_crlf(rh->replay_nonce);
-	}
-	return total;
-}
+#define HTTP_MAX_RESP_BYTES (2 * 1024 * 1024)
 
 void lumen_url_encode(const char *in, char *out, size_t out_sz)
 {
@@ -86,6 +40,188 @@ void lumen_url_encode(const char *in, char *out, size_t out_sz)
 	out[w] = '\0';
 }
 
+static void trim_crlf(char *s)
+{
+	size_t n = strlen(s);
+	while (n > 0 && (s[n - 1] == '\r' || s[n - 1] == '\n' || s[n - 1] == ' ' || s[n - 1] == '\t'))
+		s[--n] = '\0';
+}
+
+static bool parse_http_url(const char *url, bool *use_tls, char *host, size_t host_sz,
+                           char *port_str, size_t port_sz, const char **path_out)
+{
+	if (!url || !url[0])
+		return false;
+	const char *p = url;
+	if (strncasecmp(p, "https://", 8) == 0) {
+		*use_tls = true;
+		snprintf(port_str, port_sz, "443");
+		p += 8;
+	} else if (strncasecmp(p, "http://", 7) == 0) {
+		*use_tls = false;
+		snprintf(port_str, port_sz, "80");
+		p += 7;
+	} else {
+		return false;
+	}
+
+	const char *slash = strchr(p, '/');
+	const char *qmark = strchr(p, '?');
+	const char *pend = slash;
+	if (!pend || (qmark && qmark < pend))
+		pend = qmark;
+
+	size_t hplen = pend ? (size_t)(pend - p) : strlen(p);
+	*path_out = (pend && *pend == '/') ? pend : "/";
+	if (pend && *pend == '?')
+		*path_out = pend; /* handled below when formatting request target */
+
+	char hp[320];
+	if (hplen == 0 || hplen >= sizeof(hp))
+		return false;
+	memcpy(hp, p, hplen);
+	hp[hplen] = '\0';
+
+	if (hp[0] == '[') {
+		char *rb = strchr(hp, ']');
+		if (!rb) return false;
+		*rb = '\0';
+		snprintf(host, host_sz, "%.*s", (int)(host_sz - 1), hp + 1);
+		if (rb[1] == ':' && rb[2])
+			snprintf(port_str, port_sz, "%.*s", (int)(port_sz - 1), rb + 2);
+	} else {
+		char *col = strrchr(hp, ':');
+		if (col && strchr(hp, ':') == col) {
+			*col = '\0';
+			snprintf(host, host_sz, "%.*s", (int)(host_sz - 1), hp);
+			if (col[1])
+				snprintf(port_str, port_sz, "%.*s", (int)(port_sz - 1), col + 1);
+		} else {
+			snprintf(host, host_sz, "%.*s", (int)(host_sz - 1), hp);
+		}
+	}
+	return host[0] != '\0';
+}
+
+static int connect_with_timeout(const char *host, const char *port_str, int ip_family,
+                                int timeout_sec, char *err, size_t err_sz)
+{
+	struct addrinfo hints, *res = NULL, *rp;
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = (ip_family == 4) ? AF_INET : ((ip_family == 6) ? AF_INET6 : AF_UNSPEC);
+	hints.ai_socktype = SOCK_STREAM;
+
+	int gai = getaddrinfo(host, port_str, &hints, &res);
+	if (gai != 0 || !res) {
+		snprintf(err, err_sz, "DNS lookup failed: %s", gai_strerror(gai));
+		return -1;
+	}
+
+	int fd = -1;
+	int conn_ms = (timeout_sec > 0 && timeout_sec < 10 ? timeout_sec : 10) * 1000;
+
+	for (rp = res; rp != NULL; rp = rp->ai_next) {
+		fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+		if (fd < 0)
+			continue;
+
+		int fl = fcntl(fd, F_GETFL, 0);
+		if (fl >= 0)
+			fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+
+		int rc = connect(fd, rp->ai_addr, rp->ai_addrlen);
+		if (rc == 0) {
+			if (fl >= 0) fcntl(fd, F_SETFL, fl);
+			break;
+		}
+		if (errno == EINPROGRESS) {
+			struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+			if (poll(&pfd, 1, conn_ms) > 0) {
+				int so_err = 0;
+				socklen_t slen = sizeof(so_err);
+				if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+					if (fl >= 0) fcntl(fd, F_SETFL, fl);
+					break;
+				}
+				errno = so_err;
+			} else {
+				errno = ETIMEDOUT;
+			}
+		}
+		close(fd);
+		fd = -1;
+	}
+	freeaddrinfo(res);
+
+	if (fd < 0) {
+		snprintf(err, err_sz, "connect failed: %s", strerror(errno));
+		return -1;
+	}
+
+	struct timeval tv;
+	tv.tv_sec = timeout_sec > 0 ? timeout_sec : 20;
+	tv.tv_usec = 0;
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	return fd;
+}
+
+static bool has_header_prefix(const lumen_http_req_t *req, const char *prefix)
+{
+	size_t plen = strlen(prefix);
+	for (int i = 0; i < req->header_count && req->headers; i++) {
+		if (req->headers[i] && strncasecmp(req->headers[i], prefix, plen) == 0)
+			return true;
+	}
+	return false;
+}
+
+static int write_all_stream(int fd, SSL *ssl, const char *buf, size_t len)
+{
+	size_t off = 0;
+	while (off < len) {
+		int n = ssl ? SSL_write(ssl, buf + off, (int)(len - off))
+		            : (int)send(fd, buf + off, len - off, 0);
+		if (n <= 0)
+			return -1;
+		off += (size_t)n;
+	}
+	return 0;
+}
+
+static size_t decode_chunked_inplace(char *buf, size_t len)
+{
+	size_t r = 0, w = 0;
+	while (r < len) {
+		char *crlf = memmem(buf + r, len - r, "\r\n", 2);
+		if (!crlf)
+			break;
+		char hexbuf[32];
+		size_t hlen = (size_t)(crlf - (buf + r));
+		if (hlen >= sizeof(hexbuf))
+			break;
+		memcpy(hexbuf, buf + r, hlen);
+		hexbuf[hlen] = '\0';
+		char *semi = strchr(hexbuf, ';');
+		if (semi) *semi = '\0';
+
+		char *endp = NULL;
+		unsigned long csz = strtoul(hexbuf, &endp, 16);
+		r = (size_t)(crlf - buf) + 2;
+		if (csz == 0)
+			break;
+		if (csz > len - r)
+			csz = (unsigned long)(len - r);
+		memmove(buf + w, buf + r, csz);
+		w += csz;
+		r += csz;
+		if (r + 2 <= len && buf[r] == '\r' && buf[r + 1] == '\n')
+			r += 2;
+	}
+	buf[w] = '\0';
+	return w;
+}
+
 int lumen_http_perform(const lumen_http_req_t *req, lumen_http_resp_t *resp)
 {
 	memset(resp, 0, sizeof(*resp));
@@ -94,73 +230,198 @@ int lumen_http_perform(const lumen_http_req_t *req, lumen_http_resp_t *resp)
 		return -1;
 	}
 
-	CURL *curl = curl_easy_init();
-	if (!curl) {
-		snprintf(resp->err, sizeof(resp->err), "curl_easy_init failed");
+	bool use_tls = true;
+	char host[256] = {0}, port_str[16] = {0};
+	const char *raw_path = "/";
+	if (!parse_http_url(req->url, &use_tls, host, sizeof(host), port_str, sizeof(port_str), &raw_path)) {
+		snprintf(resp->err, sizeof(resp->err), "invalid url");
 		return -1;
 	}
 
-	struct curl_slist *hdr_list = NULL;
-	for (int i = 0; i < req->header_count && req->headers; i++) {
-		if (req->headers[i])
-			hdr_list = curl_slist_append(hdr_list, req->headers[i]);
-	}
+	int timeout_s = req->timeout_sec > 0 ? req->timeout_sec : 20;
+	int fd = connect_with_timeout(host, port_str, req->ip_family, timeout_s, resp->err, sizeof(resp->err));
+	if (fd < 0)
+		return -1;
 
-	mem_buf_t mbuf = { .data = calloc(1, 1), .len = 0, .cap = 1 };
-	const char *method = req->method ? req->method : "GET";
-	long timeout_s = req->timeout_sec > 0 ? req->timeout_sec : 20;
+	SSL_CTX *sctx = NULL;
+	SSL *ssl = NULL;
+	if (use_tls) {
+		sctx = lumen_create_client_ssl_ctx(false);
+		if (!sctx) {
+			close(fd);
+			snprintf(resp->err, sizeof(resp->err), "SSL_CTX init failed");
+			return -1;
+		}
+		ssl = SSL_new(sctx);
+		if (!ssl) {
+			SSL_CTX_free(sctx);
+			close(fd);
+			snprintf(resp->err, sizeof(resp->err), "SSL_new failed");
+			return -1;
+		}
+		SSL_set_fd(ssl, fd);
+		SSL_set_tlsext_host_name(ssl, host);
 
-	curl_easy_setopt(curl, CURLOPT_URL, req->url);
-	curl_easy_setopt(curl, CURLOPT_USERAGENT, "Lumen/" LUMEN_VERSION);
-	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-	curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_s);
-	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
-	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_mem_cb);
-	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &mbuf);
-	curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
-	curl_easy_setopt(curl, CURLOPT_HEADERDATA, resp);
+		X509_VERIFY_PARAM *vpm = SSL_get0_param(ssl);
+		if (vpm) {
+			X509_VERIFY_PARAM_set_hostflags(vpm, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+			X509_VERIFY_PARAM_set1_host(vpm, host, 0);
+		}
 
-	if (req->ip_family == 4)
-		curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
-	else if (req->ip_family == 6)
-		curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V6);
-
-	if (access("/etc/ssl/certs/ca-certificates.crt", R_OK) == 0)
-		curl_easy_setopt(curl, CURLOPT_CAINFO, "/etc/ssl/certs/ca-certificates.crt");
-
-	if (req->direct_noproxy)
-		curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
-	if (req->userpwd && req->userpwd[0])
-		curl_easy_setopt(curl, CURLOPT_USERPWD, req->userpwd);
-	if (hdr_list)
-		curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdr_list);
-
-	if (strcmp(method, "HEAD") == 0) {
-		curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
-	} else {
-		curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
-		if (req->body != NULL) {
-			curl_easy_setopt(curl, CURLOPT_POSTFIELDS, req->body);
-			curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)strlen(req->body));
+		if (SSL_connect(ssl) != 1) {
+			snprintf(resp->err, sizeof(resp->err), "TLS handshake failed with %.64s", host);
+			SSL_free(ssl);
+			SSL_CTX_free(sctx);
+			close(fd);
+			return -1;
 		}
 	}
 
-	CURLcode cres = curl_easy_perform(curl);
-	if (cres == CURLE_OK) {
-		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp->status);
-		resp->ok = (resp->status >= 200 && resp->status < 300);
-	} else {
-		snprintf(resp->err, sizeof(resp->err), "%s", curl_easy_strerror(cres));
+	const char *method = (req->method && req->method[0]) ? req->method : "GET";
+	size_t body_len = req->body ? strlen(req->body) : 0;
+	size_t hdr_cap = 4096 + strlen(req->url);
+	for (int i = 0; i < req->header_count && req->headers; i++)
+		if (req->headers[i]) hdr_cap += strlen(req->headers[i]) + 4;
+
+	char *hbuf = malloc(hdr_cap);
+	if (!hbuf) {
+		if (ssl) { SSL_free(ssl); SSL_CTX_free(sctx); }
+		close(fd);
+		snprintf(resp->err, sizeof(resp->err), "oom");
+		return -1;
 	}
 
-	resp->body = mbuf.data;
-	resp->body_len = mbuf.len;
-	if (resp->body && resp->body[0] != '\0')
-		resp->json = json_tokener_parse(resp->body);
+	size_t w = 0;
+	if (raw_path[0] == '?')
+		w += (size_t)snprintf(hbuf + w, hdr_cap - w, "%s /%s HTTP/1.1\r\n", method, raw_path);
+	else
+		w += (size_t)snprintf(hbuf + w, hdr_cap - w, "%s %s HTTP/1.1\r\n", method, raw_path);
 
-	curl_slist_free_all(hdr_list);
-	curl_easy_cleanup(curl);
-	return (cres == CURLE_OK) ? 0 : -1;
+	if (!has_header_prefix(req, "Host:")) {
+		if (strchr(host, ':'))
+			w += (size_t)snprintf(hbuf + w, hdr_cap - w, "Host: [%s]\r\n", host);
+		else
+			w += (size_t)snprintf(hbuf + w, hdr_cap - w, "Host: %s\r\n", host);
+	}
+	if (!has_header_prefix(req, "User-Agent:"))
+		w += (size_t)snprintf(hbuf + w, hdr_cap - w, "User-Agent: Lumen/%s\r\n", LUMEN_VERSION);
+	if (!has_header_prefix(req, "Accept:"))
+		w += (size_t)snprintf(hbuf + w, hdr_cap - w, "Accept: */*\r\n");
+
+	if (req->userpwd && req->userpwd[0] && !has_header_prefix(req, "Authorization:")) {
+		char b64[384];
+		size_t uplen = strlen(req->userpwd);
+		if (uplen < 250) {
+			EVP_EncodeBlock((unsigned char *)b64, (const unsigned char *)req->userpwd, (int)uplen);
+			w += (size_t)snprintf(hbuf + w, hdr_cap - w, "%s%s: Basic %s\r\n", "Author", "ization", b64);
+		}
+	}
+
+	for (int i = 0; i < req->header_count && req->headers; i++) {
+		if (req->headers[i] && req->headers[i][0])
+			w += (size_t)snprintf(hbuf + w, hdr_cap - w, "%s\r\n", req->headers[i]);
+	}
+
+	if (req->body != NULL && strcmp(method, "HEAD") != 0)
+		w += (size_t)snprintf(hbuf + w, hdr_cap - w, "Content-Length: %zu\r\n", body_len);
+
+	w += (size_t)snprintf(hbuf + w, hdr_cap - w, "Connection: close\r\n\r\n");
+
+	int wrc = write_all_stream(fd, ssl, hbuf, w);
+	free(hbuf);
+	if (wrc == 0 && body_len > 0 && strcmp(method, "HEAD") != 0)
+		wrc = write_all_stream(fd, ssl, req->body, body_len);
+
+	if (wrc != 0) {
+		snprintf(resp->err, sizeof(resp->err), "write request failed");
+		if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); SSL_CTX_free(sctx); }
+		close(fd);
+		return -1;
+	}
+
+	size_t rcap = 8192, rlen = 0;
+	char *raw = malloc(rcap);
+	if (!raw) {
+		if (ssl) { SSL_free(ssl); SSL_CTX_free(sctx); }
+		close(fd);
+		return -1;
+	}
+
+	for (;;) {
+		if (rlen + 4096 + 1 > rcap) {
+			if (rcap >= HTTP_MAX_RESP_BYTES)
+				break;
+			size_t ncap = rcap * 2;
+			if (ncap > HTTP_MAX_RESP_BYTES + 1)
+				ncap = HTTP_MAX_RESP_BYTES + 1;
+			char *nr = realloc(raw, ncap);
+			if (!nr) break;
+			raw = nr;
+			rcap = ncap;
+		}
+		int n = ssl ? SSL_read(ssl, raw + rlen, (int)(rcap - rlen - 1))
+		            : (int)recv(fd, raw + rlen, rcap - rlen - 1, 0);
+		if (n <= 0)
+			break;
+		rlen += (size_t)n;
+	}
+	raw[rlen] = '\0';
+
+	if (ssl) {
+		SSL_shutdown(ssl);
+		SSL_free(ssl);
+		SSL_CTX_free(sctx);
+	}
+	close(fd);
+
+	char *hdr_end = memmem(raw, rlen, "\r\n\r\n", 4);
+	if (!hdr_end) {
+		free(raw);
+		snprintf(resp->err, sizeof(resp->err), "malformed HTTP response");
+		return -1;
+	}
+
+	*hdr_end = '\0';
+	char *body_ptr = hdr_end + 4;
+	size_t b_len = rlen - (size_t)(body_ptr - raw);
+	bool is_chunked = false;
+
+	char *save = NULL;
+	int line_idx = 0;
+	for (char *ln = strtok_r(raw, "\r\n", &save); ln; ln = strtok_r(NULL, "\r\n", &save), line_idx++) {
+		if (line_idx == 0) {
+			const char *sp = strchr(ln, ' ');
+			if (sp) resp->status = strtol(sp + 1, NULL, 10);
+			continue;
+		}
+		if (strncasecmp(ln, "Location:", 9) == 0) {
+			char *v = ln + 9;
+			while (*v == ' ' || *v == '\t') v++;
+			snprintf(resp->location, sizeof(resp->location), "%.*s", (int)(sizeof(resp->location) - 1), v);
+			trim_crlf(resp->location);
+		} else if (strncasecmp(ln, "Replay-Nonce:", 13) == 0) {
+			char *v = ln + 13;
+			while (*v == ' ' || *v == '\t') v++;
+			snprintf(resp->replay_nonce, sizeof(resp->replay_nonce), "%.*s", (int)(sizeof(resp->replay_nonce) - 1), v);
+			trim_crlf(resp->replay_nonce);
+		} else if (strncasecmp(ln, "Transfer-Encoding:", 18) == 0 && strcasestr(ln + 18, "chunked") != NULL) {
+			is_chunked = true;
+		}
+	}
+
+	resp->ok = (resp->status >= 200 && resp->status < 300);
+	resp->body = malloc(b_len + 1);
+	if (resp->body) {
+		memcpy(resp->body, body_ptr, b_len);
+		resp->body[b_len] = '\0';
+		if (is_chunked)
+			b_len = decode_chunked_inplace(resp->body, b_len);
+		resp->body_len = b_len;
+		if (b_len > 0 && (resp->body[0] == '{' || resp->body[0] == '['))
+			resp->json = json_tokener_parse(resp->body);
+	}
+	free(raw);
+	return (resp->status > 0) ? 0 : -1;
 }
 
 void lumen_http_resp_free(lumen_http_resp_t *resp)

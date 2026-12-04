@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-lumen
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=MIT
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
@@ -16,17 +16,18 @@ define Package/luci-app-lumen
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=LuCI Lightweight Pure-C Edge Gateway (Lumen)
-  DEPENDS:=+luci-base +rpcd +libopenssl +libcurl +libuci +libjson-c +kmod-nft-core +kmod-nft-nat +nftables-json +ca-bundle
+  DEPENDS:=+luci-base +rpcd +libopenssl +libuci +libjson-c +nftables-json +ca-bundle
   DEFAULT:=n
 endef
 
 define Package/luci-app-lumen/description
   Ultra-lightweight pure-C11 replacement for Lucky with native LuCI management
-  (zero extra web port) and .tar.gz backup/restore. Provides LAN IPv4 -> Public
-  IPv6 port relay (epoll + splice zero-copy TCP & stateful UDP), pure nftables
-  WAN/Hairpin DNAT & IPv6 forward/DNAT66 (hitting NPU flowtable offload),
-  OpenSSL 3 SNI/HTTP/HTTPS/WebSocket reverse proxy, 22 native DNS providers +
-  Callback DDNS, and RFC 8555 ACME v2 automatic TLS certificate issuance/renewal.
+  (zero extra web port) and .tar.gz backup/restore. Reuses firmware-builtin
+  OpenSSL 3 / libuci / libjson-c / nftables with zero extra library dependencies.
+  Provides LAN IPv4 -> Public IPv6 port relay (epoll + splice zero-copy TCP &
+  stateful UDP), pure nftables WAN/Hairpin DNAT & IPv6 forward/DNAT66 (hitting
+  NPU flowtable offload), OpenSSL 3 SNI/HTTP/HTTPS/WebSocket reverse proxy,
+  22 native DNS providers + Callback DDNS, and RFC 8555 ACME v2 auto-renewal.
 endef
 
 define Package/luci-app-lumen/conffiles
@@ -56,7 +57,7 @@ define Build/Compile
 		-ffunction-sections -fdata-sections \
 		$(addprefix $(PKG_BUILD_DIR)/,$(LUMEN_SRCS)) \
 		$(TARGET_LDFLAGS) -Wl,--gc-sections \
-		-lssl -lcrypto -lcurl -luci -ljson-c \
+		-lssl -lcrypto -luci -ljson-c \
 		-o $(PKG_BUILD_DIR)/lumend
 endef
 
@@ -105,12 +106,39 @@ define Package/luci-app-lumen/install
 	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/lumen/overview.js $(1)/www/luci-static/resources/view/lumen/overview.js
 endef
 
+define Package/luci-app-lumen/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || {
+	rm -f /tmp/luci-indexcache.*
+	rm -rf /tmp/luci-modulecache/
+	if [ -x /etc/uci-defaults/99-lumen-ucitrack ]; then
+		/etc/uci-defaults/99-lumen-ucitrack && rm -f /etc/uci-defaults/99-lumen-ucitrack
+	fi
+	/etc/init.d/rpcd reload >/dev/null 2>&1 || /etc/init.d/rpcd restart >/dev/null 2>&1 || true
+	/etc/init.d/lumen enable >/dev/null 2>&1 || true
+	/etc/init.d/lumen start >/dev/null 2>&1 || true
+}
+exit 0
+endef
+
+define Package/luci-app-lumen/prerm
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] && exit 0
+if [ "$${PKG_UPGRADE}" != "1" ]; then
+	/etc/init.d/lumen stop >/dev/null 2>&1 || true
+	/etc/init.d/lumen disable >/dev/null 2>&1 || true
+fi
+exit 0
+endef
+
 define Package/luci-app-lumen/postrm
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
 if [ "$${PKG_UPGRADE}" != "1" ]; then
 	nft delete table inet lumen >/dev/null 2>&1 || true
 	rm -rf /var/run/lumen
+	rm -f /tmp/luci-indexcache.*
+	rm -rf /tmp/luci-modulecache/
 fi
 exit 0
 endef
