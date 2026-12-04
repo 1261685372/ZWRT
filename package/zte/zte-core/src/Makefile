@@ -52,25 +52,25 @@ zte-core: $(CORE_OBJS)
 sqm-npu-autorate.o: sqm_ext/sqm-npu-autorate.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
 
-pon_uci_cfg.o: pon_ext/uci_cfg.c
+pon_uci_cfg.o: pon_ext/uci_cfg.c pon_ext/zte_pond.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
 
-pon_omci_mib.o: pon_ext/omci_mib.c
+pon_omci_mib.o: pon_ext/omci_mib.c pon_ext/zte_pond.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
 
-pon_omci_flow.o: pon_ext/omci_flow.c
+pon_omci_flow.o: pon_ext/omci_flow.c pon_ext/zte_pond.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
 
-pon_epon_oam.o: pon_ext/epon_oam.c
+pon_epon_oam.o: pon_ext/epon_oam.c pon_ext/zte_pond.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
 
-pon_main.o: pon_ext/main.c
+pon_main.o: pon_ext/main.c pon_ext/zte_pond.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
 
-pon_ponctl.o: pon_ext/ponctl.c
+pon_ponctl.o: pon_ext/ponctl.c pon_ext/zte_pond.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
 
-pon_calibrate.o: pon_calibrate.c zte_core.h
+pon_calibrate.o: pon_calibrate.c zte_core.h pon_ext/zte_pond.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
 
 zte-fwslot.o: fwslot_ext/zte-fwslot.c

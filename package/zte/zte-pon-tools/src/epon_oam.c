@@ -118,26 +118,98 @@ void zte_oam_reset_state(struct zte_pond_ctx *ctx)
 	ctx->next_oam_keepalive_ms = 0;
 }
 
+#ifdef __linux__
+static bool netdev_is_iff_up(const char *ifname)
+{
+	char path[96], buf[32];
+	unsigned long flags;
+	char *endp = NULL;
+	ssize_t n;
+	int fd;
+
+	if (!ifname || !ifname[0])
+		return false;
+	if ((size_t)snprintf(path, sizeof(path), "/sys/class/net/%s/flags",
+			     ifname) >= sizeof(path))
+		return false;
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	n = read(fd, buf, sizeof(buf) - 1U);
+	close(fd);
+	if (n <= 0)
+		return false;
+	buf[n] = '\0';
+	flags = strtoul(buf, &endp, 0);
+	if (endp == buf)
+		return false;
+	return (flags & (unsigned long)IFF_UP) != 0UL;
+}
+
+static bool mac_is_valid_unicast(const uint8_t mac[6])
+{
+	if ((mac[0] & 0x01U) != 0U)
+		return false;
+	return (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0U;
+}
+#endif
+
 int zte_oam_open_socket(struct zte_pond_ctx *ctx)
 {
 #ifdef __linux__
 	struct ifreq ifr;
 	struct sockaddr_ll sll;
 	struct packet_mreq mreq;
-	int fd, fl;
+	socklen_t slen;
+	int fd, fl, so_err = 0;
+	int sock_type = SOCK_RAW;
 
-	if (!ctx)
+	if (!ctx || !ctx->cfg.netdev[0])
 		return -EINVAL;
 	if (ctx->oam_fd >= 0)
 		return 0;
 
-	fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_SLOW));
+	/*
+	 * Fast sysfs pre-check avoids allocating an AF_PACKET socket (and any
+	 * sklist_lock / RCU teardown work) while the PON netdev is DOWN or
+	 * not yet registered.
+	 */
+	if (!netdev_is_iff_up(ctx->cfg.netdev))
+		return -ENETDOWN;
+
+#ifdef SOCK_NONBLOCK
+	sock_type |= SOCK_NONBLOCK;
+#endif
+#ifdef SOCK_CLOEXEC
+	sock_type |= SOCK_CLOEXEC;
+#endif
+	/*
+	 * Pass protocol=0 on socket() and bind ETH_P_SLOW atomically in bind():
+	 * passing htons(ETH_P_SLOW) to socket() would register an all-netdev
+	 * wildcard hook first (capturing 0x8809 frames from LAN ports and
+	 * forcing __unregister_prot_hook -> synchronize_net() on bind/close).
+	 */
+	fd = socket(AF_PACKET, sock_type, 0);
 	if (fd < 0)
 		return -errno;
 
 	fl = fcntl(fd, F_GETFL, 0);
-	if (fl >= 0)
-		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	if (fl >= 0 && !(fl & O_NONBLOCK))
+		(void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+	memset(&ifr, 0, sizeof(ifr));
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ctx->cfg.netdev);
+	if (ioctl(fd, SIOCGIFFLAGS, &ifr) < 0) {
+		int err = -errno;
+
+		close(fd);
+		return err;
+	}
+	if (!(ifr.ifr_flags & IFF_UP)) {
+		close(fd);
+		return -ENETDOWN;
+	}
 
 	memset(&ifr, 0, sizeof(ifr));
 	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ctx->cfg.netdev);
@@ -149,8 +221,15 @@ int zte_oam_open_socket(struct zte_pond_ctx *ctx)
 	}
 	ctx->oam_ifindex = ifr.ifr_ifindex;
 
-	if (!ctx->cfg.pon_mac_set && ioctl(fd, SIOCGIFHWADDR, &ifr) == 0)
-		memcpy(ctx->local_mac, ifr.ifr_hwaddr.sa_data, 6);
+	memset(&ifr, 0, sizeof(ifr));
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ctx->cfg.netdev);
+	if (!ctx->cfg.pon_mac_set && ioctl(fd, SIOCGIFHWADDR, &ifr) == 0) {
+		uint8_t hw_mac[6];
+
+		memcpy(hw_mac, ifr.ifr_hwaddr.sa_data, 6U);
+		if (mac_is_valid_unicast(hw_mac))
+			memcpy(ctx->local_mac, hw_mac, 6U);
+	}
 
 	memset(&sll, 0, sizeof(sll));
 	sll.sll_family = AF_PACKET;
@@ -161,6 +240,18 @@ int zte_oam_open_socket(struct zte_pond_ctx *ctx)
 
 		close(fd);
 		return err;
+	}
+
+	/*
+	 * Guard the narrow SMP window where the interface transitions DOWN
+	 * between SIOCGIFFLAGS and packet_do_bind(), which returns 0 from
+	 * bind() while latching sk->sk_err = ENETDOWN.
+	 */
+	slen = (socklen_t)sizeof(so_err);
+	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 &&
+	    so_err != 0) {
+		close(fd);
+		return -so_err;
 	}
 
 	memset(&mreq, 0, sizeof(mreq));
@@ -180,10 +271,13 @@ int zte_oam_open_socket(struct zte_pond_ctx *ctx)
 
 void zte_oam_close_socket(struct zte_pond_ctx *ctx)
 {
-	if (ctx && ctx->oam_fd >= 0) {
+	if (!ctx)
+		return;
+	if (ctx->oam_fd >= 0) {
 		close(ctx->oam_fd);
 		ctx->oam_fd = -1;
 	}
+	ctx->oam_ifindex = 0;
 }
 
 static int oam_send_frame(struct zte_pond_ctx *ctx, uint16_t flags,
@@ -223,21 +317,33 @@ static int oam_send_frame(struct zte_pond_ctx *ctx, uint16_t flags,
 	}
 
 #ifdef __linux__
-	if (ctx->oam_fd >= 0) {
+	if (ctx->oam_fd >= 0 && ctx->oam_ifindex > 0) {
 		struct sockaddr_ll sll;
 		ssize_t n;
 
 		memset(&sll, 0, sizeof(sll));
 		sll.sll_family = AF_PACKET;
+		sll.sll_protocol = htons(ETH_P_SLOW);
 		sll.sll_ifindex = ctx->oam_ifindex;
 		sll.sll_halen = 6;
 		memcpy(sll.sll_addr, g_slow_proto_mac, 6);
 
-		n = sendto(ctx->oam_fd, frame, len, 0,
+		n = sendto(ctx->oam_fd, frame, len, MSG_DONTWAIT,
 			   (struct sockaddr *)&sll, sizeof(sll));
-		if (n > 0)
+		if (n > 0) {
 			ctx->tx_messages++;
-		return n < 0 ? -errno : 0;
+			return 0;
+		}
+		if (n < 0) {
+			int err = errno;
+
+			if (err == ENETDOWN || err == ENXIO || err == ENODEV) {
+				zte_oam_close_socket(ctx);
+				ctx->next_oam_open_ms = zte_mono_ms() + 1000ULL;
+			}
+			return -err;
+		}
+		return 0;
 	}
 #endif
 	return -ENETDOWN;

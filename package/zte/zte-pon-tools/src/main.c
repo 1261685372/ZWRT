@@ -586,6 +586,17 @@ static void pon_leds_update_net(struct zte_pond_ctx *ctx)
 			  ctx->led_net_uci_owned);
 }
 
+static void try_open_oam_socket(struct zte_pond_ctx *ctx, uint64_t now_ms)
+{
+	if (!ctx->cfg.enabled || !zte_mode_is_epon(ctx->cfg.pon_mode) ||
+	    ctx->oam_fd >= 0 || now_ms < ctx->next_oam_open_ms)
+		return;
+	if (zte_oam_open_socket(ctx) == 0)
+		ctx->next_oam_open_ms = 0;
+	else
+		ctx->next_oam_open_ms = now_ms + 1000ULL;
+}
+
 static void sync_kernel_state(struct zte_pond_ctx *ctx)
 {
 	struct zte_pon_info info;
@@ -617,8 +628,11 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 		}
 
 		if (mpcp_up) {
-			if (ctx->oam_fd < 0)
-				(void)zte_oam_open_socket(ctx);
+			if (ctx->last_onu_state < 5U) {
+				load_local_mac(ctx);
+				ctx->next_oam_open_ms = 0;
+			}
+			try_open_oam_socket(ctx, zte_mono_ms());
 			if (ctx->last_onu_state < 5U) {
 				zte_oam_reset_state(ctx);
 				ctx->auth_status = -1;
@@ -807,20 +821,24 @@ static void drain_omci_channel(struct zte_pond_ctx *ctx)
 static void reload_runtime_cfg(struct zte_pond_ctx *ctx, const char *pon_cfg_path)
 {
 	struct zte_uci_cfg new_cfg;
-	uint8_t old_mode = ctx->cfg.pon_mode;
-	bool was_epon = zte_mode_is_epon(old_mode);
+	char old_netdev[sizeof(ctx->cfg.netdev)];
 
+	snprintf(old_netdev, sizeof(old_netdev), "%s", ctx->cfg.netdev);
 	(void)zte_load_factory_info(&ctx->fac, false);
 	(void)zte_load_uci_cfg(pon_cfg_path, "/etc/config/zte-pon",
 			       &ctx->fac, &new_cfg);
 	ctx->cfg = new_cfg;
 	load_local_mac(ctx);
 
-	if (was_epon != zte_mode_is_epon(ctx->cfg.pon_mode)) {
-		if (was_epon)
-			zte_oam_close_socket(ctx);
-		else
-			(void)zte_oam_open_socket(ctx);
+	if (!ctx->cfg.enabled || !zte_mode_is_epon(ctx->cfg.pon_mode) ||
+	    strcmp(old_netdev, ctx->cfg.netdev) != 0) {
+		zte_oam_close_socket(ctx);
+		ctx->next_oam_open_ms = 0;
+	}
+	if (ctx->cfg.enabled && zte_mode_is_epon(ctx->cfg.pon_mode) &&
+	    ctx->oam_fd < 0) {
+		ctx->next_oam_open_ms = 0;
+		try_open_oam_socket(ctx, zte_mono_ms());
 	}
 
 	if (!ctx->channel_available) {
@@ -1052,20 +1070,25 @@ int main(int argc, char **argv)
 				sync_kernel_state(ctx);
 				drain_omci_channel(ctx);
 			}
-		} else if (!ctx->cfg.enabled && ctx->pon_fd >= 0) {
-			close(ctx->pon_fd);
-			ctx->pon_fd = -1;
+		} else if (!ctx->cfg.enabled &&
+			   (ctx->pon_fd >= 0 || ctx->oam_fd >= 0)) {
+			if (ctx->pon_fd >= 0) {
+				close(ctx->pon_fd);
+				ctx->pon_fd = -1;
+			}
+			zte_oam_close_socket(ctx);
+			ctx->next_oam_open_ms = 0;
 			ctx->channel_available = false;
 			ctx->service_ready = false;
 			pon_leds_apply(ctx, 0, 0, 0);
 			snprintf(ctx->backend_state, sizeof(ctx->backend_state), "disabled");
 		}
 
-		if (ctx->cfg.enabled && zte_mode_is_epon(ctx->cfg.pon_mode) &&
-		    ctx->oam_fd < 0)
-			(void)zte_oam_open_socket(ctx);
-
 		now_ms = zte_mono_ms();
+		if (ctx->cfg.enabled && zte_mode_is_epon(ctx->cfg.pon_mode))
+			try_open_oam_socket(ctx, now_ms);
+		else if (ctx->oam_fd >= 0)
+			zte_oam_close_socket(ctx);
 		ensure_ipc_server_alive(ctx, sock_path, now_ms);
 		if (ctx->pon_fd >= 0 && now_ms >= ctx->next_led_poll_ms) {
 			ctx->next_led_poll_ms = now_ms + 1000ULL;
@@ -1142,13 +1165,33 @@ int main(int argc, char **argv)
 			}
 		}
 
-		if (oam_slot >= 0 && (pfds[oam_slot].revents & POLLIN)) {
-			(void)zte_oam_handle_rx(ctx);
-			push_auth_state_to_kernel(ctx);
+		if (oam_slot >= 0) {
+			short rev = pfds[oam_slot].revents;
+			int rx_rc = 0;
+
+			if (rev & POLLIN) {
+				rx_rc = zte_oam_handle_rx(ctx);
+				push_auth_state_to_kernel(ctx);
+			}
+			if ((rev & (POLLERR | POLLHUP | POLLNVAL)) || rx_rc < 0) {
+				zte_oam_close_socket(ctx);
+				ctx->next_oam_open_ms = zte_mono_ms() + 1000ULL;
+			}
 		}
 
-		if (sock_slot >= 0 && (pfds[sock_slot].revents & POLLIN))
-			handle_ipc_accept(ctx, pon_cfg_path);
+		if (sock_slot >= 0) {
+			short rev = pfds[sock_slot].revents;
+
+			if (rev & POLLIN)
+				handle_ipc_accept(ctx, pon_cfg_path);
+			if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
+				if (ctx->sock_fd >= 0) {
+					close(ctx->sock_fd);
+					ctx->sock_fd = -1;
+				}
+				ctx->next_sock_check_ms = 0;
+			}
+		}
 
 		if (zte_mode_is_epon(ctx->cfg.pon_mode))
 			zte_oam_periodic(ctx, zte_mono_ms());

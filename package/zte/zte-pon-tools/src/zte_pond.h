@@ -385,6 +385,7 @@ struct zte_pond_ctx {
 	uint64_t next_sock_check_ms;
 	int oam_fd;
 	int oam_ifindex;
+	uint64_t next_oam_open_ms;
 	uint8_t local_mac[6];
 
 	uint32_t last_state_seq;
