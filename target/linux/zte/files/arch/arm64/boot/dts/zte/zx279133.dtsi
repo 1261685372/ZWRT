@@ -718,8 +718,14 @@
 		      <0x0 0x2f800000 0x0 0x800000>,
 		      <0x0 0x10e00000 0x0 0x4>,
 		      <0x0 0x10e00000 0x0 0x10000>,
-		      <0x0 0x10e10000 0x0 0x10000>;
-		reg-names = "csr", "phy", "dbi", "config", "msi", "sys", "top";
+		      <0x0 0x10e10000 0x0 0x10000>,
+		      <0x0 0x00600060 0x0 0x4>;
+		reg-names = "csr", "phy", "dbi", "config", "msi", "sys", "top", "spimode";
+		clocks = <&topcrm ZX279133_TOPCRM_CLK_PCIE_PCLK>,
+			 <&topcrm ZX279133_TOPCRM_CLK_PCIE_CCI_ACLK>;
+		clock-names = "pclk", "cci_aclk";
+		resets = <&top_reset ZX279133_TOP_RESET_PCIE_PHY>;
+		reset-names = "phy";
 		ranges = <0x01000000 0x0 0x2f000000 0x0 0x2f000000 0x0 0x00100000>,
 			 <0x02000000 0x0 0x20000000 0x0 0x20000000 0x0 0x0f000000>;
 		dma-ranges = <0x42000000 0x0 0x80000000 0x0 0x80000000 0x0 0x40000000>;
@@ -767,8 +773,14 @@
 		      <0x0 0x3f800000 0x0 0x800000>,
 		      <0x0 0x10e00004 0x0 0x4>,
 		      <0x0 0x10e00000 0x0 0x10000>,
-		      <0x0 0x10e10000 0x0 0x10000>;
-		reg-names = "csr", "phy", "dbi", "config", "msi", "sys", "top";
+		      <0x0 0x10e10000 0x0 0x10000>,
+		      <0x0 0x0060006c 0x0 0x4>;
+		reg-names = "csr", "phy", "dbi", "config", "msi", "sys", "top", "spimode";
+		clocks = <&topcrm ZX279133_TOPCRM_CLK_PCIE_PCLK>,
+			 <&topcrm ZX279133_TOPCRM_CLK_PCIE_CCI_ACLK>;
+		clock-names = "pclk", "cci_aclk";
+		resets = <&top_reset ZX279133_TOP_RESET_PCIE_PHY>;
+		reset-names = "phy";
 		ranges = <0x01000000 0x0 0x3f000000 0x0 0x3f000000 0x0 0x00100000>,
 			 <0x02000000 0x0 0x30000000 0x0 0x30000000 0x0 0x0f000000>;
 		dma-ranges = <0x42000000 0x0 0x80000000 0x0 0x80000000 0x0 0x40000000>;
@@ -782,9 +794,9 @@
 		status = "disabled";
 	};
 
-	woe: woe@19240000 {
+	woe: woe@19200000 {
 		compatible = "zte,zx279133-woe", "zte,zx279133-woe-ddr";
-		reg = <0x0 0x19240000 0x0 0x80000>;
+		reg = <0x0 0x19200000 0x0 0x80000>;
 		interrupts = <GIC_SPI 172 IRQ_TYPE_LEVEL_HIGH>,
 			     <GIC_SPI 173 IRQ_TYPE_LEVEL_HIGH>;
 		status = "disabled";

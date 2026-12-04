@@ -331,7 +331,7 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
  obj-y					+= actions/
 --- /dev/null
 +++ b/drivers/clk/clk-zx279133.c
-@@ -0,0 +1,1445 @@
+@@ -0,0 +1,1460 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -368,7 +368,7 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +#define ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL	0x44
 +#define ZX279133_TOPCRM_PON_GATE_CTRL	0x48
 +#define ZX279133_TOPCRM_BUS_DIV_CTRL	0x5c
-+#define ZX279133_TOPCRM_NUM_CLKS	(ZX279133_TOPCRM_CLK_SEC_WCLK + 1)
++#define ZX279133_TOPCRM_NUM_CLKS	(ZX279133_TOPCRM_CLK_PCIE_CCI_ACLK + 1)
 +#define ZX279133_UART0_CLK_CTRL	0x24
 +#define ZX279133_UART_PCLK_GATE	0
 +#define ZX279133_UART_WCLK_GATE	1
@@ -415,6 +415,7 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +#define ZX279133_TOPCRM_SPIFC_GATE_BIT	16
 +#define ZX279133_TOPCRM_USB_GATE_CTRL	0x3c
 +#define ZX279133_TOPCRM_USB_GATE_FLAGS	0
++#define ZX279133_TOPCRM_PCIE_GATE_FLAGS	CLK_IGNORE_UNUSED
 +#define ZX279133_LSP_SPIFC_CLK_CTRL	0x2c
 +#define ZX279133_LSP_SPIFC_PCLK_GATE	0
 +#define ZX279133_LSP_SPIFC_WCLK_GATE	1
@@ -701,6 +702,20 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +		.reg_offset = ZX279133_TOPCRM_GATE_CTRL,
 +		.bit_idx = 29,
 +		.parent = ZX279133_PARENT_SEC_WCLK_MUX,
++	},
++	[ZX279133_TOPCRM_CLK_PCIE_PCLK] = {
++		.name = "pcie_pclk",
++		.flags = ZX279133_TOPCRM_PCIE_GATE_FLAGS,
++		.reg_offset = ZX279133_TOPCRM_USB_GATE_CTRL,
++		.bit_idx = 0,
++		.parent = ZX279133_PARENT_SYS_PCLK,
++	},
++	[ZX279133_TOPCRM_CLK_PCIE_CCI_ACLK] = {
++		.name = "pcie_cci_aclk",
++		.flags = ZX279133_TOPCRM_PCIE_GATE_FLAGS,
++		.reg_offset = ZX279133_TOPCRM_USB_GATE_CTRL,
++		.bit_idx = 1,
++		.parent = ZX279133_PARENT_CCI_ACLK,
 +	},
 +};
 +
@@ -1809,7 +1824,7 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +#endif
 --- /dev/null
 +++ b/include/dt-bindings/clock/zte,zx279133-topcrm.h
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,40 @@
 +/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
 +#ifndef _DT_BINDINGS_CLOCK_ZTE_ZX279133_TOPCRM_H
 +#define _DT_BINDINGS_CLOCK_ZTE_ZX279133_TOPCRM_H
@@ -1846,6 +1861,8 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +#define ZX279133_TOPCRM_CLK_IPSEC_ACLK		29
 +#define ZX279133_TOPCRM_CLK_SEC_HCLK		30
 +#define ZX279133_TOPCRM_CLK_SEC_WCLK		31
++#define ZX279133_TOPCRM_CLK_PCIE_PCLK		32
++#define ZX279133_TOPCRM_CLK_PCIE_CCI_ACLK	33
 +
 +#endif
 --- /dev/null
@@ -1866,7 +1883,7 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +#endif
 --- /dev/null
 +++ b/include/dt-bindings/reset/zte,zx279133-topcrm.h
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,13 @@
 +/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
 +#ifndef _DT_BINDINGS_RESET_ZTE_ZX279133_TOPCRM_H
 +#define _DT_BINDINGS_RESET_ZTE_ZX279133_TOPCRM_H
@@ -1876,6 +1893,7 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +#define ZX279133_LOCAL_RESET_UNI_SERDES_RX	4
 +#define ZX279133_LOCAL_RESET_UNI_SERDES_TX	5
 +
++#define ZX279133_TOP_RESET_PCIE_PHY		6
 +#define ZX279133_TOP_RESET_IPSEC		13
 +
 +#endif

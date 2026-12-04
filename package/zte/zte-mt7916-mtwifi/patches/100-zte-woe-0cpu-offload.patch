@@ -1,0 +1,1783 @@
+From: ZWRT <zwrt@local>
+Subject: [PATCH] mt_wifi: add ZTE ZX279132/ZX279133 0-CPU hardware WOE offload adapter
+
+Phase B (Issue #49 Pillars 1-3 + P0 fixes):
+- Direct-mapped coherent RX slab + lockless SPSC via 428 zte_woe_rx_slab_*
+  (eliminates PA hash, page_frag_alloc/free, dma_sync, and SER double-free).
+- Silicon-verified BE32 0x62/0x63 RX punt parsing + source_port 50/51 band
+  mapping + serialized per-band rx_punt_tasklet (never calls asic_rx_pkt_process
+  unlocked from IDM NAPI).
+- R4/R5/R5_PCI1 depth bumped to 2048; masks T18_DONE/T19_DONE under HW TX
+  doorbell; programs WFDMA DELAY_INT (RX_DATA 64/400us, TX_FREE_DONE 16/200us)
+  and protects it from pci_dynamic_dly_int_adjust().
+- Hooks unbind_rings at top of pci_reset_txrx_ring_mem(), polls SER TX/RX
+  readiness, rolls back CPU TXD on DMAD alloc failure, fixes TX_FRAG_FRAME
+  write_first_buf() ordering, switches free_txd to locked zte_woe_sync_tx_done(),
+  and hooks bar_process() -> zte_woe_ba_bar_ssn_update().
+
+--- a/mt_wifi/chips/mt7916.c
++++ b/mt_wifi/chips/mt7916.c
+@@ -250,7 +250,11 @@
+ 	{
+ 	 .hw_desc_base = MT_DMA0_R4_RING_BASE,
+ 	 .hw_int_mask = MT_INT_DMA0_R4_DONE,
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	 .ring_size = 2048,
++#else
+ 	 .ring_size = 1536,
++#endif
+ 	 .ring_attr = HIF_RX_DATA,
+ 	 .band_idx = BAND0_RX_PCIE0,
+ 	 .delay_int_en = TRUE,
+@@ -269,7 +273,11 @@
+ 	{
+ 	 .hw_desc_base = MT_DMA0_R5_RING_BASE,
+ 	 .hw_int_mask = MT_INT_DMA0_R5_DONE,
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	 .ring_size = 2048,
++#else
+ 	 .ring_size = 1536,
++#endif
+ 	 .ring_attr = HIF_RX_DATA,
+ 	 .band_idx = BAND1_RX_PCIE0,
+ 	 .delay_int_en = TRUE,
+@@ -350,7 +358,11 @@
+ 	{
+ 	 .hw_desc_base = MT_DMA0_R5_PCI1_RING_BASE,
+ 	 .hw_int_mask = MT_INT1_DMA0_R5_DONE,
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	 .ring_size = 2048,
++#else
+ 	 .ring_size = 1536,
++#endif
+ 	 .ring_attr = HIF_RX_DATA,
+ 	 .band_idx = BAND1_RX_PCIE1,
+ 	 .delay_int_en = TRUE,
+--- a/mt_wifi/embedded/common/ba_action.c
++++ b/mt_wifi/embedded/common/ba_action.c
+@@ -1577,6 +1577,9 @@
+ 	/* resource management */
+ 	if (!ba_resrc_rec_del(pAd, Wcid, TID))
+ 		return;
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	zte_woe_mtwifi_ba_del(pAd, pAd->MacTab.Content[Wcid].wdev, Wcid, TID);
++#endif
+ 
+ #ifdef WF_RESET_SUPPORT
+ 	if (pAd->wf_reset_in_progress == TRUE)
+@@ -1702,9 +1705,14 @@
+ 	amsdu_supprot = (ppdu->rx_amsdu_in_ampdu_support) ? pAddreqFrame->BaParm.AMSDUSupported : 0;
+ 
+ 	/* resource management */
+-	if (ba_resrc_rec_add(pAd, pMacEntry->wcid, pAddreqFrame->BaParm.TID, pAddreqFrame->TimeOutValue, rec_ba_wsize))
++	if (ba_resrc_rec_add(pAd, pMacEntry->wcid, pAddreqFrame->BaParm.TID, pAddreqFrame->TimeOutValue, rec_ba_wsize)) {
+ 		Status = MLME_SUCCESS;
+-	else
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++		zte_woe_mtwifi_ba_add(pAd, pMacEntry->wdev, pMacEntry->wcid,
++				      pAddreqFrame->BaParm.TID, rec_ba_wsize,
++				      pAddreqFrame->BaStartSeq.field.StartSeq);
++#endif
++	} else
+ 		Status = MLME_REQUEST_WITH_INVALID_PARAM;
+ 
+ send_response:
+@@ -1915,6 +1923,10 @@
+ 	NdisGetSystemUpTime(&Now32);
+ 	amsdu_sanity(pAd, pFrame->BAStartingSeq.field.StartSeq, FIRST_AMSDU_FORMAT, pBAEntry, Now32);
+ 	tr_cnt->bar_cnt++;
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	zte_woe_mtwifi_ba_bar(pAd, pAd->MacTab.Content[Wcid].wdev, Wcid, TID,
++			      pFrame->BAStartingSeq.field.StartSeq);
++#endif
+ 
+ 	if ((ba_ctl->dbg_flag & SN_HISTORY) && (pBAEntry->ba_rec_dbg)) {
+ 		if (ba_ctl->dbg_flag & SN_RECORD_BASIC) {
+--- a/mt_wifi/embedded/common/cmm_mac_pci.c
++++ b/mt_wifi/embedded/common/cmm_mac_pci.c
+@@ -725,6 +725,13 @@
+ 	else
+ 		dma_cb->DmaBuf.AllocSize = write_first_buf(pAd, pTxBlk, pDMAHeaderBufVA);
+ 
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	if (zte_woe_mtwifi_is_tx_ring(pAd, pTxBlk->resource_idx))
++		return zte_woe_mtwifi_write_cpu_tx(pAd, pTxBlk,
++						   dma_cb->DmaBuf.AllocSize,
++						   bIsLast, FreeNumber);
++#endif
++
+ #ifndef RT_BIG_ENDIAN
+ 	pTxD = (TXD_STRUC *)dma_cb->AllocVa;
+ #else
+@@ -1065,6 +1072,9 @@
+ 		offset = tx_ring->hw_desc_base;
+ 		tx_ring_size = tx_ring->ring_size;
+ 		phy_addr = RTMP_GetPhysicalAddressLow(tx_ring->Cell[0].AllocPa);
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++		zte_woe_mtwifi_cfg_tx_ring(pAd, tx_ring, &phy_addr, &tx_ring_size);
++#endif
+ 		mtd_asic_cfg_hif_tx_ring(pAd, tx_ring, phy_addr, tx_ring_size);
+ 		MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_DEBUG,
+ 			"-->TX_RING_%d[0x%x]: Attr:%d, Base=0x%x, Cnt=%d!\n",
+@@ -1088,6 +1098,9 @@
+ 		HIF_IO_WRITE32(pAd->hdev_ctrl, rx_ring->hw_desc_base, phy_addr);
+ 		HIF_IO_WRITE32(pAd->hdev_ctrl, rx_ring->hw_cidx_addr, rx_ring->RxCpuIdx);
+ 		HIF_IO_WRITE32(pAd->hdev_ctrl, rx_ring->hw_cnt_addr, RxRingSize);
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++		zte_woe_mtwifi_bind_rx_ring(pAd, rx_ring);
++#endif
+ 		MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_DEBUG, "-->RX_RING_%d[0x%x]: Base=0x%x, Cnt=%d\n",
+ 				 i, rx_ring->hw_desc_base, phy_addr, RxRingSize);
+ 	}
+--- a/mt_wifi/embedded/common/hif_pci.c
++++ b/mt_wifi/embedded/common/hif_pci.c
+@@ -3554,6 +3554,11 @@
+ 
+ 	RxProcessed = RxPending = 0;
+ 
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	if (zte_woe_mtwifi_rx_dma_done(pAd, resource_idx))
++		return FALSE;
++#endif
++
+ 	RTMP_SEM_LOCK(lock);
+ 
+ 	while (1) {
+@@ -3653,6 +3658,11 @@
+ 
+ 	RxProcessed = RxPending = 0;
+ 
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	if (zte_woe_mtwifi_rx_dma_done(pAd, resource_idx))
++		return FALSE;
++#endif
++
+ 	RTMP_SEM_LOCK(lock);
+ #ifdef KERNEL_RPS_ADJUST
+ 	if (pAd->ixia_mode_ctl.mode_entered)
+@@ -3769,6 +3779,11 @@
+ 
+ 	RxProcessed = RxPending = 0;
+ 
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	if (zte_woe_mtwifi_rx_dma_done(pAd, resource_idx))
++		return FALSE;
++#endif
++
+ 	RTMP_SEM_LOCK(lock);
+ 
+ 	while (1) {
+@@ -4417,6 +4432,12 @@
+ 	NDIS_SPIN_LOCK *lock;
+ 
+ 	tx_ring = pci_get_tx_ring_by_ridx(hif, resource_idx);
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	if (zte_woe_mtwifi_is_tx_ring(pAd, resource_idx)) {
++		zte_woe_mtwifi_free_txd(pAd, resource_idx);
++		return FALSE;
++	}
++#endif
+ 	lock = &tx_ring->tx_done_lock;
+ 	tx_ring_size = tx_ring->ring_size;
+ 
+@@ -4824,6 +4845,10 @@
+ 	UINT16 tx_ring_size = 0;
+ 	struct _RTMP_ADAPTER *ad = hc_get_hdev_privdata(hdev_ctrl);
+ 
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	zte_woe_mtwifi_unbind_rings(ad);
++#endif
++
+ 	/* Free Tx Ring Packet*/
+ 	for (index = 0; index < num_of_tx_ring; index++) {
+ 		struct hif_pci_tx_ring *tx_ring = pci_get_tx_ring_by_ridx(hif, index);
+@@ -5866,6 +5891,12 @@
+ 	struct hif_pci_tx_ring *tx_ring = pci_get_tx_ring_by_ridx(hif, resource_idx);
+ 	NDIS_SPIN_LOCK *lock = &tx_ring->tx_lock;
+ 
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	if (zte_woe_mtwifi_is_tx_ring(pAd, resource_idx)) {
++		zte_woe_mtwifi_kick_cpu_tx(pAd, resource_idx);
++		return;
++	}
++#endif
+ 	RTMP_IRQ_LOCK(lock, flags);
+ #if defined(CTXD_SCATTER_AND_GATHER) || defined(CTXD_MEM_CPY)
+ 	if (hif->main_hif_chip->max_ctxd_agg_num > 1)
+@@ -5909,6 +5940,14 @@
+ 	UINT16 tx_ring_size = tx_ring->ring_size;
+ 	NDIS_SPIN_LOCK *lock = &tx_ring->tx_lock;
+ 
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	{
++		struct _RTMP_ADAPTER *ad = hc_get_hdev_privdata(hdev_ctrl);
++
++		if (zte_woe_mtwifi_is_tx_ring(ad, resource_idx))
++			return zte_woe_mtwifi_tx_free_num(ad, resource_idx);
++	}
++#endif
+ 	RTMP_IRQ_LOCK(lock, flags);
+ 	free_num = tx_ring->TxSwFreeIdx > tx_ring->TxCpuIdx ?
+ 			   tx_ring->TxSwFreeIdx - tx_ring->TxCpuIdx - 1 :
+@@ -6572,6 +6611,10 @@
+ 	struct hif_pci_tx_ring *tx_ring = pci_get_tx_ring_by_ridx(hif, resource_idx);
+ 	UINT16 tx_ring_size = tx_ring->ring_size;
+ 
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	if (zte_woe_mtwifi_is_tx_ring(pAd, resource_idx))
++		return zte_woe_mtwifi_tx_free_num(pAd, resource_idx);
++#endif
+ 	free_num = tx_ring->TxSwFreeIdx > tx_ring->TxCpuIdx ?
+ 			   tx_ring->TxSwFreeIdx - tx_ring->TxCpuIdx - 1 :
+ 			   tx_ring->TxSwFreeIdx + tx_ring_size - tx_ring->TxCpuIdx - 1;
+@@ -6670,6 +6713,11 @@
+ 	if ((tx_tp_mbps + rx_tp_mbps) == 0)
+ 		return NDIS_STATUS_SUCCESS;
+ 
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	if (zte_woe_mtwifi_is_active(hc_get_hdev_privdata(hdev_ctrl)))
++		return NDIS_STATUS_SUCCESS;
++#endif
++
+ 	/* WPDMA/WFDMA TX */
+ 
+ 	/* WPDMA/WFDMA RX */
+--- a/mt_wifi/embedded/common/rtmp_init.c
++++ b/mt_wifi/embedded/common/rtmp_init.c
+@@ -340,6 +340,9 @@
+ INT32 WfHifSysExit(RTMP_ADAPTER *pAd)
+ {
+ 
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	zte_woe_mtwifi_exit(pAd);
++#endif
+ 	WLAN_HOOK_CALL(WLAN_HOOK_HIF_EXIT, pAd, NULL);
+ 	hif_reset_task_group(pAd->hdev_ctrl);
+ 	hif_free_irq(pAd->hdev_ctrl);
+--- a/mt_wifi/embedded/common/token.c
++++ b/mt_wifi/embedded/common/token.c
+@@ -197,6 +197,13 @@
+ 			que->pkt_tkid_start = cap->tkn_info.hw_tx_token_cnt;
+ 		}
+ #endif
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++		/* Reserve CPU TX tokens [0..1023]; WOE owns Band0 [1024..3071] & Band1 [3072..6143] */
++		if (zte_woe_mtwifi_want_enable()) {
++			que->pkt_tkid_start = 0;
++			que->pkt_tkid_end = 1023;
++		}
++#endif
+ 
+ 		MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_DEBUG,
+ 			"%s(): ct SW token number = %d\n",
+@@ -453,6 +460,10 @@
+ 		ad->CommonCfg.dbdc_mode &&
+ 		cap->multi_token_ques_per_band;
+ #endif
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	if (zte_woe_mtwifi_want_enable())
++		multi_token_ques = FALSE;
++#endif
+ 
+ 	if (multi_token_ques) {
+ 		cb->que_nums = 2;
+--- a/mt_wifi/embedded/common/wifi_sys_info.c
++++ b/mt_wifi/embedded/common/wifi_sys_info.c
+@@ -1332,6 +1332,13 @@
+ 			wdev->wdev_idx);
+ 			wifi_sys_op_unlock(wdev);
+ 		}
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++		else {
++			zte_woe_mtwifi_bss_linkup(ad, wdev,
++						  wdev->bss_info_argument.ucBssIndex,
++						  HcGetBandByWdev(wdev));
++		}
++#endif
+ 	} else {
+ 		MTWF_DBG(ad, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_INFO, " Not enqueue!! bss_state=%d\n",
+ 			WDEV_BSS_STATE(wdev));
+@@ -1415,6 +1422,9 @@
+ 		wsys->wdev = wdev;
+ 		/*notify other module will leave bss*/
+ 		call_wsys_notifieriers(WSYS_NOTIFY_LINKDOWN, wdev, NULL);
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++		zte_woe_mtwifi_bss_linkdown(ad, wdev, bss->ucBandIdx);
++#endif
+ 		ret = HW_WIFISYS_LINKDOWN(ad, wsys);
+ 		if (ret != NDIS_STATUS_SUCCESS && ret != NDIS_STATUS_TIMEOUT) {
+ 			MTWF_DBG(ad, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Enqueue failed!! wdev_idx=%d\n",
+--- /dev/null
++++ b/mt_wifi/embedded/common/zte_woe_mtwifi.c
+@@ -0,0 +1,1215 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ZTE ZX279132 / ZX279133 0-CPU Hardware WOE Adapter for mt_wifi 7.6.7.3 (MT7916)
++ *
++ * Bridges mt_wifi WFDMA TX18/TX19 (1-HIF 0xd4420/0xd4430 & 2-HIF 0xd4420/0xd8430)
++ * and RX4/RX5 (0xd4540/0xd4550/0xd8550, depth 2048) to the unified kernel 428
++ * WOE / WLTBL / Reorder / IDM / Direct-Mapped Coherent RX Slab backend
++ * (D-16 microcode on mcode_intel.bin).
++ */
++
++#include "rt_config.h"
++
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/moduleparam.h>
++#include <linux/pci.h>
++#include <linux/skbuff.h>
++#include <linux/spinlock.h>
++#include <linux/zte_woe.h>
++
++#include "zte_woe_mtwifi.h"
++
++static int zte_woe_en = 1;
++module_param(zte_woe_en, int, 0644);
++MODULE_PARM_DESC(zte_woe_en,
++		 "Enable ZTE ZX279132/ZX279133 0-CPU hardware WOE offload (default=1)");
++
++#define ZTE_WOE_INVALID_RIDX		0xffU
++#define ZTE_WOE_CPU_TXD_MAX_LEN		128U
++#define ZTE_WOE_RX_PUNT_Q_MAX		1024U
++#define ZTE_WOE_SER_READY_LOOPS		500U /* 500 x 100 us = 50 ms */
++
++/* Issue #49 Pillar 2: WFDMA DELAY_INT (unit = 20 us per tick on MT7916) */
++#define ZTE_WOE_DLY_INT_RX_DATA_PKTS	64U
++#define ZTE_WOE_DLY_INT_RX_DATA_TICKS	20U /* 400 us */
++#define ZTE_WOE_DLY_INT_TX_FREE_PKTS	16U
++#define ZTE_WOE_DLY_INT_TX_FREE_TICKS	10U /* 200 us */
++
++struct zte_woe_mtwifi_band {
++	u32 woe_id;
++	bool configured;
++	bool enabled;
++	bool slab_ready;
++	bool tasklets_init;
++	u8 tx_ridx;
++	u8 rx_ridx;
++	u32 token_start;
++	u32 token_end;
++	u32 masked_tx_int_mask;
++	struct pci_hif_chip *masked_tx_chip;
++	struct zte_woe_ring_info info;
++
++	/* CPU-originated TX lockstep state */
++	spinlock_t cpu_tx_lock;
++	u32 pending_cpu_dmad_wr;
++	bool cpu_dmad_pending;
++
++	/* RX refill + serialized 0x62/0x63 punt delivery */
++	u32 rx_ring_wr;
++	struct tasklet_struct rx_refill_tasklet;
++	struct sk_buff_head rx_punt_q;
++	struct tasklet_struct rx_punt_tasklet;
++	struct zte_woe_mtwifi_ctx *parent;
++};
++
++struct zte_woe_mtwifi_ctx {
++	RTMP_ADAPTER *pAd;
++	bool active;
++	bool reorder_ready;
++	bool red_relaxed;
++	bool trap_cb_registered;
++	phys_addr_t bar0_pa;
++	struct zte_woe_mtwifi_band bands[ZTE_WOE_MAX_PORTS];
++};
++
++static struct zte_woe_mtwifi_ctx g_zte_woe_ctx;
++static DEFINE_MUTEX(g_zte_woe_ctx_lock);
++
++static inline struct zte_woe_mtwifi_band *
++zte_woe_band_by_tx_ridx(struct zte_woe_mtwifi_ctx *ctx, UINT8 resource_idx)
++{
++	u32 i;
++
++	if (!ctx->active)
++		return NULL;
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		if (ctx->bands[i].configured &&
++		    ctx->bands[i].tx_ridx == resource_idx)
++			return &ctx->bands[i];
++	}
++	return NULL;
++}
++
++static inline struct zte_woe_mtwifi_band *
++zte_woe_band_by_rx_ridx(struct zte_woe_mtwifi_ctx *ctx, UINT8 resource_idx)
++{
++	u32 i;
++
++	if (!ctx->active)
++		return NULL;
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		if (ctx->bands[i].configured &&
++		    ctx->bands[i].rx_ridx == resource_idx)
++			return &ctx->bands[i];
++	}
++	return NULL;
++}
++
++/* Decide if a TX ring is the active Band 0 or Band 1 data ring */
++static int zte_woe_classify_tx_ring(RTMP_ADAPTER *pAd,
++				    struct hif_pci_tx_ring *tx_ring)
++{
++	struct _PCI_HIF_T *hif = hc_get_hif_ctrl(pAd->hdev_ctrl);
++	bool has_pcie1_tx = false;
++	UINT8 i;
++
++	if (!tx_ring || tx_ring->ring_attr != HIF_TX_DATA)
++		return -1;
++	if (tx_ring->band_idx == BAND0)
++		return 0;
++
++	for (i = 0; i < hif->tx_res_num; i++) {
++		struct hif_pci_tx_ring *r = pci_get_tx_ring_by_ridx(hif, i);
++
++		if (r && r->ring_attr == HIF_TX_DATA &&
++		    r->band_idx == BAND1_TX_PCIE1) {
++			has_pcie1_tx = true;
++			break;
++		}
++	}
++	if (has_pcie1_tx)
++		return (tx_ring->band_idx == BAND1_TX_PCIE1) ? 1 : -1;
++	return (tx_ring->band_idx == BAND1) ? 1 : -1;
++}
++
++/* Decide if an RX ring is the active Band 0 (R4) or Band 1 (R5 / R5_PCI1) ring */
++static int zte_woe_classify_rx_ring(RTMP_ADAPTER *pAd,
++				    struct hif_pci_rx_ring *rx_ring)
++{
++	struct _PCI_HIF_T *hif = hc_get_hif_ctrl(pAd->hdev_ctrl);
++	bool has_pcie1_rx = false;
++	UINT8 i;
++
++	if (!rx_ring || rx_ring->ring_attr != HIF_RX_DATA)
++		return -1;
++	if (rx_ring->band_idx == BAND0_RX_PCIE0)
++		return 0;
++
++	for (i = 0; i < hif->rx_res_num; i++) {
++		struct hif_pci_rx_ring *r = pci_get_rx_ring_by_ridx(hif, i);
++
++		if (r && r->ring_attr == HIF_RX_DATA &&
++		    r->band_idx == BAND1_RX_PCIE1) {
++			has_pcie1_rx = true;
++			break;
++		}
++	}
++	if (has_pcie1_rx)
++		return (rx_ring->band_idx == BAND1_RX_PCIE1) ? 1 : -1;
++	return (rx_ring->band_idx == BAND1_RX_PCIE0) ? 1 : -1;
++}
++
++/* WOE wifi_ops callbacks */
++static u32 zte_woe_cb_read_hw_didx(void *priv, u32 woe_id)
++{
++	struct zte_woe_mtwifi_band *b = priv;
++	RTMP_ADAPTER *pAd = b->parent->pAd;
++	struct _PCI_HIF_T *hif;
++	struct hif_pci_tx_ring *tx_ring;
++	UINT32 didx = 0;
++
++	(void)woe_id;
++	if (!pAd || !pAd->hdev_ctrl || b->tx_ridx == ZTE_WOE_INVALID_RIDX)
++		return 0;
++	hif = hc_get_hif_ctrl(pAd->hdev_ctrl);
++	tx_ring = pci_get_tx_ring_by_ridx(hif, b->tx_ridx);
++	if (!tx_ring)
++		return 0;
++	HIF_IO_READ32(pAd->hdev_ctrl, tx_ring->hw_didx_addr, &didx);
++	tx_ring->TxDmaIdx = didx;
++	return didx;
++}
++
++static void zte_woe_cb_notify_tx_dmad_wr(void *priv, u32 woe_id, u32 wr_idx)
++{
++	struct zte_woe_mtwifi_band *b = priv;
++	RTMP_ADAPTER *pAd = b->parent->pAd;
++	struct _PCI_HIF_T *hif;
++	struct hif_pci_tx_ring *tx_ring;
++
++	(void)woe_id;
++	if (!pAd || !pAd->hdev_ctrl || b->tx_ridx == ZTE_WOE_INVALID_RIDX)
++		return;
++	hif = hc_get_hif_ctrl(pAd->hdev_ctrl);
++	tx_ring = pci_get_tx_ring_by_ridx(hif, b->tx_ridx);
++	if (tx_ring)
++		HIF_IO_WRITE32(pAd->hdev_ctrl, tx_ring->hw_cidx_addr, wr_idx);
++}
++
++static void zte_woe_cb_notify_cpu_dmad_done(void *priv, u32 woe_id)
++{
++	struct zte_woe_mtwifi_band *b = priv;
++	unsigned long flags;
++	u32 wr = 0;
++	bool submit = false;
++
++	spin_lock_irqsave(&b->cpu_tx_lock, flags);
++	if (b->cpu_dmad_pending) {
++		wr = b->pending_cpu_dmad_wr;
++		submit = true;
++	}
++	spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
++
++	if (submit && zte_woe_submit_cpu_dmad(woe_id, wr) == 0) {
++		spin_lock_irqsave(&b->cpu_tx_lock, flags);
++		if (b->pending_cpu_dmad_wr == wr)
++			b->cpu_dmad_pending = false;
++		spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
++	}
++}
++
++static void zte_woe_cb_notify_rx_ready(void *priv, u32 woe_id)
++{
++	struct zte_woe_mtwifi_band *b = priv;
++
++	(void)woe_id;
++	if (READ_ONCE(b->enabled))
++		tasklet_hi_schedule(&b->rx_refill_tasklet);
++}
++
++static const struct zte_woe_wifi_ops zte_woe_mtwifi_ops = {
++	.read_hw_didx = zte_woe_cb_read_hw_didx,
++	.notify_tx_dmad_wr = zte_woe_cb_notify_tx_dmad_wr,
++	.notify_cpu_dmad_done = zte_woe_cb_notify_cpu_dmad_done,
++	.notify_rx_ready = zte_woe_cb_notify_rx_ready,
++};
++
++/*
++ * Lockless SPSC coherent-slab RX ring refill: pops recycled 2 KiB coherent
++ * physical addresses straight from 428's SPSC ring (zero page_frag, zero
++ * dma_map/dma_sync, zero PA hash table).
++ */
++static void zte_woe_rx_refill_tasklet_fn(unsigned long data)
++{
++	struct zte_woe_mtwifi_band *b = (struct zte_woe_mtwifi_band *)data;
++	struct zte_woe_mtwifi_ctx *ctx = b->parent;
++	RTMP_ADAPTER *pAd = READ_ONCE(ctx->pAd);
++	struct _PCI_HIF_T *hif;
++	struct hif_pci_rx_ring *rx_ring;
++	u32 hw_rd, sw_rd, ring_size, refilled = 0;
++	ULONG flags;
++
++	if (!READ_ONCE(ctx->active) || !READ_ONCE(b->enabled) ||
++	    !b->slab_ready || !pAd || !pAd->hdev_ctrl ||
++	    b->rx_ridx == ZTE_WOE_INVALID_RIDX)
++		return;
++	if (RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_NIC_NOT_EXIST |
++				fRTMP_ADAPTER_HALT_IN_PROGRESS))
++		return;
++#ifdef ERR_RECOVERY
++	if (IsStopingPdma(&pAd->ErrRecoveryCtl))
++		return;
++#endif
++
++	zte_woe_rx_slab_poll_recycle(b->woe_id);
++
++	hif = hc_get_hif_ctrl(pAd->hdev_ctrl);
++	rx_ring = pci_get_rx_ring_by_ridx(hif, b->rx_ridx);
++	if (!rx_ring || !rx_ring->ring_size)
++		return;
++	ring_size = rx_ring->ring_size;
++
++	RTMP_IRQ_LOCK(&rx_ring->ring_lock, flags);
++	hw_rd = zte_woe_get_rx_rd_idx(b->woe_id) % ring_size;
++	sw_rd = rx_ring->RxSwReadIdx % ring_size;
++
++	while (sw_rd != hw_rd) {
++		RTMP_DMACB *cell = &rx_ring->Cell[sw_rd];
++		RXD_STRUC *rxd = (RXD_STRUC *)cell->AllocVa;
++		u32 pa = 0;
++
++		if (unlikely(!zte_woe_rx_slab_pop_pa(b->woe_id, &pa))) {
++			/* Flush IDM FREE_RING2/3/4 once before giving up */
++			zte_woe_rx_slab_poll_recycle(b->woe_id);
++			if (!zte_woe_rx_slab_pop_pa(b->woe_id, &pa))
++				break;
++		}
++
++		rxd->SDP0 = pa;
++		rxd->SDL0 = ZTE_WOE_RX_SLAB_SLOT_SIZE;
++		rxd->LS0 = 0;
++		rxd->DDONE = 0;
++		dma_wmb();
++
++		if (++sw_rd >= ring_size)
++			sw_rd = 0;
++		rx_ring->RxSwReadIdx = sw_rd;
++		rx_ring->RxCpuIdx = (sw_rd == 0U) ? (ring_size - 1U) : (sw_rd - 1U);
++		refilled++;
++	}
++
++	if (refilled) {
++		woe_update_rx_rd_index(b->woe_id,
++				       b->woe_id ? 2U : 0U,
++				       rx_ring->RxSwReadIdx);
++		HIF_IO_WRITE32(pAd->hdev_ctrl, rx_ring->hw_cidx_addr,
++			       rx_ring->RxCpuIdx);
++	}
++	RTMP_IRQ_UNLOCK(&rx_ring->ring_lock, flags);
++}
++
++/*
++ * Serialized softirq tasklet for CPU-punted 0x62/0x63 frames (mgmt, EAPOL,
++ * ARP, DHCP, first-packet flow learning). Keeps asic_rx_pkt_process() out of
++ * IDM NAPI context and serialized per band.
++ */
++static void zte_woe_rx_punt_tasklet_fn(unsigned long data)
++{
++	struct zte_woe_mtwifi_band *b = (struct zte_woe_mtwifi_band *)data;
++	struct zte_woe_mtwifi_ctx *ctx = b->parent;
++	RTMP_ADAPTER *pAd = READ_ONCE(ctx->pAd);
++	struct sk_buff *rx_skb;
++	RX_BLK rx_blk;
++	unsigned int budget = 128U;
++
++	if (!READ_ONCE(ctx->active) || !READ_ONCE(b->enabled) ||
++	    !pAd || !pAd->hdev_ctrl || b->rx_ridx == ZTE_WOE_INVALID_RIDX ||
++	    RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_NIC_NOT_EXIST |
++				fRTMP_ADAPTER_HALT_IN_PROGRESS)) {
++		skb_queue_purge(&b->rx_punt_q);
++		return;
++	}
++
++	while (budget-- && (rx_skb = skb_dequeue(&b->rx_punt_q)) != NULL) {
++		os_zero_mem(&rx_blk, sizeof(RX_BLK));
++		asic_rx_pkt_process(pAd, b->rx_ridx, &rx_blk,
++				    (PNDIS_PACKET)rx_skb);
++	}
++
++	if (!skb_queue_empty(&b->rx_punt_q) && READ_ONCE(b->enabled))
++		tasklet_schedule(&b->rx_punt_tasklet);
++}
++
++/*
++ * IDM D-16b RX punt trap callback (0x62 Origin Desc, 0x63 / word1 BIT(29)
++ * Reorder Desc). Both descriptors arrive from NPU PPU in BE32 word order
++ * (verified against f7005mv3 & g7615 mt7916.ko desc_endian_change()).
++ * Copies the punted frame out of the coherent RX slab into a fresh SKB and
++ * IMMEDIATELY recycles the slab PA back to SPSC -> zero double-free or leak.
++ */
++static void zte_woe_rx_trap_cb(void *priv,
++			       const struct zte_wifi_rx_trap_info *info,
++			       struct sk_buff *trap_skb)
++{
++	struct zte_woe_mtwifi_ctx *ctx = priv;
++	RTMP_ADAPTER *pAd = READ_ONCE(ctx->pAd);
++	struct zte_woe_mtwifi_band *b;
++	u32 woe_id = 0, buf_pa = 0, slot_pa = 0, frame_len = 0;
++	void *va;
++	struct sk_buff *rx_skb;
++
++	if (!READ_ONCE(ctx->active) || !pAd || !trap_skb) {
++		if (trap_skb)
++			dev_kfree_skb_any(trap_skb);
++		return;
++	}
++
++	if (!info->reorder_flag && info->trap_type == 0x62U) {
++		u32 dw0, dw1;
++
++		if (trap_skb->len < 12U) {
++			dev_kfree_skb_any(trap_skb);
++			return;
++		}
++		dw0 = be32_to_cpu(*(const __be32 *)(trap_skb->data + 0));
++		dw1 = be32_to_cpu(*(const __be32 *)(trap_skb->data + 4));
++		buf_pa = dw0;
++		frame_len = (dw1 >> 16) & 0x3fffU;
++		/* 132 Band 1 = port 50 (0x32), 133 Band 1 (ring 2) = port 51 (0x33) */
++		woe_id = (info->source_port == 50U || info->source_port == 51U) ?
++			 1U : 0U;
++	} else {
++		u32 dw1, dw2, dw3, pktoffset, pktlen;
++
++		if (trap_skb->len < 20U) {
++			dev_kfree_skb_any(trap_skb);
++			return;
++		}
++		dw1 = be32_to_cpu(*(const __be32 *)(trap_skb->data + 4));
++		dw2 = be32_to_cpu(*(const __be32 *)(trap_skb->data + 8));
++		dw3 = be32_to_cpu(*(const __be32 *)(trap_skb->data + 12));
++		buf_pa = dw2;
++		pktoffset = (dw3 >> 24) & 0xffU;
++		pktlen = (dw3 >> 10) & 0x3fffU;
++		frame_len = pktoffset + pktlen;
++		woe_id = (info->source_port == 50U || info->source_port == 51U) ?
++			 1U : ((dw1 >> 13) & 1U);
++	}
++	dev_kfree_skb_any(trap_skb);
++
++	if (!buf_pa || woe_id >= ZTE_WOE_MAX_PORTS)
++		return;
++
++	va = zte_woe_rx_slab_pa_to_va(woe_id, buf_pa, &slot_pa);
++	if (!va)
++		return;
++
++	b = &ctx->bands[woe_id];
++	if (!READ_ONCE(b->enabled) || b->rx_ridx == ZTE_WOE_INVALID_RIDX) {
++		zte_woe_rx_slab_recycle_any(woe_id, slot_pa);
++		return;
++	}
++
++	if (!frame_len || frame_len > ZTE_WOE_RX_SLAB_SLOT_SIZE ||
++	    skb_queue_len(&b->rx_punt_q) >= ZTE_WOE_RX_PUNT_Q_MAX) {
++		zte_woe_rx_slab_recycle_any(woe_id, slot_pa);
++		return;
++	}
++
++	dma_rmb();
++	rx_skb = dev_alloc_skb(frame_len + SKB_BUF_HEADROOM_RSV +
++			       SKB_BUF_TAILROOM_RSV);
++	if (likely(rx_skb)) {
++		skb_reserve(rx_skb, SKB_BUF_HEADROOM_RSV);
++		memcpy(skb_put(rx_skb, frame_len), va, frame_len);
++	}
++
++	/* Coherent slab slot is now completely copied; return immediately to SPSC */
++	zte_woe_rx_slab_recycle_any(woe_id, slot_pa);
++
++	if (likely(rx_skb)) {
++		skb_queue_tail(&b->rx_punt_q, rx_skb);
++		tasklet_schedule(&b->rx_punt_tasklet);
++	}
++}
++
++static void zte_woe_restore_tx_irq_mask(RTMP_ADAPTER *pAd,
++					struct zte_woe_mtwifi_band *b)
++{
++	if (!b->masked_tx_chip || !b->masked_tx_int_mask)
++		return;
++	b->masked_tx_chip->int_enable_mask |= b->masked_tx_int_mask;
++	if (pAd && pAd->hdev_ctrl &&
++	    !RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_NIC_NOT_EXIST)) {
++		UINT32 val = 0;
++
++		HIF_IO_READ32(pAd->hdev_ctrl,
++			      b->masked_tx_chip->int_ena_reg_addr, &val);
++		HIF_IO_WRITE32(pAd->hdev_ctrl,
++			       b->masked_tx_chip->int_ena_reg_addr,
++			       val | b->masked_tx_int_mask);
++	}
++	b->masked_tx_int_mask = 0;
++	b->masked_tx_chip = NULL;
++}
++
++static void zte_woe_apply_delay_int(RTMP_ADAPTER *pAd)
++{
++	struct _PCI_HIF_T *hif;
++	UINT8 i;
++
++	if (!pAd || !pAd->hdev_ctrl)
++		return;
++	hif = hc_get_hif_ctrl(pAd->hdev_ctrl);
++	if (!hif)
++		return;
++
++	for (i = 0; i < hif->rx_res_num; i++) {
++		struct hif_pci_rx_ring *rx_ring = pci_get_rx_ring_by_ridx(hif, i);
++
++		if (!rx_ring)
++			continue;
++		if (rx_ring->ring_attr == HIF_RX_DATA) {
++			chip_cfg_dly_int(pAd->hdev_ctrl, rx_ring->hw_desc_base,
++					 ZTE_WOE_DLY_INT_RX_DATA_PKTS,
++					 ZTE_WOE_DLY_INT_RX_DATA_TICKS);
++		} else if (rx_ring->ring_attr == HIF_RX_EVENT &&
++			   rx_ring->event_type == HOST_MSDU_ID_RPT) {
++			chip_cfg_dly_int(pAd->hdev_ctrl, rx_ring->hw_desc_base,
++					 ZTE_WOE_DLY_INT_TX_FREE_PKTS,
++					 ZTE_WOE_DLY_INT_TX_FREE_TICKS);
++		}
++	}
++}
++
++BOOLEAN zte_woe_mtwifi_want_enable(VOID)
++{
++	return (zte_woe_en && zte_woe_available()) ? TRUE : FALSE;
++}
++
++BOOLEAN zte_woe_mtwifi_is_active(RTMP_ADAPTER *pAd)
++{
++	return (READ_ONCE(g_zte_woe_ctx.active) &&
++		READ_ONCE(g_zte_woe_ctx.pAd) == pAd) ? TRUE : FALSE;
++}
++
++VOID zte_woe_mtwifi_init(RTMP_ADAPTER *pAd)
++{
++	struct zte_woe_mtwifi_ctx *ctx = &g_zte_woe_ctx;
++	struct pci_dev *pdev;
++	u32 i;
++
++	if (!pAd || !zte_woe_mtwifi_want_enable())
++		return;
++
++	mutex_lock(&g_zte_woe_ctx_lock);
++	pdev = ((POS_COOKIE)pAd->OS_Cookie)->pci_dev;
++	if (!pdev) {
++		mutex_unlock(&g_zte_woe_ctx_lock);
++		return;
++	}
++
++	WRITE_ONCE(ctx->pAd, pAd);
++	ctx->bar0_pa = pci_resource_start(pdev, 0);
++
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct zte_woe_mtwifi_band *b = &ctx->bands[i];
++
++		b->parent = ctx;
++		b->woe_id = i;
++		b->tx_ridx = ZTE_WOE_INVALID_RIDX;
++		b->rx_ridx = ZTE_WOE_INVALID_RIDX;
++		b->rx_ring_wr = 0;
++		b->cpu_dmad_pending = false;
++		b->masked_tx_int_mask = 0;
++		b->masked_tx_chip = NULL;
++		if (!b->tasklets_init) {
++			spin_lock_init(&b->cpu_tx_lock);
++			skb_queue_head_init(&b->rx_punt_q);
++			tasklet_init(&b->rx_refill_tasklet,
++				     zte_woe_rx_refill_tasklet_fn,
++				     (unsigned long)b);
++			tasklet_init(&b->rx_punt_tasklet,
++				     zte_woe_rx_punt_tasklet_fn,
++				     (unsigned long)b);
++			b->tasklets_init = true;
++		}
++
++		if (!woe_init_all(i, 0x7916U, 0U))
++			continue;
++		if (zte_woe_get_ring_info(i, &b->info))
++			continue;
++
++		b->token_start = b->info.token_start;
++		b->token_end = b->info.token_start + b->info.token_count - 1U;
++		zte_woe_register_wifi_ops(i, &zte_woe_mtwifi_ops, b);
++		b->configured = true;
++	}
++
++	if (!ctx->trap_cb_registered) {
++		if (!zte_wifi_register_rx_trap_cb(zte_woe_rx_trap_cb, ctx))
++			ctx->trap_cb_registered = true;
++	}
++	if (!ctx->red_relaxed) {
++		if (!zte_woe_tm_red_relax(true))
++			ctx->red_relaxed = true;
++	}
++	if (!ctx->reorder_ready) {
++		if (!zte_woe_reorder_init(true, ZTE_WOE_REORDER_DEFAULT_BAIDS))
++			ctx->reorder_ready = true;
++	}
++
++	WRITE_ONCE(ctx->active,
++		   ctx->bands[0].configured || ctx->bands[1].configured);
++	if (ctx->active)
++		MTWF_DBG(pAd, DBG_CAT_INIT, DBG_SUBCAT_ALL, DBG_LVL_NOTICE,
++			 "ZTE WOE 0-CPU offload armed (bar0=%pa, band0=%u[%u..%u], band1=%u[%u..%u], reorder=%u)\n",
++			 &ctx->bar0_pa,
++			 ctx->bands[0].configured, ctx->bands[0].token_start,
++			 ctx->bands[0].token_end,
++			 ctx->bands[1].configured, ctx->bands[1].token_start,
++			 ctx->bands[1].token_end, ctx->reorder_ready);
++	mutex_unlock(&g_zte_woe_ctx_lock);
++}
++
++VOID zte_woe_mtwifi_unbind_rings(RTMP_ADAPTER *pAd)
++{
++	struct zte_woe_mtwifi_ctx *ctx = &g_zte_woe_ctx;
++	u32 i;
++
++	if (!pAd || READ_ONCE(ctx->pAd) != pAd)
++		return;
++
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct zte_woe_mtwifi_band *b = &ctx->bands[i];
++
++		if (!b->configured)
++			continue;
++		WRITE_ONCE(b->enabled, false);
++		woe_enable(i, 0U);
++		zte_woe_restore_tx_irq_mask(pAd, b);
++		if (b->tasklets_init) {
++			tasklet_kill(&b->rx_refill_tasklet);
++			tasklet_kill(&b->rx_punt_tasklet);
++			skb_queue_purge(&b->rx_punt_q);
++		}
++		zte_woe_rx_slab_poll_recycle(i);
++		b->tx_ridx = ZTE_WOE_INVALID_RIDX;
++		b->rx_ridx = ZTE_WOE_INVALID_RIDX;
++		b->rx_ring_wr = 0;
++		b->cpu_dmad_pending = false;
++	}
++}
++
++VOID zte_woe_mtwifi_exit(RTMP_ADAPTER *pAd)
++{
++	struct zte_woe_mtwifi_ctx *ctx = &g_zte_woe_ctx;
++	u32 i;
++
++	mutex_lock(&g_zte_woe_ctx_lock);
++	if (!ctx->pAd || ctx->pAd != pAd) {
++		mutex_unlock(&g_zte_woe_ctx_lock);
++		return;
++	}
++
++	WRITE_ONCE(ctx->active, false);
++	zte_woe_mtwifi_unbind_rings(pAd);
++
++	if (ctx->trap_cb_registered) {
++		zte_wifi_unregister_rx_trap_cb();
++		ctx->trap_cb_registered = false;
++	}
++
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct zte_woe_mtwifi_band *b = &ctx->bands[i];
++
++		if (!b->configured)
++			continue;
++		zte_woe_unregister_wifi_ops(i);
++		if (b->slab_ready) {
++			zte_woe_rx_slab_exit(i);
++			b->slab_ready = false;
++		}
++		b->configured = false;
++	}
++
++	if (ctx->reorder_ready) {
++		zte_woe_reorder_init(false, 0U);
++		ctx->reorder_ready = false;
++	}
++	if (ctx->red_relaxed) {
++		zte_woe_tm_red_relax(false);
++		ctx->red_relaxed = false;
++	}
++	WRITE_ONCE(ctx->pAd, NULL);
++	mutex_unlock(&g_zte_woe_ctx_lock);
++}
++
++BOOLEAN zte_woe_mtwifi_cfg_tx_ring(RTMP_ADAPTER *pAd,
++				   struct hif_pci_tx_ring *tx_ring,
++				   UINT32 *phy_addr, UINT16 *ring_size)
++{
++	struct zte_woe_mtwifi_ctx *ctx = &g_zte_woe_ctx;
++	struct zte_woe_mtwifi_band *b;
++	int band;
++
++	if (!READ_ONCE(ctx->active) || READ_ONCE(ctx->pAd) != pAd || !tx_ring)
++		return FALSE;
++
++	band = zte_woe_classify_tx_ring(pAd, tx_ring);
++	if (band < 0 || band >= (int)ZTE_WOE_MAX_PORTS)
++		return FALSE;
++
++	b = &ctx->bands[band];
++	if (!b->configured || !b->info.tx_dmad_ring_pa)
++		return FALSE;
++
++	b->tx_ridx = tx_ring->resource_idx;
++	*phy_addr = lower_32_bits(b->info.tx_dmad_ring_pa);
++	if (b->info.tx_ring_depth && b->info.tx_ring_depth <= tx_ring->ring_size) {
++		tx_ring->ring_size = (UINT16)b->info.tx_ring_depth;
++		*ring_size = tx_ring->ring_size;
++	}
++
++	/* Program HW PCIe TX CIDX doorbell & DIDX address (0-CPU on 132 & 133) */
++	if (ctx->bar0_pa && !upper_32_bits(ctx->bar0_pa)) {
++		u32 cidx_pa = lower_32_bits(ctx->bar0_pa) +
++			      tx_ring->hw_desc_base + 0x08U;
++		u32 didx_pa = lower_32_bits(ctx->bar0_pa) +
++			      tx_ring->hw_desc_base + 0x0cU;
++
++		zte_woe_set_tx_wr_ptr_addr(b->woe_id, cidx_pa);
++		woe_set_phyaddr_of_wifi_tx_ring_rd(b->woe_id, didx_pa);
++	}
++	return TRUE;
++}
++
++VOID zte_woe_mtwifi_bind_rx_ring(RTMP_ADAPTER *pAd,
++				 struct hif_pci_rx_ring *rx_ring)
++{
++	struct zte_woe_mtwifi_ctx *ctx = &g_zte_woe_ctx;
++	struct zte_woe_mtwifi_band *b;
++	int band, ret;
++	u32 i, want_slots;
++
++	if (!READ_ONCE(ctx->active) || READ_ONCE(ctx->pAd) != pAd || !rx_ring)
++		return;
++
++	band = zte_woe_classify_rx_ring(pAd, rx_ring);
++	if (band < 0 || band >= (int)ZTE_WOE_MAX_PORTS)
++		return;
++
++	b = &ctx->bands[band];
++	if (!b->configured || !rx_ring->ring_size)
++		return;
++
++	/*
++	 * Direct-mapped coherent RX slab: Band 0 = 3072 slots (6 MiB: 2048 in-ring
++	 * + 1024 spare), Band 1 = 4096 slots (8 MiB: 2048 in-ring + 2048 spare).
++	 */
++	want_slots = (b->woe_id == 0U) ? 3072U : 4096U;
++	ret = zte_woe_rx_slab_init(b->woe_id, want_slots);
++	if (ret) {
++		MTWF_DBG(pAd, DBG_CAT_HIF, CATHIF_PCI, DBG_LVL_ERROR,
++			 "ZTE WOE%u RX slab init (%u slots) failed: %d\n",
++			 b->woe_id, want_slots, ret);
++		b->configured = false;
++		return;
++	}
++	b->slab_ready = true;
++	b->rx_ridx = rx_ring->resource_idx;
++	b->rx_ring_wr = 0;
++
++	/*
++	 * Replace pre-allocated page_frag/skb RX buffers with coherent slab PAs.
++	 * Clearing cell->pNdisPacket / AllocVa / AllocPa guarantees that
++	 * pci_reset_txrx_ring_mem() can NEVER page_frag_free() a slab slot.
++	 */
++	for (i = 0; i < rx_ring->ring_size; i++) {
++		RTMP_DMACB *cell = &rx_ring->Cell[i];
++		RXD_STRUC *rxd = (RXD_STRUC *)cell->AllocVa;
++		u32 pa = 0;
++
++		if (cell->DmaBuf.AllocVa && cell->pNdisPacket) {
++			PCI_UNMAP_SINGLE(pAd, cell->DmaBuf.AllocPa,
++					 cell->DmaBuf.AllocSize,
++					 RTMP_PCI_DMA_FROMDEVICE);
++			if (rx_ring->buf_type == DYNAMIC_PAGE_ALLOC)
++				page_frag_free(cell->pNdisPacket);
++			else
++				RELEASE_NDIS_PACKET(pAd, cell->pNdisPacket,
++						    NDIS_STATUS_FAILURE);
++		}
++		cell->pNdisPacket = NULL;
++		cell->DmaBuf.AllocVa = NULL;
++		cell->DmaBuf.AllocPa = 0;
++		cell->DmaBuf.AllocSize = ZTE_WOE_RX_SLAB_SLOT_SIZE;
++
++		if (unlikely(!zte_woe_rx_slab_pop_pa(b->woe_id, &pa)))
++			break;
++		rxd->SDP0 = pa;
++		rxd->SDL0 = ZTE_WOE_RX_SLAB_SLOT_SIZE;
++		rxd->LS0 = 0;
++		rxd->DDONE = 0;
++	}
++	dma_wmb();
++
++	rx_ring->RxSwReadIdx = 0;
++	rx_ring->RxCpuIdx = rx_ring->ring_size - 1U;
++	HIF_IO_WRITE32(pAd->hdev_ctrl, rx_ring->hw_cidx_addr, rx_ring->RxCpuIdx);
++
++	zte_woe_bind_rx_ring(b->woe_id, rx_ring->Cell[0].AllocPa,
++			     rx_ring->ring_size, ZTE_WOE_RX_SLAB_SLOT_SIZE);
++	if (ctx->bar0_pa && !upper_32_bits(ctx->bar0_pa)) {
++		u32 rx_cidx_pa = lower_32_bits(ctx->bar0_pa) +
++				 rx_ring->hw_desc_base + 0x08U;
++
++		woe_set_phyaddr_of_wifi_rx_ring_wr(b->woe_id, rx_cidx_pa);
++	}
++}
++
++VOID zte_woe_mtwifi_enable_all(RTMP_ADAPTER *pAd)
++{
++	struct zte_woe_mtwifi_ctx *ctx = &g_zte_woe_ctx;
++	struct _PCI_HIF_T *hif;
++	bool any_enabled = false;
++	u32 i;
++
++	if (!READ_ONCE(ctx->active) || READ_ONCE(ctx->pAd) != pAd ||
++	    !pAd->hdev_ctrl)
++		return;
++
++	hif = hc_get_hif_ctrl(pAd->hdev_ctrl);
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct zte_woe_mtwifi_band *b = &ctx->bands[i];
++
++		if (!b->configured || !b->slab_ready ||
++		    b->tx_ridx == ZTE_WOE_INVALID_RIDX ||
++		    b->rx_ridx == ZTE_WOE_INVALID_RIDX)
++			continue;
++		if (!woe_enable(i, 1U)) {
++			zte_woe_get_ring_info(i, &b->info);
++			WRITE_ONCE(b->enabled, true);
++			any_enabled = true;
++
++			/*
++			 * Issue #49 Pillar 2: mask redundant T18_DONE / T19_DONE
++			 * TX interrupts once WOE HW TX doorbell is active.
++			 */
++			if (b->info.hw_tx_doorbell && hif) {
++				struct hif_pci_tx_ring *tx_ring =
++					pci_get_tx_ring_by_ridx(hif, b->tx_ridx);
++				struct pci_hif_chip *chip = NULL;
++
++				if (tx_ring && tx_ring->hw_int_mask) {
++					chip = (tx_ring->band_idx == BAND1_TX_PCIE1 &&
++						hif->slave_hif_chip) ?
++					       hif->slave_hif_chip :
++					       hif->main_hif_chip;
++				}
++				if (chip && !b->masked_tx_int_mask) {
++					UINT32 val = 0;
++
++					b->masked_tx_chip = chip;
++					b->masked_tx_int_mask =
++						chip->int_enable_mask &
++						tx_ring->hw_int_mask;
++					chip->int_enable_mask &= ~tx_ring->hw_int_mask;
++					HIF_IO_READ32(pAd->hdev_ctrl,
++						      chip->int_ena_reg_addr, &val);
++					HIF_IO_WRITE32(pAd->hdev_ctrl,
++						       chip->int_ena_reg_addr,
++						       val & ~tx_ring->hw_int_mask);
++				}
++			}
++		}
++	}
++
++	if (any_enabled)
++		zte_woe_apply_delay_int(pAd);
++}
++
++BOOLEAN zte_woe_mtwifi_is_tx_ring(RTMP_ADAPTER *pAd, UINT8 resource_idx)
++{
++	return (READ_ONCE(g_zte_woe_ctx.pAd) == pAd &&
++		zte_woe_band_by_tx_ridx(&g_zte_woe_ctx, resource_idx) != NULL) ?
++	       TRUE : FALSE;
++}
++
++BOOLEAN zte_woe_mtwifi_is_rx_ring(RTMP_ADAPTER *pAd, UINT8 resource_idx)
++{
++	return (READ_ONCE(g_zte_woe_ctx.pAd) == pAd &&
++		zte_woe_band_by_rx_ridx(&g_zte_woe_ctx, resource_idx) != NULL) ?
++	       TRUE : FALSE;
++}
++
++/* Submit CPU-originated TX frame via WOE CPU_TXD + CPU_DMAD lockstep ring */
++UINT16 zte_woe_mtwifi_write_cpu_tx(RTMP_ADAPTER *pAd, TX_BLK *pTxBlk,
++				   UINT32 hdr_len,
++				   BOOLEAN bIsLast, UINT16 *FreeNumber)
++{
++	struct zte_woe_mtwifi_ctx *ctx = &g_zte_woe_ctx;
++	struct zte_woe_mtwifi_band *b;
++	struct _PCI_HIF_T *hif = hc_get_hif_ctrl(pAd->hdev_ctrl);
++	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
++	struct hif_pci_tx_ring *tx_ring;
++	RTMP_DMACB *dma_cb;
++	UCHAR *hdr_va;
++	void *cpu_txd;
++	TXD_STRUC *cpu_dmad;
++	dma_addr_t cpu_txd_pa = 0;
++	u32 txd_idx = 0, next_dmad_wr = 0;
++	UINT16 tx_idx;
++	unsigned long flags;
++
++	b = zte_woe_band_by_tx_ridx(ctx, pTxBlk->resource_idx);
++	tx_ring = pci_get_tx_ring_by_ridx(hif, pTxBlk->resource_idx);
++	tx_idx = tx_ring->TxCpuIdx;
++	dma_cb = &tx_ring->Cell[tx_idx];
++	hdr_va = (UCHAR *)dma_cb->DmaBuf.AllocVa;
++
++	if (!b || !hdr_len)
++		return tx_idx;
++	if (hdr_len > ZTE_WOE_CPU_TXD_MAX_LEN)
++		hdr_len = ZTE_WOE_CPU_TXD_MAX_LEN;
++
++	cpu_txd = zte_woe_alloc_cpu_txd(b->woe_id, &txd_idx, &cpu_txd_pa);
++	if (!cpu_txd)
++		return tx_idx;
++
++	cpu_dmad = (TXD_STRUC *)zte_woe_alloc_cpu_dmad(b->woe_id,
++						       &next_dmad_wr, NULL);
++	if (!cpu_dmad) {
++		zte_woe_rollback_cpu_txd(b->woe_id, txd_idx);
++		return tx_idx;
++	}
++
++	memcpy(cpu_txd, hdr_va, hdr_len);
++	memset(cpu_dmad, 0, sizeof(*cpu_dmad));
++	cpu_dmad->SDPtr0 = lower_32_bits(cpu_txd_pa);
++	cpu_dmad->SDLen0 = hdr_len;
++	cpu_dmad->SDPtr1 = lower_32_bits(pTxBlk->SrcBufPA);
++	cpu_dmad->SDLen1 = cap->CtParseLen;
++	cpu_dmad->LastSec0 = !(cpu_dmad->SDLen1);
++	cpu_dmad->LastSec1 = (bIsLast && cpu_dmad->SDLen1) ? 1 : 0;
++	cpu_dmad->Burst = 0;
++	cpu_dmad->DMADONE = 0;
++	dma_wmb();
++
++	spin_lock_irqsave(&b->cpu_tx_lock, flags);
++	b->pending_cpu_dmad_wr = next_dmad_wr;
++	b->cpu_dmad_pending = true;
++	spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
++
++	INC_RING_INDEX(tx_idx, tx_ring->ring_size);
++	tx_ring->TxCpuIdx = tx_idx;
++	if (FreeNumber && *FreeNumber)
++		*FreeNumber -= 1;
++	return tx_idx;
++}
++
++VOID zte_woe_mtwifi_kick_cpu_tx(RTMP_ADAPTER *pAd, UINT8 resource_idx)
++{
++	struct zte_woe_mtwifi_band *b;
++	unsigned long flags;
++	u32 wr = 0;
++	bool pending = false;
++	int tries;
++
++	if (READ_ONCE(g_zte_woe_ctx.pAd) != pAd)
++		return;
++	b = zte_woe_band_by_tx_ridx(&g_zte_woe_ctx, resource_idx);
++	if (!b)
++		return;
++
++	spin_lock_irqsave(&b->cpu_tx_lock, flags);
++	if (b->cpu_dmad_pending) {
++		wr = b->pending_cpu_dmad_wr;
++		pending = true;
++	}
++	spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
++
++	if (!pending)
++		return;
++
++	for (tries = 0; tries < 4; tries++) {
++		if (zte_woe_submit_cpu_dmad(b->woe_id, wr) == 0) {
++			spin_lock_irqsave(&b->cpu_tx_lock, flags);
++			if (b->pending_cpu_dmad_wr == wr)
++				b->cpu_dmad_pending = false;
++			spin_unlock_irqrestore(&b->cpu_tx_lock, flags);
++			return;
++		}
++		udelay(2);
++	}
++	/* Remains armed; notify_cpu_dmad_done ISR will submit once HW catches up */
++}
++
++UINT32 zte_woe_mtwifi_tx_free_num(RTMP_ADAPTER *pAd, UINT8 resource_idx)
++{
++	struct zte_woe_mtwifi_band *b;
++	u32 ept_txd, ept_dmad;
++
++	if (READ_ONCE(g_zte_woe_ctx.pAd) != pAd)
++		return 0;
++	b = zte_woe_band_by_tx_ridx(&g_zte_woe_ctx, resource_idx);
++	if (!b)
++		return 0;
++
++	ept_txd = woe_get_num_of_ept_cpu_txd(b->woe_id);
++	ept_dmad = woe_get_num_of_ept_cpu_dmad(b->woe_id);
++	return min(ept_txd, ept_dmad);
++}
++
++VOID zte_woe_mtwifi_free_txd(RTMP_ADAPTER *pAd, UINT8 resource_idx)
++{
++	struct zte_woe_mtwifi_band *b;
++
++	if (READ_ONCE(g_zte_woe_ctx.pAd) != pAd)
++		return;
++	b = zte_woe_band_by_tx_ridx(&g_zte_woe_ctx, resource_idx);
++	if (!b)
++		return;
++	/* Reads hw_didx strictly inside port->tx_lock with dma_rmb() */
++	zte_woe_sync_tx_done(b->woe_id);
++}
++
++/* Forward MT7916 RXQ 4/5 DIDX advance straight to WOE HW */
++BOOLEAN zte_woe_mtwifi_rx_dma_done(RTMP_ADAPTER *pAd, UINT8 resource_idx)
++{
++	struct zte_woe_mtwifi_band *b;
++	struct _PCI_HIF_T *hif;
++	struct hif_pci_rx_ring *rx_ring;
++	UINT32 didx = 0;
++	u32 wr, ring_size;
++	ULONG flags;
++
++	if (READ_ONCE(g_zte_woe_ctx.pAd) != pAd)
++		return FALSE;
++	b = zte_woe_band_by_rx_ridx(&g_zte_woe_ctx, resource_idx);
++	if (!b || !READ_ONCE(b->enabled))
++		return FALSE;
++
++	hif = hc_get_hif_ctrl(pAd->hdev_ctrl);
++	rx_ring = pci_get_rx_ring_by_ridx(hif, resource_idx);
++	if (!rx_ring || !rx_ring->ring_size)
++		return TRUE;
++
++	RTMP_IRQ_LOCK(&rx_ring->ring_lock, flags);
++	HIF_IO_READ32(pAd->hdev_ctrl, rx_ring->hw_didx_addr, &didx);
++	ring_size = rx_ring->ring_size;
++	didx %= ring_size;
++	wr = b->rx_ring_wr % ring_size;
++
++	while (wr != didx) {
++		const __le32 *dw1 = (const __le32 *)rx_ring->Cell[wr].AllocVa + 1;
++
++		if (!zte_woe_ddone_wait(dw1))
++			break;
++		if (++wr >= ring_size)
++			wr = 0;
++	}
++	if (wr != b->rx_ring_wr) {
++		b->rx_ring_wr = wr;
++		woe_set_rx_wr_index(b->woe_id, b->woe_id ? 2U : 0U, wr);
++	}
++	RTMP_IRQ_UNLOCK(&rx_ring->ring_lock, flags);
++	return TRUE;
++}
++
++VOID zte_woe_mtwifi_tx_free_collect(RTMP_ADAPTER *pAd,
++				    struct zte_woe_mtwifi_free_batch *batch,
++				    UINT16 token_id)
++{
++	struct zte_woe_mtwifi_ctx *ctx = &g_zte_woe_ctx;
++	u32 i;
++
++	if (!READ_ONCE(ctx->active) || READ_ONCE(ctx->pAd) != pAd || !batch)
++		return;
++
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct zte_woe_mtwifi_band *b = &ctx->bands[i];
++
++		if (!b->configured)
++			continue;
++		if (token_id >= b->token_start && token_id <= b->token_end) {
++			batch->tokens[i][batch->count[i]++] = token_id;
++			if (batch->count[i] >= ZTE_WOE_MTWIFI_BATCH_MAX) {
++				/* 428 tracks cpu_txd_rd==cpu_txd_wr authoritatively */
++				zte_woe_tx_free_batch(i, batch->tokens[i],
++						      batch->count[i], 0U);
++				batch->count[i] = 0;
++			}
++			return;
++		}
++	}
++}
++
++VOID zte_woe_mtwifi_tx_free_flush(RTMP_ADAPTER *pAd,
++				  struct zte_woe_mtwifi_free_batch *batch)
++{
++	struct zte_woe_mtwifi_ctx *ctx = &g_zte_woe_ctx;
++	u32 i;
++
++	if (!READ_ONCE(ctx->active) || READ_ONCE(ctx->pAd) != pAd || !batch)
++		return;
++
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		if (batch->count[i]) {
++			zte_woe_tx_free_batch(i, batch->tokens[i],
++					      batch->count[i], 0U);
++			batch->count[i] = 0;
++		}
++	}
++}
++
++/* Control-plane WLTBL & BA Reorder hooks */
++VOID zte_woe_mtwifi_bss_linkup(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
++			       UINT8 bss_idx, UINT8 band_idx)
++{
++	int vport;
++
++	(void)pAd;
++	if (!wdev || !wdev->if_dev)
++		return;
++	vport = zte_wifi_vport_register(wdev->if_dev, bss_idx, band_idx);
++	if (vport >= 16)
++		zte_wltbl_bssid_update((u8)vport, wdev->bssid, band_idx, true);
++}
++
++VOID zte_woe_mtwifi_bss_linkdown(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
++				 UINT8 band_idx)
++{
++	int vport;
++
++	(void)pAd;
++	if (!wdev || !wdev->if_dev)
++		return;
++	vport = zte_wifi_get_vport(wdev->if_dev);
++	if (vport >= 16)
++		zte_wltbl_bssid_update((u8)vport, wdev->bssid, band_idx, false);
++}
++
++VOID zte_woe_mtwifi_sta_update(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
++			       UINT16 wcid, const UCHAR *mac, BOOLEAN valid)
++{
++	int vport;
++
++	(void)pAd;
++	if (!wdev || !wdev->if_dev)
++		return;
++	vport = zte_wifi_get_vport(wdev->if_dev);
++	if (vport >= 16)
++		zte_wltbl_sta_update(wcid, (u8)vport, mac, !!valid);
++}
++
++VOID zte_woe_mtwifi_ba_add(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
++			   UINT16 wcid, UINT8 tid, UINT16 win_size,
++			   UINT16 start_seq)
++{
++	int vport;
++
++	(void)pAd;
++	if (!wdev || !wdev->if_dev)
++		return;
++	vport = zte_wifi_get_vport(wdev->if_dev);
++	if (vport >= 16)
++		zte_woe_ba_alloc_and_setup(wcid, (u8)vport, tid, win_size,
++					   start_seq, 64U);
++}
++
++VOID zte_woe_mtwifi_ba_del(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
++			   UINT16 wcid, UINT8 tid)
++{
++	int vport;
++
++	(void)pAd;
++	if (!wdev || !wdev->if_dev)
++		return;
++	vport = zte_wifi_get_vport(wdev->if_dev);
++	if (vport >= 16)
++		zte_woe_ba_delete(wcid, (u8)vport, tid);
++}
++
++VOID zte_woe_mtwifi_ba_bar(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
++			   UINT16 wcid, UINT8 tid, UINT16 start_seq)
++{
++	int vport;
++
++	(void)pAd;
++	if (!wdev || !wdev->if_dev)
++		return;
++	vport = zte_wifi_get_vport(wdev->if_dev);
++	if (vport >= 16)
++		zte_woe_ba_bar_ssn_update(wcid, (u8)vport, tid, start_seq);
++}
++
++/* SER L0/L1 recovery hooks with bounded HW idle readiness poll */
++VOID zte_woe_mtwifi_ser_enter(RTMP_ADAPTER *pAd)
++{
++	struct zte_woe_mtwifi_ctx *ctx = &g_zte_woe_ctx;
++	u32 i;
++
++	if (!READ_ONCE(ctx->active) || READ_ONCE(ctx->pAd) != pAd)
++		return;
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		u32 loop;
++
++		if (!ctx->bands[i].configured)
++			continue;
++		WRITE_ONCE(ctx->bands[i].enabled, false);
++		woe_set_ser_mode(i, 1U);
++		for (loop = 0; loop < ZTE_WOE_SER_READY_LOOPS; loop++) {
++			if (woe_get_ser_tx_ready(i) && woe_get_ser_rx_ready(i))
++				break;
++			udelay(100);
++		}
++	}
++}
++
++VOID zte_woe_mtwifi_ser_reset(RTMP_ADAPTER *pAd)
++{
++	struct zte_woe_mtwifi_ctx *ctx = &g_zte_woe_ctx;
++	u32 i;
++
++	if (!READ_ONCE(ctx->active) || READ_ONCE(ctx->pAd) != pAd)
++		return;
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct zte_woe_mtwifi_band *b = &ctx->bands[i];
++
++		if (!b->configured)
++			continue;
++		if (b->tasklets_init) {
++			tasklet_kill(&b->rx_refill_tasklet);
++			tasklet_kill(&b->rx_punt_tasklet);
++			skb_queue_purge(&b->rx_punt_q);
++		}
++		zte_woe_rx_slab_poll_recycle(i);
++		woe_ser_reset_tx(i);
++		woe_ser_reset_rx(i);
++		if (b->slab_ready)
++			zte_woe_rx_slab_reset(i);
++		b->rx_ring_wr = 0;
++		b->cpu_dmad_pending = false;
++	}
++}
++
++VOID zte_woe_mtwifi_ser_exit(RTMP_ADAPTER *pAd)
++{
++	struct zte_woe_mtwifi_ctx *ctx = &g_zte_woe_ctx;
++	u32 i;
++
++	if (!READ_ONCE(ctx->active) || READ_ONCE(ctx->pAd) != pAd)
++		return;
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		if (!ctx->bands[i].configured)
++			continue;
++		woe_set_ser_mode(i, 0U);
++	}
++	zte_woe_mtwifi_enable_all(pAd);
++}
++
++#endif /* CONFIG_ZTE_WOE_OFFLOAD */
+--- a/mt_wifi/embedded/hw_ctrl/hw_ctrl.c
++++ b/mt_wifi/embedded/hw_ctrl/hw_ctrl.c
+@@ -1179,6 +1179,9 @@
+ 			pSerTimes[SER_TIME_ID_T0] = Lowpart;
+ 			/* Stop access PDMA. */
+ 			ErrRecoverySetRecovStage(pErrRecoveryCtrl, ERR_RECOV_STAGE_STOP_IDLE_DONE);
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++			zte_woe_mtwifi_ser_enter(pAd);
++#endif
+ #ifdef WHNAT_SUPPORT
+ 			/* Continue to access host rx dma before reset WHNAT RX */
+ 			if (pAd->CommonCfg.whnat_en && (pChipCap->tkn_info.feature & TOKEN_RX))
+@@ -1242,6 +1245,9 @@
+ 			hif_free_irq(pAd->hdev_ctrl);
+ 			hif_reset_txrx_mem(pAd->hdev_ctrl);
+ 			token_deinit((PKT_TOKEN_CB **)&pktTokenCb);
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++			zte_woe_mtwifi_ser_reset(pAd);
++#endif
+ 
+ 			WfHifInit(pAd);
+ 			qm_init(pAd);
+@@ -1312,6 +1318,9 @@
+ 
+ 			/* send BAR to all STAs */
+ 			ba_refresh_bar_all(pAd);
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++			zte_woe_mtwifi_ser_exit(pAd);
++#endif
+ 
+ 			/* update Beacon frame if operating in AP mode. */
+ 			for (i = 0; i < WDEV_NUM_MAX; i++) {
+--- a/mt_wifi/embedded/include/rt_config.h
++++ b/mt_wifi/embedded/include/rt_config.h
+@@ -516,4 +516,8 @@
+ #endif /* CONFIG_LINUX_CRYPTO */
+ #endif /* SW_CONNECT_SUPPORT */
+ 
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++#include "zte_woe_mtwifi.h"
++#endif
++
+ #endif	/* __RT_CONFIG_H__ */
+--- /dev/null
++++ b/mt_wifi/embedded/include/zte_woe_mtwifi.h
+@@ -0,0 +1,84 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __ZTE_WOE_MTWIFI_H__
++#define __ZTE_WOE_MTWIFI_H__
++
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++
++struct _RTMP_ADAPTER;
++struct _TX_BLK;
++struct wifi_dev;
++struct hif_pci_tx_ring;
++struct hif_pci_rx_ring;
++
++#define ZTE_WOE_MTWIFI_BATCH_MAX	128U
++
++struct zte_woe_mtwifi_free_batch {
++	UINT16 tokens[2][ZTE_WOE_MTWIFI_BATCH_MAX];
++	UINT16 count[2];
++};
++
++BOOLEAN zte_woe_mtwifi_want_enable(VOID);
++BOOLEAN zte_woe_mtwifi_is_active(struct _RTMP_ADAPTER *pAd);
++
++VOID zte_woe_mtwifi_init(struct _RTMP_ADAPTER *pAd);
++VOID zte_woe_mtwifi_exit(struct _RTMP_ADAPTER *pAd);
++
++BOOLEAN zte_woe_mtwifi_cfg_tx_ring(struct _RTMP_ADAPTER *pAd,
++				   struct hif_pci_tx_ring *tx_ring,
++				   UINT32 *phy_addr, UINT16 *ring_size);
++VOID zte_woe_mtwifi_bind_rx_ring(struct _RTMP_ADAPTER *pAd,
++				 struct hif_pci_rx_ring *rx_ring);
++VOID zte_woe_mtwifi_unbind_rings(struct _RTMP_ADAPTER *pAd);
++VOID zte_woe_mtwifi_enable_all(struct _RTMP_ADAPTER *pAd);
++
++BOOLEAN zte_woe_mtwifi_is_tx_ring(struct _RTMP_ADAPTER *pAd,
++				  UINT8 resource_idx);
++BOOLEAN zte_woe_mtwifi_is_rx_ring(struct _RTMP_ADAPTER *pAd,
++				  UINT8 resource_idx);
++
++UINT16 zte_woe_mtwifi_write_cpu_tx(struct _RTMP_ADAPTER *pAd,
++				   struct _TX_BLK *pTxBlk,
++				   UINT32 hdr_len,
++				   BOOLEAN bIsLast, UINT16 *FreeNumber);
++VOID zte_woe_mtwifi_kick_cpu_tx(struct _RTMP_ADAPTER *pAd,
++				UINT8 resource_idx);
++UINT32 zte_woe_mtwifi_tx_free_num(struct _RTMP_ADAPTER *pAd,
++				  UINT8 resource_idx);
++VOID zte_woe_mtwifi_free_txd(struct _RTMP_ADAPTER *pAd,
++			     UINT8 resource_idx);
++
++BOOLEAN zte_woe_mtwifi_rx_dma_done(struct _RTMP_ADAPTER *pAd,
++				   UINT8 resource_idx);
++
++VOID zte_woe_mtwifi_tx_free_collect(struct _RTMP_ADAPTER *pAd,
++				    struct zte_woe_mtwifi_free_batch *batch,
++				    UINT16 token_id);
++VOID zte_woe_mtwifi_tx_free_flush(struct _RTMP_ADAPTER *pAd,
++				  struct zte_woe_mtwifi_free_batch *batch);
++
++VOID zte_woe_mtwifi_bss_linkup(struct _RTMP_ADAPTER *pAd,
++			       struct wifi_dev *wdev,
++			       UINT8 bss_idx, UINT8 band_idx);
++VOID zte_woe_mtwifi_bss_linkdown(struct _RTMP_ADAPTER *pAd,
++				 struct wifi_dev *wdev,
++				 UINT8 band_idx);
++VOID zte_woe_mtwifi_sta_update(struct _RTMP_ADAPTER *pAd,
++			       struct wifi_dev *wdev,
++			       UINT16 wcid, const UCHAR *mac, BOOLEAN valid);
++VOID zte_woe_mtwifi_ba_add(struct _RTMP_ADAPTER *pAd,
++			   struct wifi_dev *wdev,
++			   UINT16 wcid, UINT8 tid, UINT16 win_size,
++			   UINT16 start_seq);
++VOID zte_woe_mtwifi_ba_del(struct _RTMP_ADAPTER *pAd,
++			   struct wifi_dev *wdev,
++			   UINT16 wcid, UINT8 tid);
++VOID zte_woe_mtwifi_ba_bar(struct _RTMP_ADAPTER *pAd,
++			   struct wifi_dev *wdev,
++			   UINT16 wcid, UINT8 tid, UINT16 start_seq);
++
++VOID zte_woe_mtwifi_ser_enter(struct _RTMP_ADAPTER *pAd);
++VOID zte_woe_mtwifi_ser_reset(struct _RTMP_ADAPTER *pAd);
++VOID zte_woe_mtwifi_ser_exit(struct _RTMP_ADAPTER *pAd);
++
++#endif /* CONFIG_ZTE_WOE_OFFLOAD */
++#endif /* __ZTE_WOE_MTWIFI_H__ */
+--- a/mt_wifi/embedded/mgmt/mgmt_entrytb.c
++++ b/mt_wifi/embedded/mgmt/mgmt_entrytb.c
+@@ -1614,6 +1614,10 @@
+ 	if (pEntry)
+ 		cached_flag_ar[pEntry->wcid] = 0;
+ #endif /* MT7626_REDUCE_TX_OVERHEAD */
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	if (pEntry && pEntry->wdev && !IS_ENTRY_NONE(pEntry) && !IS_ENTRY_MCAST(pEntry))
++		zte_woe_mtwifi_sta_update(pAd, pEntry->wdev, pEntry->wcid, pEntry->Addr, TRUE);
++#endif
+ 
+ 	return pEntry;
+ }
+@@ -1906,6 +1910,10 @@
+ 
+ 	/*disconnect first*/
+ 	mac_entry_disconn_act(pAd, pEntry);
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	if (pEntry && wdev && !IS_ENTRY_NONE(pEntry) && !IS_ENTRY_MCAST(pEntry))
++		zte_woe_mtwifi_sta_update(pAd, wdev, pEntry->wcid, pEntry->Addr, FALSE);
++#endif
+ 
+ 	NdisAcquireSpinLock(&pAd->MacTabLock);
+ 
+--- a/mt_wifi/hw_ctrl/hw_init.c
++++ b/mt_wifi/hw_ctrl/hw_init.c
+@@ -193,7 +193,13 @@
+ 	if (ret != NDIS_STATUS_SUCCESS)
+ 		goto err;
+ 
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	zte_woe_mtwifi_init(pAd);
++#endif
+ 	WfHifHwInit(pAd, &hifInfo);
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	zte_woe_mtwifi_enable_all(pAd);
++#endif
+ 	WLAN_HOOK_CALL(WLAN_HOOK_HIF_INIT, pAd, NULL);
+ 	MTWF_DBG(pAd, DBG_CAT_INIT, DBG_SUBCAT_ALL, DBG_LVL_INFO, "<--(), Success!\n");
+ 	return 0;
+--- a/mt_wifi/mac/mt_fmac.c
++++ b/mt_wifi/mac/mt_fmac.c
+@@ -3266,6 +3266,9 @@
+ 	UINT8 q_id;
+ 	struct qm_ops *qm_ops = pAd->qm_ops;
+ 	struct token_tx_pkt_queue *que = NULL;
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	struct zte_woe_mtwifi_free_batch woe_free = {};
++#endif
+ #if defined(CONFIG_HOTSPOT_R2) || defined(CONFIG_PROXY_ARP)
+ 	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ #endif
+@@ -3283,6 +3286,13 @@
+ 
+ 			que = token_tx_get_queue_by_token_id(cb, token_id);
+ 			que->total_back_cnt++;
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++			if (token_id < que->pkt_tkid_start || token_id > que->pkt_tkid_end) {
++				zte_woe_mtwifi_tx_free_collect(pAd, &woe_free, token_id);
++				data += 4;
++				continue;
++			}
++#endif
+ 
+ #if defined(CONFIG_HOTSPOT_R2) || defined(CONFIG_PROXY_ARP)
+ 			/* already handled , do nothing */
+@@ -3394,7 +3404,11 @@
+ 		data += 4;
+ 	}
+ 
+-	if (token_tx_get_state(que) &&
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	zte_woe_mtwifi_tx_free_flush(pAd, &woe_free);
++#endif
++
++	if (que && token_tx_get_state(que) &&
+ 			 (token_tx_get_free_cnt(que)
+ 			 >= token_tx_get_hwmark(que))) {
+ 		token_tx_set_state(que, TX_TOKEN_HIGH);
+@@ -3415,6 +3429,9 @@
+ 	UINT8 q_id;
+ 	struct qm_ops *qm_ops = pAd->qm_ops;
+ 	struct token_tx_pkt_queue *que = NULL;
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	struct zte_woe_mtwifi_free_batch woe_free = {};
++#endif
+ #if defined(CONFIG_HOTSPOT_R2) || defined(CONFIG_PROXY_ARP)
+ 	RTMP_CHIP_CAP * cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ #endif /* CONFIG_HOTSPOT_R2 */
+@@ -3651,6 +3668,9 @@
+ 			que->total_back_cnt++;
+ 
+ 			if (token_id < que->pkt_tkid_start || token_id > que->pkt_tkid_end) {
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++				zte_woe_mtwifi_tx_free_collect(pAd, &woe_free, token_id);
++#endif
+ 				continue;
+ 			}
+ 
+@@ -3738,7 +3758,11 @@
+ 		data += 4;
+ 	}
+ 
+-	if (token_tx_get_state(que) &&
++#ifdef CONFIG_ZTE_WOE_OFFLOAD
++	zte_woe_mtwifi_tx_free_flush(pAd, &woe_free);
++#endif
++
++	if (que && token_tx_get_state(que) &&
+ 			 (token_tx_get_free_cnt(que)
+ 			 >= token_tx_get_hwmark(que))) {
+ 		token_tx_set_state(que, TX_TOKEN_HIGH);
+--- a/mt_wifi_ap/Makefile
++++ b/mt_wifi_ap/Makefile
+@@ -2834,6 +2834,11 @@
+ $(DRV_NAME)-objs += $(SRC_EMBEDDED_DIR)/common/cmm_mac_pci.o
+ $(DRV_NAME)-objs += $(SRC_EMBEDDED_DIR)/common/hif_pci.o
+ 
++ifeq ($(CONFIG_ZTE_WOE_OFFLOAD),y)
++EXTRA_CFLAGS += -DCONFIG_ZTE_WOE_OFFLOAD
++$(DRV_NAME)-objs += $(SRC_EMBEDDED_DIR)/common/zte_woe_mtwifi.o
++endif
++
+ $(DRV_NAME)-objs += $(SRC_DIR)/os/linux/rt_pci_rbus.o\
+                     $(SRC_DIR)/os/linux/rt_rbus_pci_drv.o\
+                     $(SRC_DIR)/os/linux/rt_rbus_pci_util.o\

@@ -5,7 +5,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=zte-mt7916-mtwifi
 PKG_VERSION:=7.6.7.3
-PKG_RELEASE:=1
+PKG_RELEASE:=3
 
 PKG_SOURCE:=mt79xx_20250408-705eb4.tar.xz
 PKG_SOURCE_URL:=https://raw.githubusercontent.com/hanwckf/immortalwrt-mt798x/refs/heads/openwrt-21.02/dl
@@ -21,7 +21,7 @@ TAR_CMD=$(HOST_TAR) -C $(1)/ $(TAR_OPTIONS)
 define KernelPackage/zte-mt7916-mtwifi
   SUBMENU:=Wireless Drivers
   TITLE:=MediaTek MT7916 DBDC PCIe mtwifi driver (7.6.7.3, experimental)
-  DEPENDS:=@TARGET_zte @PCI_SUPPORT +zte-mtwifi-support
+  DEPENDS:=@TARGET_zte @PCI_SUPPORT +kmod-zte-npu +zte-mtwifi-support
   CONFLICTS:=kmod-mt7915e kmod-cfg80211
   KCONFIG:= \
 	CONFIG_CFG80211=m \
@@ -135,7 +135,8 @@ MT7916_MAKE_FLAGS := \
 	CONFIG_WARP_ENABLE=n \
 	CONFIG_WHNAT_SUPPORT=n \
 	CONFIG_WED_HW_RRO_SUPPORT=n \
-	CONFIG_WIFI_PKT_FWD=n
+	CONFIG_WIFI_PKT_FWD=n \
+	CONFIG_ZTE_WOE_OFFLOAD=y
 
 define Build/Compile
 	+$(KERNEL_MAKE) $(PKG_JOBS) \

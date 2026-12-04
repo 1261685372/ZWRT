@@ -8,5 +8,6 @@ start() {
 		boot_hook_add() { :; }
 		. /lib/preinit/81_zte_mtwifi_caldata
 		zte_mtwifi_stage_caldata
+		zte_mtwifi_tune_irq_affinity
 	fi
 }
