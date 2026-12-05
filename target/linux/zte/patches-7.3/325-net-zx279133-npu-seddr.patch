@@ -150,7 +150,7 @@
 +#endif /* _ZX279133_SEDDR_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-seddr.c
-@@ -0,0 +1,692 @@
+@@ -0,0 +1,680 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 32 MiB SE-DDR (SMMU1 linear directory + SDT Type 2)
@@ -305,20 +305,14 @@
 +}
 +
 +/*
-+ * External SMMU1 SDT 0x39 port-hint mirror table (logical row[2] = sqm_hint,
-+ * row[15] BIT(7) = valid lock; PPU slowpath DPI runs pure-SRAM D-11 at
-+ * PC 10808..11799 with zero external DDR reads).
++ * Hardware built-in port-hint table (SDT 0x39) is retired; keep no-op symbol
++ * compatibility so zero hardcoded classification rules are programmed into SE.
 + */
 +void zx279133_seddr_port_hint_set(struct zx279133_eth *eth, u16 dport, u8 hint)
 +{
-+	u8 row[16] = {};
-+	u32 off = ZTE_SEDDR_SDT39_OFFSET + (u32)dport * 16U;
-+
-+	if (!eth || !eth->se_ddr_mem)
-+		return;
-+	row[2] = hint;
-+	row[15] = BIT(7);
-+	(void)zx279133_seddr_write_row16(eth, off, row, true);
++	(void)eth;
++	(void)dport;
++	(void)hint;
 +}
 +
 +void zx279133_seddr_flow_qos_sync(struct zx279133_eth *eth, u16 slot,
@@ -790,7 +784,6 @@
 +	};
 +	struct zte_seddr_superblock sb = {};
 +	struct zte_seddr_sqm_telemetry telem = {};
-+	unsigned int p;
 +	int ret;
 +
 +	if (!eth || !eth->se_ddr_mem)
@@ -811,9 +804,6 @@
 +			  zx279133_seddr_telemetry_work);
 +
 +	memset_io(eth->se_ddr_mem, 0, eth->se_ddr_size);
-+	/* Initialize all 65,536 SDT 0x39 rows valid with hint=0 */
-+	for (p = 0; p < 65536U; p++)
-+		writeb(BIT(7), eth->se_ddr_mem + ZTE_SEDDR_SDT39_OFFSET + p * 16U);
 +	memcpy(sb.slices, default_slices, sizeof(default_slices));
 +	memcpy_toio(eth->se_ddr_mem + ZTE_SEDDR_SUPER_OFFSET, &sb, sizeof(sb));
 +	memcpy_toio(eth->se_ddr_mem, &telem, sizeof(telem));
@@ -821,8 +811,6 @@
 +
 +	zx279133_seddr_sdt_bind(eth, ZTE_SEDDR_SDT_FLOW_QOS,
 +				ZTE_SEDDR_SDT36_OFFSET, true);
-+	zx279133_seddr_sdt_bind(eth, ZTE_SEDDR_SDT_PORT_HINT,
-+				ZTE_SEDDR_SDT39_OFFSET, false);
 +
 +	mutex_lock(&zx279133_seddr_dev_lock);
 +	if (!zx279133_seddr_singleton_eth) {

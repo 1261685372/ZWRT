@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/include/uapi/linux/zte_npu_ctl.h
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,415 @@
 +/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 +#ifndef _UAPI_LINUX_ZTE_NPU_CTL_H
 +#define _UAPI_LINUX_ZTE_NPU_CTL_H
@@ -86,11 +86,13 @@
 +#define ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED	(1U << 2)
 +#define ZTE_NPU_QOS_F_NAT66_ENABLED	(1U << 3)
 +#define ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED (1U << 4)
++#define ZTE_NPU_QOS_F_QUEUE_SPLIT	(1U << 5)
 +#define ZTE_NPU_QOS_F_ALL_MASK		(ZTE_NPU_QOS_F_SQM_ENABLED | \
 +					 ZTE_NPU_QOS_F_POLICE_ENABLED | \
 +					 ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED | \
 +					 ZTE_NPU_QOS_F_NAT66_ENABLED | \
-+					 ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED)
++					 ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED | \
++					 ZTE_NPU_QOS_F_QUEUE_SPLIT)
 +
 +struct zte_npu_qos_shaper_entry {
 +	char  ifname[16];
@@ -433,7 +435,174 @@
  #include "zx279133-policy.h"
  
  /* Admission and the NPU cold-load key layout are enabled together by the
-@@ -3191,21 +3194,688 @@
+@@ -170,11 +173,12 @@
+ 	bool vlan_push;
+ 	bool traffic_class_set;
+ 	bool egress_queue_set;
++	bool prio_explicit;
+ };
+ 
+-/* Choose a queue once for each directional hardware flow rule. */
++/* Choose a deterministic queue across active qmask (0xff = uniform Q0..Q7). */
+ static u8 zx279133_sqm_queue(const struct zx279133_flow_data *data,
+-			     bool ipv6, u8 ip_proto)
++			     bool ipv6, u8 ip_proto, u8 qmask)
+ {
+ 	struct {
+ 		union {
+@@ -185,6 +189,7 @@
+ 		u8 ip_proto, ipv6;
+ 	} key = {};
+ 	u32 hash;
++	unsigned int cnt, idx, q;
+ 
+ 	key.ip_proto = ip_proto;
+ 	key.ipv6 = ipv6;
+@@ -198,9 +203,20 @@
+ 		key.dst.v4 = data->tuple.dst_addr;
+ 	}
+ 
+-	/* flow_cls_offload carries one directed tuple per flowtable callback. */
+ 	hash = jhash(&key, sizeof(key), 0x53514d31);
+-	return 1 + hash % 7;
++	if (qmask == 0xffU || !qmask)
++		return (u8)(hash & 7U);
++	cnt = hweight8(qmask);
++	if (cnt <= 1U)
++		return (u8)__ffs(qmask);
++	idx = hash % cnt;
++	for (q = 0; q < 8U; q++) {
++		if (!(qmask & BIT(q)))
++			continue;
++		if (!idx--)
++			return (u8)q;
++	}
++	return 4U;
+ }
+ 
+ /* Parsed rule identity; compare fields, never structure padding. */
+@@ -1355,10 +1371,11 @@
+ 						   "NPPT egress queue priority must be 0..7");
+ 				return -EOPNOTSUPP;
+ 			}
+-			data->egress_queue =
+-				!zte_nppt_sqm_enabled(offload->np) ?
+-				0 : act->priority;
+-			data->egress_queue_set = true;
++			if (zte_nppt_qos_split_enabled(offload->np)) {
++				data->egress_queue = act->priority;
++				data->prio_explicit = true;
++				data->egress_queue_set = true;
++			}
+ 			break;
+ 		default:
+ 			NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported flow action");
+@@ -1368,9 +1385,10 @@
+ 
+ 	/* TCP/UDP flowtable callbacks arrive as independent direction rules. */
+ 	if (!data->egress_queue_set) {
+-		data->egress_queue =
+-			!zte_nppt_sqm_enabled(offload->np) ?
+-			0 : zx279133_sqm_queue(data, *ipv6, *ip_proto);
++		u8 qmask = zte_nppt_qos_default_qmask(offload->np);
++
++		data->egress_queue = zx279133_sqm_queue(data, *ipv6, *ip_proto,
++							qmask);
+ 		data->egress_queue_set = true;
+ 	}
+ 
+@@ -1620,6 +1638,7 @@
+ 	       a->data.traffic_class == b->data.traffic_class &&
+ 	       a->data.traffic_class_set == b->data.traffic_class_set &&
+ 	       a->data.egress_queue == b->data.egress_queue &&
++	       a->data.prio_explicit == b->data.prio_explicit &&
+ 	       a->data.pon_tcont == b->data.pon_tcont &&
+ 	       a->data.egress_queue_set == b->data.egress_queue_set &&
+ 	       !memcmp(&a->xlate, &b->xlate, sizeof(a->xlate)) &&
+@@ -3142,26 +3161,58 @@
+ 	return zx279133_flow_setup_block(priv, dev, data, type == TC_SETUP_FT);
+ }
+ 
+-static void zx279133_offload_evict_ext_meters(void *priv)
+-{
+-	struct zx279133_flow_offload *offload = priv;
++static void zx279133_offload_recalc_queues_locked(
++	struct zx279133_flow_offload *offload, bool evict_ext_police)
++{
+ 	struct zx279133_flow_entry *entry;
+ 	unsigned long index;
++	bool split = !evict_ext_police &&
++		     zte_nppt_qos_split_enabled(offload->np);
++	u8 qmask = evict_ext_police ?
++		   0xffU : zte_nppt_qos_default_qmask(offload->np);
++
++	xa_for_each(&offload->flows, index, entry) {
++		struct zx279133_flow_spec new_spec;
++
++		if (entry->retired || entry->refused || entry->stale)
++			continue;
++		new_spec = entry->spec;
++		if (evict_ext_police && new_spec.data.police_set &&
++		    ((new_spec.data.police_index & 0xffff0000U) == 0x53510000U ||
++		     (new_spec.data.police_index & 0xffff0000U) == 0x53520000U)) {
++			memset(&new_spec.data.police, 0,
++			       sizeof(new_spec.data.police));
++			new_spec.data.police_index = 0U;
++			new_spec.data.police_set = false;
++			new_spec.data.meter_bucket = 0U;
++			new_spec.data.meter_flow_id = 0U;
++		}
++		if (!split || !entry->spec.data.prio_explicit) {
++			new_spec.data.prio_explicit = false;
++			new_spec.data.egress_queue = zx279133_sqm_queue(
++				&new_spec.data, new_spec.ipv6,
++				new_spec.ip_proto, qmask);
++		}
++		if (zx279133_flow_spec_equal(&entry->spec, &new_spec))
++			continue;
++		if (zx279133_flow_update_qos_inplace(offload, NULL, entry,
++						     &new_spec, NULL)) {
++			if (zx279133_flow_entry_remove(offload, entry, index,
++						       NULL, true))
++				dev_warn(offload->dev,
++					 "quarantined SQM flow %lu after QoS resync\n",
++					 index);
++		}
++	}
++}
++
++static void zx279133_offload_evict_ext_meters(void *priv)
++{
++	struct zx279133_flow_offload *offload = priv;
+ 
+ 	mutex_lock(&offload->lock);
+-	xa_for_each(&offload->flows, index, entry) {
+-		if (entry->retired || entry->refused)
+-			continue;
+-		if (!entry->spec.data.police_set &&
+-		    entry->spec.data.egress_queue == 0 &&
+-		    !entry->spec.data.traffic_class_set)
+-			continue;
+-		if (zx279133_flow_entry_remove(offload, entry, index,
+-					       NULL, true))
+-			dev_warn(offload->dev,
+-				 "quarantined SQM flow %lu after SQM disable\n",
+-				 index);
+-	}
++	if (!offload->detached)
++		zx279133_offload_recalc_queues_locked(offload, true);
+ 	mutex_unlock(&offload->lock);
+ 	schedule_work(&zx279133_ft_resync_work);
+ }
+@@ -3173,6 +3224,7 @@
+ 
+ 	mutex_lock(&offload->lock);
+ 	if (!offload->detached) {
++		zx279133_offload_recalc_queues_locked(offload, false);
+ 		zx279133_clients_sync(offload);
+ 		active = true;
+ 	}
+@@ -3191,21 +3243,688 @@
  	.resync = zx279133_offload_resync,
  };
  
@@ -1126,7 +1295,22 @@
  	cancel_work_sync(&zx279133_ft_resync_work);
 --- a/drivers/net/ethernet/zte/zx279133-qos.h
 +++ b/drivers/net/ethernet/zte/zx279133-qos.h
-@@ -44,7 +44,15 @@
+@@ -2,10 +2,14 @@
+ #ifndef _ZX279133_QOS_H
+ #define _ZX279133_QOS_H
+ 
++#include <linux/bitops.h>
+ #include <linux/if_ether.h>
++#include <linux/if_vlan.h>
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
++#include <linux/jhash.h>
+ #include <linux/skbuff.h>
++#include <linux/unaligned.h>
+ #include <linux/zte_nppt_native.h>
+ 
+ struct zx279133_eth;
+@@ -44,7 +48,18 @@
  	struct zx279133_scheduler_policy scheduler[ZX279133_QOS_PORTS];
  };
  
@@ -1135,6 +1319,9 @@
 +
  bool zx279133_qos_enabled(void);
 +int zx279133_qos_set_enabled(bool val);
++bool zx279133_qos_split_enabled(void);
++int zx279133_qos_set_split_enabled(struct zx279133_eth *eth, bool val);
++u8 zx279133_qos_live_qmask(void);
 +void zx279133_qos_fill_status(struct zx279133_eth *eth,
 +			      struct zte_npu_qos_status *st);
 +int zx279133_qos_ctl_op(struct zx279133_eth *eth,
@@ -1142,9 +1329,150 @@
  int zx279133_qos_set(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
  		     u64 owner, const struct zte_nppt_shaper_request *request);
  int zx279133_qos_clear(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
+@@ -64,58 +79,83 @@
+ #define ZX279133_SQM_SKB_PRIO_MASK	0xfffffff8U
+ #define ZX279133_SQM_SKB_PRIO_MAGIC	0x53510000U
+ 
+-static inline bool zx279133_skb_is_ctrl_prio0(const struct sk_buff *skb)
++static inline u8 zx279133_select_qmask_queue(u8 qmask, u32 hash)
++{
++	unsigned int cnt, idx, q;
++
++	if (qmask == 0xffU || !qmask)
++		return (u8)(hash & 7U);
++	cnt = hweight8(qmask);
++	if (cnt <= 1U)
++		return (u8)__ffs(qmask);
++	idx = hash % cnt;
++	for (q = 0; q < 8U; q++) {
++		if (!(qmask & BIT(q)))
++			continue;
++		if (!idx--)
++			return (u8)q;
++	}
++	return 4U;
++}
++
++static inline u32 zx279133_skb_tuple_hash(const struct sk_buff *skb)
+ {
+ 	unsigned int hlen, off = ETH_HLEN;
++	u32 h, a = 0, b = 0, ports = 0;
+ 	__be16 proto;
+ 	int v;
+ 
+ 	if (!skb)
+-		return false;
++		return 0U;
++	h = skb_get_hash_raw(skb);
++	if (h)
++		return h;
+ 	hlen = skb_headlen(skb);
+ 	if (hlen < ETH_HLEN)
+-		return false;
++		return 0U;
+ 
+ 	proto = ((const struct ethhdr *)skb->data)->h_proto;
+ 	for (v = 0; v < 2; v++) {
+ 		if (proto != htons(ETH_P_8021Q) && proto != htons(ETH_P_8021AD))
+ 			break;
+ 		if (hlen < off + VLAN_HLEN)
+-			return false;
+-		proto = *(__be16 *)(skb->data + off + 2U);
++			return (__force u32)proto;
++		proto = get_unaligned((const __be16 *)(skb->data + off + 2U));
+ 		off += VLAN_HLEN;
+ 	}
++	if (proto == htons(ETH_P_PPP_SES) && hlen >= off + 8U) {
++		__be16 ppp_p = get_unaligned((const __be16 *)(skb->data + off + 6U));
+ 
+-	if (proto == htons(ETH_P_ARP) || proto == htons(ETH_P_PPP_DISC) ||
+-	    proto == htons(ETH_P_PAE) || proto == htons(ETH_P_SLOW))
+-		return true;
+-
+-	if (proto == htons(ETH_P_PPP_SES)) {
+-		__be16 ppp_proto;
+-
+-		if (hlen < off + 8U)
+-			return false;
+-		ppp_proto = *(__be16 *)(skb->data + off + 6U);
+-		if (ntohs(ppp_proto) & 0x8000U)
+-			return true;
+-		if (ppp_proto == htons(0x0021U))
++		if (ppp_p == htons(0x0021U))
+ 			proto = htons(ETH_P_IP);
+-		else if (ppp_proto == htons(0x0057U))
++		else if (ppp_p == htons(0x0057U))
+ 			proto = htons(ETH_P_IPV6);
+-		else
+-			return false;
+ 		off += 8U;
+ 	}
++	if (proto == htons(ETH_P_IP) && hlen >= off + sizeof(struct iphdr)) {
++		const struct iphdr *iph = (const struct iphdr *)(skb->data + off);
++		unsigned int ihl = (unsigned int)iph->ihl * 4U;
+ 
+-	if (skb->len > off + 192U)
+-		return false;
+-	if (proto == htons(ETH_P_IP) && hlen >= off + sizeof(struct iphdr))
+-		return ((const struct iphdr *)(skb->data + off))->protocol ==
+-		       IPPROTO_ICMP;
+-	if (proto == htons(ETH_P_IPV6) && hlen >= off + sizeof(struct ipv6hdr))
+-		return ((const struct ipv6hdr *)(skb->data + off))->nexthdr ==
+-		       IPPROTO_ICMPV6;
+-	return false;
++		a = (__force u32)iph->saddr;
++		b = (__force u32)iph->daddr;
++		if (ihl >= sizeof(*iph) && hlen >= off + ihl + 4U &&
++		    (iph->protocol == IPPROTO_TCP || iph->protocol == IPPROTO_UDP))
++			ports = get_unaligned((const u32 *)(skb->data + off + ihl));
++		return jhash_3words(a, b, ports ^ iph->protocol, 0x53514d31U);
++	}
++	if (proto == htons(ETH_P_IPV6) && hlen >= off + sizeof(struct ipv6hdr)) {
++		const struct ipv6hdr *ip6h = (const struct ipv6hdr *)(skb->data + off);
++
++		a = (__force u32)ip6h->saddr.s6_addr32[3] ^
++		    (__force u32)ip6h->saddr.s6_addr32[1];
++		b = (__force u32)ip6h->daddr.s6_addr32[3] ^
++		    (__force u32)ip6h->daddr.s6_addr32[1];
++		if (hlen >= off + sizeof(*ip6h) + 4U &&
++		    (ip6h->nexthdr == IPPROTO_TCP || ip6h->nexthdr == IPPROTO_UDP))
++			ports = get_unaligned((const u32 *)(skb->data + off + sizeof(*ip6h)));
++		return jhash_3words(a, b, ports ^ ip6h->nexthdr, 0x53514d31U);
++	}
++	return jhash(skb->data, min_t(unsigned int, hlen, ETH_HLEN), 0x53514d31U);
+ }
+ 
+ static inline u8 zx279133_skb_sqm_qid(const struct sk_buff *skb,
+@@ -123,17 +163,17 @@
+ {
+ 	u32 prio = skb ? READ_ONCE(skb->priority) : 0U;
+ 
+-	if (!zx279133_qos_enabled())
+-		return pcp_fallback ? ((prio < 8U ? (u8)prio : pcp) & 7U) : 0U;
+-	if ((prio & ZX279133_SQM_SKB_PRIO_MASK) == ZX279133_SQM_SKB_PRIO_MAGIC)
+-		return (u8)(prio & 7U);
+-	if (prio >= 1U && prio <= 7U)
+-		return (u8)(prio & 7U);
++	if (zx279133_qos_split_enabled()) {
++		if ((prio & ZX279133_SQM_SKB_PRIO_MASK) == ZX279133_SQM_SKB_PRIO_MAGIC)
++			return (u8)(prio & 7U);
++		if (pcp_fallback && pcp != 0U)
++			return pcp & 7U;
++		return zx279133_select_qmask_queue(zx279133_qos_live_qmask(),
++						   zx279133_skb_tuple_hash(skb));
++	}
+ 	if (pcp_fallback && pcp != 0U)
+ 		return pcp & 7U;
+-	if (zx279133_skb_is_ctrl_prio0(skb))
+-		return 0U;
+-	return 4U;
++	return zx279133_select_qmask_queue(0xffU, zx279133_skb_tuple_hash(skb));
+ }
+ 
+ extern const struct attribute_group *zx279133_qos_groups[];
 --- a/drivers/net/ethernet/zte/zx279133-qos.c
 +++ b/drivers/net/ethernet/zte/zx279133-qos.c
-@@ -14,20 +14,39 @@
+@@ -14,20 +14,128 @@
  #include <linux/platform_device.h>
  #include <linux/slab.h>
  #include <linux/sysfs.h>
@@ -1154,23 +1482,112 @@
  #include "zx279133-native.h"
  
  static bool experimental_sqm;
++static bool qos_split_enabled;
++static u8 qos_live_default_qmask = 0xffU;
 +static DEFINE_MUTEX(zx279133_sqm_flag_lock);
++
++static bool zx279133_qos_recalc_qmask_locked(struct zx279133_eth *eth)
++{
++	u8 mask = 0xffU, prev;
++	unsigned int p, q;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (READ_ONCE(experimental_sqm) && READ_ONCE(qos_split_enabled)) {
++		const struct zx279133_scheduler_policy *sp = NULL;
++		unsigned int chosen_p = 0;
++
++		/* Prefer WAN / PON scheduler policy, fallback to first applied port */
++		if (eth->has_pon_port &&
++		    eth->qos.scheduler[ZX279133_QOS_PORT_PON].applied) {
++			sp = &eth->qos.scheduler[ZX279133_QOS_PORT_PON];
++			chosen_p = ZX279133_QOS_PORT_PON;
++		} else {
++			for (p = 0; p < ARRAY_SIZE(eth->qos.scheduler); p++) {
++				if (eth->qos.scheduler[p].applied) {
++					sp = &eth->qos.scheduler[p];
++					chosen_p = p;
++					break;
++				}
++			}
++		}
++		if (sp) {
++			u32 w_def = sp->weight[4];
++
++			mask = 0U;
++			for (q = 0; q < 8U; q++) {
++				if (q == sp->strict_queue)
++					continue;
++				if (eth->qos.policy[chosen_p][q].status.configured)
++					continue;
++				if (sp->weight[q] == w_def)
++					mask |= BIT(q);
++			}
++			if (!mask)
++				mask = BIT(4);
++		}
++	}
++	prev = READ_ONCE(qos_live_default_qmask);
++	WRITE_ONCE(qos_live_default_qmask, mask);
++	return prev != mask;
++}
 +
 +int zx279133_qos_set_enabled(bool val)
 +{
-+	bool prev;
++	bool prev, prev_split;
 +	int ret = 0;
 +
 +	mutex_lock(&zx279133_sqm_flag_lock);
 +	prev = READ_ONCE(experimental_sqm);
++	prev_split = READ_ONCE(qos_split_enabled);
++	if (!val && prev_split) {
++		WRITE_ONCE(qos_split_enabled, false);
++		WRITE_ONCE(qos_live_default_qmask, 0xffU);
++	}
 +	if (prev != val) {
 +		WRITE_ONCE(experimental_sqm, val);
 +		ret = zx279133_sqm_global_sync(val);
-+		if (ret)
++		if (ret) {
 +			WRITE_ONCE(experimental_sqm, prev);
++			WRITE_ONCE(qos_split_enabled, prev_split);
++		}
 +	}
 +	mutex_unlock(&zx279133_sqm_flag_lock);
 +	return ret;
++}
++
++bool zx279133_qos_split_enabled(void)
++{
++	return READ_ONCE(experimental_sqm) && READ_ONCE(qos_split_enabled);
++}
++EXPORT_SYMBOL_GPL(zx279133_qos_split_enabled);
++
++u8 zx279133_qos_live_qmask(void)
++{
++	return zx279133_qos_split_enabled() ?
++	       READ_ONCE(qos_live_default_qmask) : 0xffU;
++}
++EXPORT_SYMBOL_GPL(zx279133_qos_live_qmask);
++
++int zx279133_qos_set_split_enabled(struct zx279133_eth *eth, bool val)
++{
++	bool eff_val, changed = false;
++
++	if (!eth)
++		return -ENODEV;
++	mutex_lock(&zx279133_sqm_flag_lock);
++	eff_val = val && READ_ONCE(experimental_sqm);
++	mutex_lock(&eth->datapath_lock);
++	if (READ_ONCE(qos_split_enabled) != eff_val) {
++		WRITE_ONCE(qos_split_enabled, eff_val);
++		changed = true;
++	}
++	if (zx279133_qos_recalc_qmask_locked(eth))
++		changed = true;
++	if (changed && eth->hardware_prepared)
++		zx279133_flow_offload_sqm_sync(eth, READ_ONCE(experimental_sqm));
++	mutex_unlock(&eth->datapath_lock);
++	mutex_unlock(&zx279133_sqm_flag_lock);
++	return 0;
 +}
  
  static int zx279133_experimental_sqm_set(const char *val,
@@ -1189,7 +1606,7 @@
  	return ret;
  }
  
-@@ -116,11 +135,24 @@
+@@ -116,11 +224,24 @@
  	return mode == 0 || mode == 1 || mode == 4;
  }
  
@@ -1214,7 +1631,7 @@
  	unsigned int q;
  
  	if (!eth->red_prepared)
-@@ -141,10 +173,13 @@
+@@ -141,10 +262,13 @@
  	for (q = 0; q < 8; q++) {
  		struct zte_nppt_red_buffer cfg = policy->red_original[q];
  		u64 bdp_bytes = div_u64((u64)rate_kbps * target_ms[q], 8U);
@@ -1232,7 +1649,7 @@
  		cfg.green_th1 = blocks;
  		cfg.yellow_th0 = cfg.green_th0;
  		cfg.yellow_th1 = cfg.green_th1;
-@@ -224,7 +259,8 @@
+@@ -224,7 +348,8 @@
  
  static int zx279133_qos_plan(struct zx279133_eth *eth, u8 port,
  			     const struct zte_nppt_shaper_request *request,
@@ -1242,7 +1659,7 @@
  {
  	struct zte_nppt_ssch_global global;
  	u64 clock = 0, interval, fill;
-@@ -249,20 +285,13 @@
+@@ -249,20 +374,13 @@
  	if (!clock)
  		return -ERANGE;
  
@@ -1266,7 +1683,7 @@
  		return -EOPNOTSUPP;
  
  	interval = 32000ULL * (global.fill_time + 1);
-@@ -337,7 +366,8 @@
+@@ -337,7 +455,8 @@
  		       ZX279133_USCH_SHARP_MAX_MASK : GENMASK(20, 0);
  	int ret;
  
@@ -1276,7 +1693,7 @@
  	if (ret)
  		return ret;
  	ret = zx279133_qos_read(eth, port, queue, &before);
-@@ -347,6 +377,18 @@
+@@ -347,6 +466,18 @@
  	    !zx279133_qos_equal(&before, &policy->status.hardware)) {
  		policy->status.uncertain = true;
  		return -ESTALE;
@@ -1295,7 +1712,7 @@
  	}
  	next.hardware.fill |= before.fill & ~fill_mask;
  	next.hardware.cap |= before.cap & ~cap_mask;
-@@ -601,7 +643,7 @@
+@@ -601,7 +732,7 @@
  			.applied = false,
  		};
  		int ret = zx279133_qos_plan(eth, zx279133_qos_ports[slot],
@@ -1304,9 +1721,72 @@
  		if (ret)
  			return ret;
  		policy = &eth->qos.policy[slot][queue];
-@@ -848,6 +890,155 @@
+@@ -609,8 +740,16 @@
+ 		policy->status = staged;
+ 		return 0;
+ 	}
+-	return zx279133_qos_apply(eth, &eth->qos.policy[slot][queue], request,
+-				  owner, zx279133_qos_ports[slot], queue);
++	{
++		int ret = zx279133_qos_apply(eth, &eth->qos.policy[slot][queue],
++					     request, owner,
++					     zx279133_qos_ports[slot], queue);
++
++		if (!ret && queue < ZTE_NPPT_SHAPER_PORT &&
++		    zx279133_qos_recalc_qmask_locked(eth))
++			zx279133_flow_offload_sqm_sync(eth, true);
++		return ret;
++	}
+ }
+ 
+ int zx279133_qos_clear(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
+@@ -643,6 +782,10 @@
+ 		}
+ 	}
+ 	memset(policy, 0, sizeof(*policy));
++	if (queue < ZTE_NPPT_SHAPER_PORT &&
++	    zx279133_qos_recalc_qmask_locked(eth) &&
++	    READ_ONCE(experimental_sqm))
++		zx279133_flow_offload_sqm_sync(eth, true);
+ 	return 0;
+ }
+ 
+@@ -697,8 +840,11 @@
+ 					   strict_queue, weight);
+ 	if (policy->configured && policy->uncertain)
+ 		policy->owner = owner;
+-	if (!ret)
++	if (!ret) {
+ 		policy->owner = owner;
++		if (zx279133_qos_recalc_qmask_locked(eth))
++			zx279133_flow_offload_sqm_sync(eth, true);
++	}
+ 	return ret;
+ }
+ 
+@@ -732,6 +878,9 @@
+ 		}
+ 	}
+ 	memset(policy, 0, sizeof(*policy));
++	if (zx279133_qos_recalc_qmask_locked(eth) &&
++	    READ_ONCE(experimental_sqm))
++		zx279133_flow_offload_sqm_sync(eth, true);
+ 	return 0;
+ }
+ 
+@@ -774,6 +923,7 @@
+ 	unsigned int p, q;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
++	WRITE_ONCE(qos_live_default_qmask, 0xffU);
+ 	for (p = 0; p < ARRAY_SIZE(eth->qos.scheduler); p++) {
+ 		scheduler = &eth->qos.scheduler[p];
+ 		if (!scheduler->applied && !scheduler->uncertain)
+@@ -847,7 +997,160 @@
+ 				return ret;
  			}
  		}
++	(void)zx279133_qos_recalc_qmask_locked(eth);
  	return 0;
 +}
 +
@@ -1338,8 +1818,11 @@
 +
 +	lockdep_assert_held(&eth->datapath_lock);
 +	st->version = ZTE_NPU_CTL_VERSION;
-+	if (READ_ONCE(experimental_sqm))
++	if (READ_ONCE(experimental_sqm)) {
 +		st->flags |= ZTE_NPU_QOS_F_SQM_ENABLED;
++		if (READ_ONCE(qos_split_enabled))
++			st->flags |= ZTE_NPU_QOS_F_QUEUE_SPLIT;
++	}
 +	st->seddr_mb = (u32)(eth->se_ddr_size >> 20);
 +	st->plcr_buckets = eth->ppu_sqm_ext_active ? 2028U : 32U;
 +	st->shaper_count = 0;
@@ -1460,7 +1943,7 @@
  }
  
  static struct zx279133_eth *zx279133_qos_device(struct device *dev)
-@@ -915,16 +1106,6 @@
+@@ -915,16 +1218,6 @@
  	return len;
  }
  
@@ -1479,7 +1962,14 @@
  {
 --- a/include/linux/zte_nppt_offload.h
 +++ b/include/linux/zte_nppt_offload.h
-@@ -179,4 +179,13 @@
+@@ -174,9 +174,20 @@
+ void zte_nppt_host_watch(struct zte_nppt *np, u8 slot, const u8 *mac);
+ 
+ bool zte_nppt_sqm_enabled(struct zte_nppt *np);
++bool zte_nppt_qos_split_enabled(struct zte_nppt *np);
++u8 zte_nppt_qos_default_qmask(struct zte_nppt *np);
+ u32 zte_nppt_seddr_mb(struct zte_nppt *np);
+ void zte_nppt_seddr_port_hint_set(struct zte_nppt *np, u16 dport, u8 hint);
  void zte_nppt_seddr_flow_qos_sync(struct zte_nppt *np, u16 slot,
  				  u8 queue, u16 plcr_id, bool valid);
  u64 zte_nppt_seddr_port_hits(struct zte_nppt *np);
@@ -1512,7 +2002,7 @@
  	struct zx279133_eth *eth;
  	struct device *dev;
  	const struct zte_nppt_client_ops *ops;
-@@ -3192,6 +3195,436 @@
+@@ -3192,6 +3195,444 @@
  }
  EXPORT_SYMBOL_GPL(zte_nppt_native_invlan_set);
  
@@ -1924,15 +2414,23 @@
 +	if (!np || !req)
 +		return -EINVAL;
 +	if (req->op == ZTE_NPU_QOS_OP_SET_FLAGS) {
++		ret = 0;
 +		mutex_lock(&np->access);
 +		eth = np->eth;
 +		mutex_unlock(&np->access);
 +		if (!eth)
 +			return -ENODEV;
-+		if (req->flags_mask & ZTE_NPU_QOS_F_SQM_ENABLED)
-+			return zx279133_qos_set_enabled(
++		if (req->flags_mask & ZTE_NPU_QOS_F_SQM_ENABLED) {
++			ret = zx279133_qos_set_enabled(
 +				!!(req->flags_val & ZTE_NPU_QOS_F_SQM_ENABLED));
-+		return 0;
++			if (ret)
++				return ret;
++		}
++		if (req->flags_mask & ZTE_NPU_QOS_F_QUEUE_SPLIT) {
++			ret = zx279133_qos_set_split_enabled(
++				eth, !!(req->flags_val & ZTE_NPU_QOS_F_QUEUE_SPLIT));
++		}
++		return ret;
 +	}
 +	mutex_lock(&np->access);
 +	eth = np->eth;
@@ -1949,7 +2447,7 @@
  static struct zx279133_eth *zx279133_wan_ports_eth(struct device *dev)
  {
  	struct zx279133_lan_service *service = dev_get_drvdata(dev);
-@@ -3348,6 +3781,7 @@
+@@ -3348,6 +3789,7 @@
  
  	/* Stop event producers before taking locks needed by the event worker. */
  	zx279133_hosts_quiesce(np->hosts);
@@ -1957,7 +2455,7 @@
  	mutex_lock(&zte_nppt_devices_lock);
  	list_del(&np->list);
  	mutex_lock(&np->access);
-@@ -3367,6 +3801,7 @@
+@@ -3367,6 +3809,7 @@
  	if (ret)
  		list_add_tail(&np->list, &zte_nppt_quarantined);
  	mutex_unlock(&zte_nppt_devices_lock);
@@ -1965,7 +2463,7 @@
  	synchronize_rcu();
  	if (!ret)
  		zte_nppt_put(np);
-@@ -3385,6 +3820,7 @@
+@@ -3385,6 +3828,7 @@
  	INIT_LIST_HEAD(&np->vlans);
  	mutex_init(&np->access);
  	init_rwsem(&np->driver_lock);
@@ -1973,3 +2471,28 @@
  	np->eth = eth;
  	np->dev = get_device(eth->dev);
  	eth->flow_offload = np;
+@@ -3655,9 +4099,24 @@
+ 
+ bool zte_nppt_sqm_enabled(struct zte_nppt *np)
+ {
++	(void)np;
+ 	return zx279133_qos_enabled();
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_sqm_enabled);
++
++bool zte_nppt_qos_split_enabled(struct zte_nppt *np)
++{
++	(void)np;
++	return zx279133_qos_split_enabled();
++}
++EXPORT_SYMBOL_GPL(zte_nppt_qos_split_enabled);
++
++u8 zte_nppt_qos_default_qmask(struct zte_nppt *np)
++{
++	(void)np;
++	return zx279133_qos_live_qmask();
++}
++EXPORT_SYMBOL_GPL(zte_nppt_qos_default_qmask);
+ 
+ u32 zte_nppt_seddr_mb(struct zte_nppt *np)
+ {

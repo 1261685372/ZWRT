@@ -4,7 +4,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=zte-core
 PKG_VERSION:=1.3
-PKG_RELEASE:=23
+PKG_RELEASE:=25
 PKG_LICENSE:=GPL-2.0-only
 
 PKG_CONFIG_DEPENDS := \
@@ -29,7 +29,7 @@ endef
 define Package/zte-core/description
   Unified C11 multi-call control binary (/usr/sbin/zte-core) driving
   /dev/zx279133-ctl and /dev/zte-pon with per-board Kconfig isolation
-  across NPU QoS, WAN topology sync, Smart SQM v5 / ZOAF v2 / MAC telemetry,
+  across NPU QoS, WAN topology sync, OAF-gated NPU SQM / ZOAF v2 / MAC telemetry,
   PON ONU stack, and SR1010 firmware slot tools.
 endef
 

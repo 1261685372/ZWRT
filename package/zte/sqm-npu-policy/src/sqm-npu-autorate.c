@@ -68,16 +68,7 @@ struct zte_npu_qos_op_req {
 	uint32_t weights[8];
 };
 
-struct zte_npu_sqm_cmd_req {
-	uint32_t version;
-	uint32_t flags;
-	uint32_t len;
-	uint32_t reserved;
-	uint64_t buf_ptr;
-};
-
 #define ZTE_NPU_CTL_IOC_QOS_OP		_IOW(ZTE_NPU_CTL_IOC_MAGIC, 0x05, struct zte_npu_qos_op_req)
-#define ZTE_NPU_CTL_IOC_SQM_CMD		_IOW(ZTE_NPU_CTL_IOC_MAGIC, 0x08, struct zte_npu_sqm_cmd_req)
 #endif
 
 #ifdef ZTE_CORE_MULTICALL
@@ -488,44 +479,6 @@ static int write_npu_qos_rate(int ctl_fd, const struct port_set *ps,
 	return any_ok ? 1 : -1;
 }
 
-static void sync_plcr_caps(int ctl_fd, uint32_t up_kbps, uint32_t down_kbps,
-			   uint32_t bt_pct, uint32_t bulk_pct)
-{
-	uint32_t bt_kbps = 0, bulk_kbps = 0;
-	char cmd[192];
-	int len;
-
-	if (ctl_fd < 0)
-		return;
-
-	if (down_kbps > 0U && bt_pct > 0U) {
-		bt_kbps = (uint32_t)(((uint64_t)down_kbps * (uint64_t)bt_pct) / 100ULL);
-		if (bt_kbps < 64U)
-			bt_kbps = 64U;
-	}
-	if (down_kbps > 0U && bulk_pct > 0U && bulk_pct < 100U) {
-		bulk_kbps = (uint32_t)(((uint64_t)down_kbps * (uint64_t)bulk_pct) / 100ULL);
-		if (bulk_kbps < 128U)
-			bulk_kbps = 128U;
-	}
-
-	len = snprintf(cmd, sizeof(cmd),
-		       "config bw_up_kbps=%u bw_down_kbps=%u ds_bt_rate_kbps=%u ds_bulk_rate_kbps=%u\n",
-		       up_kbps, down_kbps, bt_kbps, bulk_kbps);
-	if (len <= 0 || (size_t)len >= sizeof(cmd))
-		return;
-
-	struct zte_npu_sqm_cmd_req req;
-
-	memset(&req, 0, sizeof(req));
-	req.version = ZTE_NPU_CTL_VERSION;
-	req.flags = 0U;
-	req.len = (uint32_t)len;
-	req.buf_ptr = (uint64_t)(uintptr_t)cmd;
-	(void)autorate_ctl_ioctl(ctl_fd, ZTE_NPU_CTL_IOC_SQM_CMD, &req);
-	memset(cmd, 0, sizeof(cmd));
-}
-
 static bool
 read_seddr_snapshot(const volatile struct zte_seddr_sqm_telemetry *map,
 		    struct zte_seddr_sqm_telemetry *snap)
@@ -619,13 +572,9 @@ static void autorate_idle_recover_step(int ctl_fd,
 				       uint32_t base_up, uint32_t base_down,
 				       uint32_t min_up, uint32_t max_up,
 				       uint32_t min_down, uint32_t max_down,
-				       uint32_t q0_pct, uint32_t ds_bt_mode,
-				       uint32_t ds_bt_pct, uint32_t ds_bulk_pct,
+				       uint32_t q0_pct,
 				       uint32_t *cur_up, uint32_t *cur_down,
-				       uint32_t *applied_up, uint32_t *applied_down,
-				       uint32_t *applied_plcr_up,
-				       uint32_t *applied_plcr_down,
-				       uint64_t *last_plcr_ns, uint64_t now_ns)
+				       uint32_t *applied_up, uint32_t *applied_down)
 {
 	if (base_up > 0U && (*cur_up != base_up || *applied_up != base_up)) {
 		uint32_t next_up = *cur_up;
@@ -663,27 +612,6 @@ static void autorate_idle_recover_step(int ctl_fd,
 			*cur_down = next_down;
 			if (wr > 0)
 				*applied_down = next_down;
-		}
-	}
-
-	if (ds_bt_mode == 1U || ds_bt_mode == 3U) {
-		bool at_base = (base_up == 0U || *applied_up == base_up) &&
-			       (base_down == 0U || *applied_down == base_down);
-		bool plcr_dirty = (*applied_plcr_down != *applied_down) ||
-				  (*applied_plcr_up != *applied_up);
-		uint32_t pdiff = *applied_down > *applied_plcr_down ?
-				 (*applied_down - *applied_plcr_down) :
-				 (*applied_plcr_down - *applied_down);
-		if (plcr_dirty &&
-		    (at_base ||
-		     (base_down > 0U &&
-		      pdiff >= (*applied_plcr_down * 15U) / 100U &&
-		      (now_ns - *last_plcr_ns) >= 15000000000ULL))) {
-			sync_plcr_caps(ctl_fd, *applied_up, *applied_down,
-				       ds_bt_pct, ds_bulk_pct);
-			*applied_plcr_up = *applied_up;
-			*applied_plcr_down = *applied_down;
-			*last_plcr_ns = now_ns;
 		}
 	}
 }
@@ -930,8 +858,10 @@ static void write_state_file(const char *zone, uint32_t load_pct,
 #ifdef ZTE_CORE_UNIT_TEST
 bool zte_autorate_test_sample(const volatile struct zte_seddr_sqm_telemetry *seddr_map,
 			      bool *have_seddr,
+			      uint64_t *prev_seddr_ns,
 			      uint64_t *prev_ul_b, uint64_t *prev_dl_b,
 			      uint64_t *prev_ns, uint64_t now_ns,
+			      uint64_t *dt_ns_out,
 			      uint64_t *d_ul_out, uint64_t *d_dl_out)
 {
 	struct port_set empty_ps;
@@ -939,30 +869,29 @@ bool zte_autorate_test_sample(const volatile struct zte_seddr_sqm_telemetry *sed
 
 	init_port_set(&empty_ps, "none");
 	return autorate_sample_counters(seddr_map, &empty_ps, &empty_ps,
-					have_seddr, prev_ul_b, prev_dl_b,
-					prev_ns, now_ns, d_ul_out, d_dl_out,
+					have_seddr, prev_seddr_ns,
+					prev_ul_b, prev_dl_b,
+					prev_ns, now_ns, dt_ns_out,
+					d_ul_out, d_dl_out,
 					&uq, &dq);
 }
 
 void zte_autorate_test_idle_step(int ctl_fd, const char *wan_if, const char *lan_if,
 				 uint32_t base_up, uint32_t base_down,
-				 uint32_t q0_pct, uint32_t ds_bt_mode,
-				 uint32_t ds_bt_pct, uint32_t ds_bulk_pct,
+				 uint32_t min_up, uint32_t max_up,
+				 uint32_t min_down, uint32_t max_down,
+				 uint32_t q0_pct,
 				 uint32_t *cur_up, uint32_t *cur_down,
-				 uint32_t *applied_up, uint32_t *applied_down,
-				 uint32_t *applied_plcr_up,
-				 uint32_t *applied_plcr_down,
-				 uint64_t *last_plcr_ns, uint64_t now_ns)
+				 uint32_t *applied_up, uint32_t *applied_down)
 {
 	struct port_set wp, lp;
 
 	init_port_set(&wp, wan_if);
 	init_port_set(&lp, lan_if);
 	autorate_idle_recover_step(ctl_fd, &wp, &lp, base_up, base_down,
-				   q0_pct, ds_bt_mode, ds_bt_pct, ds_bulk_pct,
-				   cur_up, cur_down, applied_up, applied_down,
-				   applied_plcr_up, applied_plcr_down,
-				   last_plcr_ns, now_ns);
+				   min_up, max_up, min_down, max_down,
+				   q0_pct, cur_up, cur_down,
+				   applied_up, applied_down);
 	close_port_set(&wp);
 	close_port_set(&lp);
 }
@@ -1004,10 +933,8 @@ int main(int argc, char **argv)
 	uint32_t dec_ms = argc > 7 ? (uint32_t)strtoul(argv[7], NULL, 10) : 12U;
 	uint32_t min_pct = argc > 8 ? (uint32_t)strtoul(argv[8], NULL, 10) : 35U;
 	uint32_t max_pct = argc > 9 ? (uint32_t)strtoul(argv[9], NULL, 10) : 105U;
-	uint32_t ds_bt_mode = argc > 10 ? (uint32_t)strtoul(argv[10], NULL, 10) : 3U;
-	uint32_t ds_bt_pct = argc > 11 ? (uint32_t)strtoul(argv[11], NULL, 10) : 65U;
-	uint32_t ds_bulk_pct = argc > 12 ? (uint32_t)strtoul(argv[12], NULL, 10) : 100U;
-	uint32_t q0_pct = argc > 13 ? (uint32_t)strtoul(argv[13], NULL, 10) : 25U;
+	/* argv[10..12] retained as unused positional slots for CLI compatibility */
+	uint32_t q0_pct = argc > 13 ? (uint32_t)strtoul(argv[13], NULL, 10) : 0U;
 	if (q0_pct > 100U)
 		q0_pct = 100U;
 
@@ -1056,7 +983,6 @@ int main(int argc, char **argv)
 	uint32_t max_down = (uint32_t)(((uint64_t)base_down * (uint64_t)max_pct) / 100ULL);
 	uint32_t cur_up = base_up, cur_down = base_down;
 	uint32_t applied_up = base_up, applied_down = base_down;
-	uint32_t applied_plcr_up = base_up, applied_plcr_down = base_down;
 	uint32_t refl_base_rtt_us[MAX_REFLECTORS] = { 0 };
 	uint32_t consec_timeouts = 0;
 	uint64_t last_idle_probe_ns = 0;
@@ -1069,7 +995,6 @@ int main(int argc, char **argv)
 	uint64_t prev_ns = monotonic_ns();
 	uint64_t prev_ul_b = have_seddr ? snap.ul_tx_bytes : read_port_set_tx_bytes(&wan_ports);
 	uint64_t prev_dl_b = have_seddr ? snap.dl_tx_bytes : read_port_set_tx_bytes(&lan_ports);
-	uint64_t last_plcr_ns = prev_ns;
 
 	sleep_ms_interruptible(1000);
 
@@ -1122,11 +1047,9 @@ int main(int argc, char **argv)
 			autorate_idle_recover_step(ctl_fd, &wan_ports, &lan_ports,
 						   base_up, base_down,
 						   min_up, max_up, min_down, max_down,
-						   q0_pct, ds_bt_mode, ds_bt_pct, ds_bulk_pct,
+						   q0_pct,
 						   &cur_up, &cur_down,
-						   &applied_up, &applied_down,
-						   &applied_plcr_up, &applied_plcr_down,
-						   &last_plcr_ns, now_ns);
+						   &applied_up, &applied_down);
 
 			/*
 			 * Periodically anchor per-reflector unloaded baseline RTT
@@ -1295,21 +1218,6 @@ int main(int argc, char **argv)
 					if (wr > 0)
 						applied_down = next_down;
 				}
-			}
-		}
-
-		if ((rtt_us > 0 || trigger_alarm) &&
-		    base_down > 0 && (ds_bt_mode == 1U || ds_bt_mode == 3U)) {
-			uint32_t pdiff = applied_down > applied_plcr_down ?
-					 (applied_down - applied_plcr_down) :
-					 (applied_plcr_down - applied_down);
-			if (pdiff >= (applied_plcr_down * 15U) / 100U &&
-			    (now_ns - last_plcr_ns) >= 15000000000ULL) {
-				sync_plcr_caps(ctl_fd, applied_up, applied_down,
-					       ds_bt_pct, ds_bulk_pct);
-				applied_plcr_up = applied_up;
-				applied_plcr_down = applied_down;
-				last_plcr_ns = now_ns;
 			}
 		}
 

@@ -35,47 +35,6 @@ static const char * const g_cat_names[13] = {
 	"系统控制",	/* 12 */
 };
 
-struct builtin_hw_app {
-	uint16_t app_id;
-	uint8_t  cat_id;
-	const char *name;
-};
-
-/* Exact 1:1 mirror of kernel nf_sqm_builtin_app_id (1..31) */
-static const struct builtin_hw_app g_builtin_hw_apps[] = {
-	{  1, 12, "TCP控制与确认包" },
-	{  2, 12, "DNS域名解析" },
-	{  3, 12, "NTP与DHCP控制" },
-	{  4, 12, "DoT加密DNS" },
-	{  5,  7, "SSH与远程桌面" },
-	{  6,  2, "WebRTC实时音视频" },
-	{  7, 10, "VPN与加密隧道" },
-	{  8,  1, "王者荣耀" },
-	{  9,  1, "和平精英" },
-	{ 10,  1, "原神与米哈游" },
-	{ 11,  1, "英雄联盟与无畏契约" },
-	{ 12,  1, "CS2与Steam对战" },
-	{ 13,  1, "主机联机对战" },
-	{ 14,  1, "云游戏串流" },
-	{ 15,  3, "实时直播流" },
-	{ 16,  6, "QUIC快速浏览" },
-	{ 17,  6, "HTTPS加密访问" },
-	{ 18,  6, "HTTP网页浏览" },
-	{ 19,  2, "在线会议语音" },
-	{ 20,  8, "局域网NAS共享" },
-	{ 21,  9, "FTP与高速下载" },
-	{ 22, 11, "BitTorrent下载" },
-	{ 23, 11, "BT-DHT与uTP网络" },
-	{ 24, 11, "BT-Tracker寻址" },
-	{ 25, 11, "电驴eD2K与Kad" },
-	{ 26, 11, "迅雷P2P与PCDN" },
-	{ 27,  1, "永劫无间" },
-	{ 28,  1, "我的世界联机" },
-	{ 29,  1, "网游UDP实时流" },
-	{ 30,  8, "云盘大文件同步" },
-	{ 31,  9, "CDN高速大包下载" },
-};
-
 const char *zc_oaf_cat_name(uint8_t cat_id)
 {
 	if (cat_id <= 12U)
@@ -362,7 +321,7 @@ static uint16_t catalog_register_custom(struct zc_oaf_catalog *cat,
 					uint16_t *next_custom_id,
 					bool *oom_out)
 {
-	if (explicit_id >= 32U && explicit_id <= 49999U) {
+	if (explicit_id >= 1U && explicit_id <= 49999U) {
 		if (!catalog_upsert(cat, explicit_id, cat_id, true, name) && oom_out)
 			*oom_out = true;
 		return explicit_id;
@@ -414,23 +373,9 @@ void zc_oaf_catalog_save_tmpfs(const struct zc_oaf_catalog *cat)
 	zc_buf_puts(&jb, "},\"apps\":{");
 
 	size_t emitted = 0;
-	for (size_t i = 0; i < sizeof(g_builtin_hw_apps) / sizeof(g_builtin_hw_apps[0]); i++) {
-		const struct builtin_hw_app *hw = &g_builtin_hw_apps[i];
-		zc_buf_printf(&mb, "%u\t%u\t0\t%s\n",
-			      (unsigned int)hw->app_id,
-			      (unsigned int)hw->cat_id,
-			      hw->name);
-		if (emitted++)
-			zc_buf_puts(&jb, ",");
-		zc_buf_printf(&jb, "\"%u\":{\"cat_id\":%u,\"custom\":false,\"name\":",
-			      (unsigned int)hw->app_id, (unsigned int)hw->cat_id);
-		zc_buf_json_str(&jb, hw->name);
-		zc_buf_puts(&jb, "}");
-	}
-
 	for (size_t i = 0; cat && i < cat->count; i++) {
 		const struct zc_oaf_app_meta *it = &cat->items[i];
-		if (it->app_id < 32U)
+		if (it->app_id == 0U)
 			continue;
 		zc_buf_printf(&mb, "%u\t%u\t%u\t%s\n",
 			      (unsigned int)it->app_id,
@@ -490,10 +435,6 @@ int zc_oaf_catalog_load_tmpfs(struct zc_oaf_catalog *cat)
 	char rel[384], line[256];
 
 	memset(cat, 0, sizeof(*cat));
-	for (size_t i = 0; i < sizeof(g_builtin_hw_apps) / sizeof(g_builtin_hw_apps[0]); i++)
-		(void)catalog_upsert(cat, g_builtin_hw_apps[i].app_id,
-				     g_builtin_hw_apps[i].cat_id, false,
-				     g_builtin_hw_apps[i].name);
 
 	FILE *fp = fopen(zc_rel_path(ZTE_SQM_APPS_MAP_PATH, rel, sizeof(rel)), "r");
 	if (!fp)
@@ -519,7 +460,7 @@ int zc_oaf_catalog_load_tmpfs(struct zc_oaf_catalog *cat)
 		aid = (unsigned int)strtoul(line, NULL, 10);
 		cid = (unsigned int)strtoul(t1, NULL, 10);
 		cust = (unsigned int)strtoul(t2, NULL, 10);
-		if (aid >= 64U && aid <= 65535U && cid <= 12U && nl > 0)
+		if (aid >= 1U && aid <= 65535U && cid <= 12U && nl > 0)
 			(void)catalog_upsert(cat, (uint16_t)aid, (uint8_t)cid,
 					     cust != 0U, t3);
 	}
@@ -549,43 +490,14 @@ void zc_oaf_resolve_label(const struct zc_oaf_catalog *cat,
 			}
 		}
 	}
-	if (!aname && app_id > 0 && app_id < 64U) {
-		for (size_t i = 0; i < sizeof(g_builtin_hw_apps) / sizeof(g_builtin_hw_apps[0]); i++) {
-			if (g_builtin_hw_apps[i].app_id == app_id) {
-				cid = g_builtin_hw_apps[i].cat_id;
-				aname = g_builtin_hw_apps[i].name;
-				break;
-			}
-		}
-	}
 	if (!aname) {
-		if (raw_name && strncmp(raw_name, "hw_", 3) == 0)
-			aname = "NPU硬件预识别";
-		else if (cid == 1U)
-			aname = "网络游戏加速";
-		else if (cid == 2U)
-			aname = "实时音视频通话";
-		else if (cid == 3U)
-			aname = "互动直播流";
-		else if (cid == 4U)
-			aname = "在线影音流媒";
-		else if (cid == 5U)
-			aname = "即时社交通讯";
-		else if (cid == 7U)
-			aname = "远程办公协作";
-		else if (cid == 8U)
-			aname = "云盘数据同步";
-		else if (cid == 9U)
-			aname = "CDN高速下载";
-		else if (cid == 10U)
-			aname = "加密代理隧道";
-		else if (cid == 11U)
-			aname = "P2P与共享流量";
-		else if (cid == 12U)
-			aname = "基础网络控制";
+		if (raw_name && *raw_name)
+			aname = raw_name;
+		else if (cid >= 1U && cid <= 12U)
+			aname = zc_oaf_cat_name(cid);
 		else {
-			cid = 6U;
-			aname = "加密网页与资讯";
+			cid = 0U;
+			aname = "未归类流量";
 		}
 	}
 
@@ -903,13 +815,20 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 	uint32_t plen = rd_le32(hdr + 20);
 	uint32_t expected_crc = rd_le32(hdr + 24);
 
-	if (plen == 0U || plen > 262144U || rec_cnt > 16384U) {
+	if (plen > 262144U || rec_cnt > 16384U) {
 		fclose(fp);
 		return -E2BIG;
 	}
 	if ((uint64_t)sb.st_size != 28ULL + (uint64_t)plen) {
 		fclose(fp);
 		return -EINVAL;
+	}
+	if (plen == 0U) {
+		fclose(fp);
+		if (rec_cnt != 0U)
+			return -EINVAL;
+		return (expected_crc == zc_crc32_ieee((const uint8_t *)"", 0U)) ?
+		       0 : -EBADMSG;
 	}
 
 	uint8_t *payload = malloc(plen);
@@ -1025,7 +944,7 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 				uint8_t cat_id = payload[off + 1];
 				uint16_t app_id = rd_le16(payload + off + 2U);
 				uint8_t ll = payload[off + 4];
-				if (cat_id > 12U || app_id < 64U ||
+				if (cat_id > 12U || app_id == 0U ||
 				    off + 5U + ll > plen ||
 				    !oaf_valid_utf8_label(payload + off + 5U, ll)) {
 					rc = -EINVAL;
@@ -1047,7 +966,7 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 				uint8_t cat_id = payload[off + 2];
 				uint16_t app_id = rd_le16(payload + off + 3U);
 				uint8_t slen = payload[off + 5];
-				if (tid >= 11U || cat_id > 12U || app_id < 64U ||
+				if (tid >= 11U || cat_id > 12U || app_id == 0U ||
 				    off + 6U + slen > plen ||
 				    !oaf_valid_domain_bytes(payload + off + 6U, slen)) {
 					rc = -EINVAL;
@@ -1082,7 +1001,7 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 				uint8_t nl = payload[off + 14], dl = payload[off + 15];
 				uint8_t rl = payload[off + 16], hl = payload[off + 17];
 				size_t tot = 18U + nl + dl + rl + hl;
-				if (tid >= 11U || cat_id > 12U || app_id < 64U ||
+				if (tid >= 11U || cat_id > 12U || app_id == 0U ||
 				    (pid != 0U && pid != 6U && pid != 17U) ||
 				    !oaf_valid_port_pair(sp_lo, sp_hi) ||
 				    !oaf_valid_port_pair(dp_lo, dp_hi) ||
@@ -1618,13 +1537,8 @@ static int parse_custom_oaf_file(const char *custom_path,
 					while (*after && isspace((unsigned char)*after))
 						after++;
 					if (*after) {
-						if (parsed_id >= 32UL && parsed_id <= 49999UL) {
+						if (parsed_id >= 1UL && parsed_id <= 49999UL)
 							explicit_aid = (uint16_t)parsed_id;
-						} else if (parsed_id >= 1UL && parsed_id <= 31UL) {
-							fprintf(stderr,
-								"sqm-npu-ctl: custom_oaf.cfg app_id %lu is reserved for NPU/kernel built-ins (1-31); use 32-63 for custom behavior rules\n",
-								parsed_id);
-						}
 						hp = after;
 					}
 				}
@@ -1941,27 +1855,10 @@ int zc_oaf_build_sqm_cmds(const char *db_path, bool enable_builtin,
 	if (enable_custom) {
 		const char *cp = (custom_path && *custom_path) ?
 				 custom_path : ZTE_CUSTOM_OAF_DEFAULT_PATH;
-		if (!enable_builtin) {
-			char rel[384];
-			if (access(zc_rel_path(cp, rel, sizeof(rel)), R_OK) != 0) {
-				fprintf(stderr,
-					"sqm-npu-ctl: custom_only OAF mode requires readable %s (%s)\n",
-					cp, strerror(errno));
-				rc = -ENOENT;
-				goto out_fail;
-			}
-		}
 		rc = parse_custom_oaf_file(cp, &cat, &stage_cmds, &dt,
 					   &uniq_doms, &uniq_sigs, &st);
 		if (rc < 0)
 			goto out_fail;
-		if (!enable_builtin && st.custom_domains == 0U && st.custom_sigs == 0U) {
-			fprintf(stderr,
-				"sqm-npu-ctl: custom_only OAF mode rejected empty custom library %s (0 valid rules)\n",
-				cp);
-			rc = -EINVAL;
-			goto out_fail;
-		}
 	}
 
 	if (stage_cmds.oom || dt.oom || uniq_doms.oom || uniq_sigs.oom) {

@@ -100,10 +100,11 @@ static int cmd_status(void)
 		return 1;
 	}
 
-	printf("version=%u enabled=%u seddr_mb=%u plcr_buckets=%u "
+	printf("version=%u enabled=%u queue_split=%u seddr_mb=%u plcr_buckets=%u "
 	       "rate_unit=kbps cap_unit=raw full_sqm=1 nat66=%u 4in6_pppoe=%u\n",
 	       (unsigned int)st->version,
 	       (st->flags & ZTE_NPU_QOS_F_SQM_ENABLED) ? 1U : 0U,
+	       (st->flags & ZTE_NPU_QOS_F_QUEUE_SPLIT) ? 1U : 0U,
 	       (unsigned int)st->seddr_mb,
 	       (unsigned int)st->plcr_buckets,
 	       (st->flags & ZTE_NPU_QOS_F_NAT66_ENABLED) ? 1U : 0U,
@@ -236,8 +237,9 @@ static int cmd_flags(int argc, char **argv)
 		return 1;
 	}
 
-	printf("sqm=%u police=%u mac_limits=%u nat66=%u 4in6_pppoe=%u\n",
+	printf("sqm=%u queue_split=%u police=%u mac_limits=%u nat66=%u 4in6_pppoe=%u\n",
 	       (st->flags & ZTE_NPU_QOS_F_SQM_ENABLED) ? 1U : 0U,
+	       (st->flags & ZTE_NPU_QOS_F_QUEUE_SPLIT) ? 1U : 0U,
 	       (st->flags & ZTE_NPU_QOS_F_POLICE_ENABLED) ? 1U : 0U,
 	       (st->flags & ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED) ? 1U : 0U,
 	       (st->flags & ZTE_NPU_QOS_F_NAT66_ENABLED) ? 1U : 0U,

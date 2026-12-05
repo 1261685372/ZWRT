@@ -364,7 +364,7 @@ def compile_rules_ex(text: str) -> tuple[list[bytes], int, int, int, dict[str, i
     def register_app(explicit_id: int | None, cat_id: int, app_label: str) -> int:
         nonlocal next_auto_app_id
         key = (cat_id, app_label)
-        if explicit_id is not None and 64 <= explicit_id <= 49999:
+        if explicit_id is not None and 1 <= explicit_id <= 49999:
             aid = explicit_id
         elif key in name_to_appid:
             aid = name_to_appid[key]

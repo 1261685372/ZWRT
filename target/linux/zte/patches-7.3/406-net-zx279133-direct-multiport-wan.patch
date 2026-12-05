@@ -2954,7 +2954,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	eth->red_prepared = false;
  }
  
-@@ -543,23 +635,124 @@
+@@ -543,23 +635,125 @@
  	ZX279133_SSCH_SPEND_BYTE,
  	ZX279133_SSCH_FILL_TIME,
  	ZX279133_SSCH_AGING_TIME,
@@ -3021,11 +3021,10 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	 * SR1010 Max, and PON ONUs) without relying on U-Boot residuals:
 +	 *  - Quiesce global shaper BIT(0)=0 and clear all per-port/per-queue
 +	 *    shapers (0x2c000 BIT(11:2)=0, 0x2c060=0, 0x2c064=0) while loading
-+	 *    indirect RAMs.
-+	 *  - Keep DWRR BIT(1)=1 per OEM np.ko:ssch_set_dwrr_enable_cfg (0x5a524)
-+	 *    with uniform 0x100 weights across all 72 queues (ports 0..8, including
-+	 *    Port 8 / Q64..71 = RED 384..391 CPU delivery queues) in RAM 0 and open
-+	 *    token buckets in RAM 1..4 so reset-zero weights never starve UNI/CPU.
++	 *    indirect RAMs, with SP mode cleared (MODE0=0, MODE1=0 = pure DWRR).
++	 *  - Program MTU-safe uniform 0x1000 (4096 B >= 1536 B) DWRR quantum
++	 *    across all physical UNI/WAN queues Q0..Q63 (ports 0..7), while
++	 *    preserving OEM 0x100 on Port 8 (Q64..71 = RED 384..391 CPU RX).
 +	 */
 +	writel((eth->ssch_saved[0] & ~ZX279133_SSCH_FLAT_CFG_MASK) | 0x3002U,
  	       eth->base + ZX279133_SSCH_CFG);
@@ -3042,7 +3041,9 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
 +
 +	for (i = 0; i < ZX279133_SSCH_QUEUE_COUNT; i++) {
-+		ret = zx279133_ssch_ind_write_locked(eth, 0, i, 0x100U);
++		u32 ssch_q_weight = (i < 64U) ? 0x1000U : 0x100U;
++
++		ret = zx279133_ssch_ind_write_locked(eth, 0, i, ssch_q_weight);
 +		if (ret)
 +			goto out_gate;
 +		ret = zx279133_ssch_ind_write_locked(eth, 3, i, 0x1fffffffU);
@@ -3087,7 +3088,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  }
  
  static void zx279133_ssch_restore(struct zx279133_eth *eth)
-@@ -603,6 +796,10 @@
+@@ -603,6 +797,10 @@
  {
  	unsigned int i, q;
  
@@ -3098,7 +3099,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	for (i = 0; i < ARRAY_SIZE(zx279133_wsch_offsets); i++)
  		eth->wsch_saved[i] = readl(eth->base + zx279133_wsch_offsets[i]);
  
-@@ -660,34 +857,182 @@
+@@ -660,34 +858,183 @@
  	eth->woe_sch_prepared = false;
  }
  
@@ -3221,9 +3222,10 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +
 +		for (q = 0; q < 8; q++) {
 +			u16 qidx = tcont * 8 + q;
++			u32 usch_q_weight = (tcont >= 1U) ? 0x1000U : 0x100U;
 +
 +			ret = zx279133_usch_ind_write_locked(eth, 1, qidx,
-+							     0x100U);
++							     usch_q_weight);
 +			if (ret)
 +				goto out_gate;
 +			if (tcont < ZX279133_USCH_PQ_SHARP_TCONTS) {
@@ -3301,7 +3303,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	eth->usch_prepared = false;
  }
  
-@@ -740,78 +1085,103 @@
+@@ -740,78 +1087,103 @@
  	return 0;
  }
  
@@ -3469,7 +3471,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  }
  
  static void zx279133_uopc_restore(struct zx279133_eth *eth)
-@@ -958,10 +1328,14 @@
+@@ -958,10 +1330,14 @@
  		goto err_qmg_restore;
  	zx279133_sopc_prepare(eth);
  	zx279133_red_prepare(eth);
@@ -3486,7 +3488,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	ret = zx279133_uopc_prepare(eth);
  	if (ret)
  		goto err_uopc_restore;
-@@ -979,9 +1353,11 @@
+@@ -979,9 +1355,11 @@
  err_se_frontend_restore:
  	zx279133_uopc_restore(eth);
  err_uopc_restore:
@@ -5337,7 +5339,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  			for (j = 0; j < p->map_count; j++) {
  				unsigned int offset = p->map[j].offset;
  				u8 map = eth->rx_rss_map[p->map[j].port];
-@@ -3223,6 +4290,2793 @@
+@@ -3223,6 +4290,1631 @@
  		if (ret)
  			return ret;
  	}
@@ -5686,19 +5688,15 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +}
 +
 +/*
-+ * Rear PPU Instruction SRAM NPU-SQM v5 Zone (PC 10800..11799, 1,000 slots;
++ * Rear PPU Instruction SRAM NPU-SQM Zone (PC 10800..10807, 8 slots;
 + * PC 11800..12199 owned by proxy/tunnel software acceleration; PC 12200..12207
 + * guard band before OEM tail PC 12208..12287 on ZX279133 / 16304..16383 on
-+ * ZX279132; legacy tail SQM slot occupancy unregistered & migrated to 10800..11799):
++ * ZX279132):
 + *   - D-07 @ PC 10800..10807 (8 slots, hooked at PC 2334 when SQM enabled):
 + *     Zero-DDR-read 12-bit PLCR-4K flow policer index assembly (2,028 buckets:
-+ *     192..223 + 2100..4095) across all 5 boards without requiring se_ddr_mem.
-+ *   - D-11 @ PC 10808..11799 (992 slots, hooked at PC 6636 IPv4 & PC 6669 IPv6,
-+ *     or PC 6604 IPv4-only): Pure-SRAM dual-stack L3/L4/L7 DPI & pure-ACK
-+ *     pre-classifier (<= 85 cycles worst-case, 0 DDR lookups, 100% ZX279133 &
-+ *     ZX279132 native), stamping 13-bit hint in meta[0x1860][28:16].
-+ *   - Zero-Regression Gating: When experimental_sqm == 0, PC 2334, PC 6636,
-+ *     PC 6669, and PC 6604 remain 100% unmodified!
++ *     192..223 + 2100..4095) across all boards without built-in classification.
++ *   - Built-in D-11 port/L7 pre-classification (PC 10808..11799) is retired so
++ *     unclassified traffic never receives hardcoded hardware queue hints.
 + */
 +#define ZX279133_PPU_OEM_TAIL_START	12208U
 +
@@ -5709,19 +5707,8 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +#define ZX279133_PPU_PC806_ORIG		0x029062e7c0036020ULL
 +#define ZX279133_PPU_PC2334_ORIG	0x050640e680008524ULL
 +#define ZX279133_PPU_PC2334_HOOK	0x0108048f95180520ULL
-+#define ZX279133_PPU_PC6604_ORIG	0x0700800028180523ULL
-+#define ZX279133_PPU_PC6604_HOOK	0x01080ce6951c0520ULL
-+#define ZX279133_PPU_PC6636_ORIG	0x0700800028180523ULL
-+#define ZX279133_PPU_PC6636_HOOK	0x01080cf6951c0520ULL
-+#define ZX279133_PPU_PC6669_ORIG	0x0700800028100523ULL
-+#define ZX279133_PPU_PC6669_HOOK	0x01080d07151e0520ULL
-+#define ZX279133_PPU_D11_COMMIT_ST_PC	11780U
-+#define ZX279133_PPU_D11_ST_META3_INSN	0x040000800000061bULL
-+#define ZX279133_PPU_D11_JMP_EXIT_V4	0x0108170617060520ULL
-+#define ZX279133_PPU_D11_EXIT_V4_PC	11788U
-+#define ZX279133_PPU_D11_RET_6605	0x010817070ce68520ULL
 +
-+static const u64 zx279133_sqm_ext_prog[1000] = {
++static const u64 zx279133_sqm_ext_prog[8] = {
 +	0x050640e680008524ULL, /* 10800: D-07: copy SPR[25][4:0] <- SPR[28][30:26], clr=1 */
 +	0x029048e7c0040000ULL, /* 10801: D-07: cbr SPR[28][31]==0 -> PC 2336 (<8192) */
 +	0x05064aee80000525ULL, /* 10802: D-07: copy SPR[25][10:5] <- SPR[29][31:26], clr=0 */
@@ -5730,998 +5717,6 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	0x0108151b04908520ULL, /* 10805: D-07: branch -> PC 2337 */
 +	0x0000000000000000ULL, /* 10806: D-07: pad */
 +	0x0000000000000000ULL, /* 10807: D-07: pad */
-+	0x050080500000053fULL, /* 10808: SPR[2] <- SPR[10] (save flags) */
-+	0x0704000028000523ULL, /* 10809: LD_PKT SPR[16][31:0] <- L3+0 (ver|ihl|tos|tot_len) */
-+	0x0000000000000000ULL, /* 10810: NOP (RAW guard) */
-+	0x0108151e17090520ULL, /* 10811: -> d11_v4_ihl_guard (11794) */
-+	0x050080500000053fULL, /* 10812: SPR[2] <- SPR[10] (save flags) */
-+	0x0704000028080521ULL, /* 10813: LD_PKT SPR[16][15:0] <- L3+4 (IPv6 payload_len) */
-+	0x0000000000000000ULL, /* 10814: NOP (RAW guard) */
-+	0x0108152015240520ULL, /* 10815: -> d11_v6_len_check */
-+	0x01081520952128a0ULL, /* 10816: IPv4: is_udp ? v4_udp_len : v4_tcp_proto_chk */
-+	0x010817041522a8c0ULL, /* 10817: IPv4: is_tcp ? v4_tcp_len : d11_miss */
-+	0x050280800000852fULL, /* 10818: SPR[10][15:0] <- IPv4 tot_len (bit[16]=0) */
-+	0x0000000000000000ULL, /* 10819: NOP (RAW guard) */
-+	0x0108152295268520ULL, /* 10820: -> shared_udp_len */
-+	0x050280800000852fULL, /* 10821: SPR[10][15:0] <- IPv4 tot_len (bit[16]=0) */
-+	0x0000000000000000ULL, /* 10822: NOP (RAW guard) */
-+	0x0108152415328520ULL, /* 10823: -> shared_tcp_len */
-+	0x01081524952528a0ULL, /* 10824: IPv6: is_udp ? v6_udp_len : v6_tcp_proto_chk */
-+	0x01081704153128c0ULL, /* 10825: IPv6: is_tcp ? v6_tcp_len : d11_miss */
-+	0x050280800000852fULL, /* 10826: SPR[10][15:0] <- IPv6 payload_len */
-+	0x0102a00002000520ULL, /* 10827: SPR[10][16] <- 1 (is_v6) */
-+	0x0000000000000000ULL, /* 10828: NOP (RAW guard) */
-+	0x010815271540a9e0ULL, /* 10829: uhi10 bit[15] */
-+	0x010815279540a9c0ULL, /* 10830: uhi10 bit[14] */
-+	0x010815281540a9a0ULL, /* 10831: uhi10 bit[13] */
-+	0x010815289540a980ULL, /* 10832: uhi10 bit[12] */
-+	0x010815291540a960ULL, /* 10833: uhi10 bit[11] */
-+	0x010815299540a940ULL, /* 10834: uhi10 bit[10] */
-+	0x0108152a1540a920ULL, /* 10835: uhi10 bit[9] */
-+	0x0108152a9540a900ULL, /* 10836: uhi10 bit[8] */
-+	0x0108152b1540a8e0ULL, /* 10837: uhi10 bit[7] */
-+	0x0108152b9540a8c0ULL, /* 10838: uhi10 bit[6] */
-+	0x0108152c152faa00ULL, /* 10839: is_v6 ? v6_udp_lo6 : v4_udp_lo6 */
-+	0x0108152c952e28a0ULL, /* 10840: v4ulo bit[5] */
-+	0x01081704152d2880ULL, /* 10841: v4ulo bit[4] */
-+	0x01081704152da860ULL, /* 10842: v4ulo bit[3] */
-+	0x01081704160da840ULL, /* 10843: v4ulo bit[2] */
-+	0x0108152e9540a880ULL, /* 10844: v4ulo bit[4] */
-+	0x0108152f1540a860ULL, /* 10845: v4ulo bit[3] */
-+	0x0108160d9540a840ULL, /* 10846: v4ulo bit[2] */
-+	0x010815301540a8a0ULL, /* 10847: v6ulo bit[5] */
-+	0x010815309540a880ULL, /* 10848: v6ulo bit[4] */
-+	0x01081704160da860ULL, /* 10849: v6ulo bit[3] */
-+	0x050280800000852fULL, /* 10850: SPR[10][15:0] <- IPv6 payload_len */
-+	0x0102a00002000520ULL, /* 10851: SPR[10][16] <- 1 (is_v6) */
-+	0x0000000000000000ULL, /* 10852: NOP (RAW guard) */
-+	0x01081533159a29e0ULL, /* 10853: thi10 bit[15] */
-+	0x01081533959a29c0ULL, /* 10854: thi10 bit[14] */
-+	0x01081534159a29a0ULL, /* 10855: thi10 bit[13] */
-+	0x01081534959a2980ULL, /* 10856: thi10 bit[12] */
-+	0x01081535159a2960ULL, /* 10857: thi10 bit[11] */
-+	0x01081535959a2940ULL, /* 10858: thi10 bit[10] */
-+	0x01081536159a2920ULL, /* 10859: thi10 bit[9] */
-+	0x01081536959a2900ULL, /* 10860: thi10 bit[8] */
-+	0x01081537159a28e0ULL, /* 10861: thi10 bit[7] */
-+	0x01081537959a28c0ULL, /* 10862: thi10 bit[6] */
-+	0x01081538153d2a00ULL, /* 10863: is_v6 ? v6_tcp_lo6 : v4_tcp_lo6 */
-+	0x010817041538a8a0ULL, /* 10864: v4tlo bit[5] */
-+	0x01081539153b2880ULL, /* 10865: v4tlo bit[4] */
-+	0x010817041539a860ULL, /* 10866: v4tlo bit[3] */
-+	0x0108153a15982840ULL, /* 10867: v4tlo bit[2] */
-+	0x0108153a95972820ULL, /* 10868: v4tlo bit[1] */
-+	0x0108159615972800ULL, /* 10869: v4tlo bit[0] */
-+	0x0108153b959a2860ULL, /* 10870: v4tlo bit[3] */
-+	0x01081598153c2840ULL, /* 10871: v4tlo bit[2] */
-+	0x0108153c95982820ULL, /* 10872: v4tlo bit[1] */
-+	0x0108159915982800ULL, /* 10873: v4tlo bit[0] */
-+	0x0108153d953f28a0ULL, /* 10874: v6tlo bit[5] */
-+	0x01081704153e2880ULL, /* 10875: v6tlo bit[4] */
-+	0x0108153e95982860ULL, /* 10876: v6tlo bit[3] */
-+	0x01081704153a2840ULL, /* 10877: v6tlo bit[2] */
-+	0x0108153f959a2880ULL, /* 10878: v6tlo bit[4] */
-+	0x01081540159a2860ULL, /* 10879: v6tlo bit[3] */
-+	0x0108153c159a2840ULL, /* 10880: v6tlo bit[2] */
-+	0x0704000008100523ULL, /* 10881: LD_PKT SPR[16] <- UDP L4+8..11 */
-+	0x0000000000000000ULL, /* 10882: NOP (RAW guard) */
-+	0x050280800000853fULL, /* 10883: SPR[10][31:0] <- UDP payload[0..3] */
-+	0x0000000000000000ULL, /* 10884: NOP (RAW guard) */
-+	0x010815431567abe0ULL, /* 10885: ul7 bit[31] */
-+	0x010815439556abc0ULL, /* 10886: ul7 bit[30] */
-+	0x01081544160daba0ULL, /* 10887: ul7 bit[29] */
-+	0x01081544960dab80ULL, /* 10888: ul7 bit[28] */
-+	0x01081545160dab60ULL, /* 10889: ul7 bit[27] */
-+	0x01081545960dab40ULL, /* 10890: ul7 bit[26] */
-+	0x01081546160dab20ULL, /* 10891: ul7 bit[25] */
-+	0x010815469552ab00ULL, /* 10892: ul7 bit[24] */
-+	0x01081547160daae0ULL, /* 10893: ul7 bit[23] */
-+	0x01081547960daac0ULL, /* 10894: ul7 bit[22] */
-+	0x01081548160daaa0ULL, /* 10895: ul7 bit[21] */
-+	0x01081548960daa80ULL, /* 10896: ul7 bit[20] */
-+	0x01081549160daa60ULL, /* 10897: ul7 bit[19] */
-+	0x01081549960daa40ULL, /* 10898: ul7 bit[18] */
-+	0x0108154a160daa20ULL, /* 10899: ul7 bit[17] */
-+	0x0108154a957e2a00ULL, /* 10900: ul7 bit[16] */
-+	0x0108154b160da9e0ULL, /* 10901: ul7 bit[15] */
-+	0x0108154b960da9c0ULL, /* 10902: ul7 bit[14] */
-+	0x0108154c160da9a0ULL, /* 10903: ul7 bit[13] */
-+	0x0108154c960da980ULL, /* 10904: ul7 bit[12] */
-+	0x0108154d160da960ULL, /* 10905: ul7 bit[11] */
-+	0x0108160d954da940ULL, /* 10906: ul7 bit[10] */
-+	0x0108154e160da920ULL, /* 10907: ul7 bit[9] */
-+	0x0108154e960da900ULL, /* 10908: ul7 bit[8] */
-+	0x0108154f160da8e0ULL, /* 10909: ul7 bit[7] */
-+	0x0108154f960da8c0ULL, /* 10910: ul7 bit[6] */
-+	0x01081550160da8a0ULL, /* 10911: ul7 bit[5] */
-+	0x0108160d9550a880ULL, /* 10912: ul7 bit[4] */
-+	0x01081551160da860ULL, /* 10913: ul7 bit[3] */
-+	0x0108160d9551a840ULL, /* 10914: ul7 bit[2] */
-+	0x0108160d95522820ULL, /* 10915: ul7 bit[1] */
-+	0x0108160d95742800ULL, /* 10916: ul7 bit[0] */
-+	0x01081553160daae0ULL, /* 10917: ul7 bit[23] */
-+	0x01081553960daac0ULL, /* 10918: ul7 bit[22] */
-+	0x01081554160daaa0ULL, /* 10919: ul7 bit[21] */
-+	0x01081554960daa80ULL, /* 10920: ul7 bit[20] */
-+	0x01081555160daa60ULL, /* 10921: ul7 bit[19] */
-+	0x01081555960daa40ULL, /* 10922: ul7 bit[18] */
-+	0x01081556160daa20ULL, /* 10923: ul7 bit[17] */
-+	0x0108160d957e2a00ULL, /* 10924: ul7 bit[16] */
-+	0x0108160d95572ba0ULL, /* 10925: ul7 bit[29] */
-+	0x01081557960dab80ULL, /* 10926: ul7 bit[28] */
-+	0x01081558160dab60ULL, /* 10927: ul7 bit[27] */
-+	0x0108160d9558ab40ULL, /* 10928: ul7 bit[26] */
-+	0x01081559160dab20ULL, /* 10929: ul7 bit[25] */
-+	0x01081559960dab00ULL, /* 10930: ul7 bit[24] */
-+	0x0108155a160daae0ULL, /* 10931: ul7 bit[23] */
-+	0x0108155a960daac0ULL, /* 10932: ul7 bit[22] */
-+	0x0108160d955b2aa0ULL, /* 10933: ul7 bit[21] */
-+	0x0108160d955baa80ULL, /* 10934: ul7 bit[20] */
-+	0x0108155c160daa60ULL, /* 10935: ul7 bit[19] */
-+	0x0108155c960daa40ULL, /* 10936: ul7 bit[18] */
-+	0x0108155d160daa20ULL, /* 10937: ul7 bit[17] */
-+	0x0108160d955daa00ULL, /* 10938: ul7 bit[16] */
-+	0x0108155e160da9e0ULL, /* 10939: ul7 bit[15] */
-+	0x0108155e960da9c0ULL, /* 10940: ul7 bit[14] */
-+	0x0108160d955f29a0ULL, /* 10941: ul7 bit[13] */
-+	0x0108160d955fa980ULL, /* 10942: ul7 bit[12] */
-+	0x0108160d95602960ULL, /* 10943: ul7 bit[11] */
-+	0x01081560960da940ULL, /* 10944: ul7 bit[10] */
-+	0x0108160d95612920ULL, /* 10945: ul7 bit[9] */
-+	0x01081561960da900ULL, /* 10946: ul7 bit[8] */
-+	0x01081562160da8e0ULL, /* 10947: ul7 bit[7] */
-+	0x0108160d9562a8c0ULL, /* 10948: ul7 bit[6] */
-+	0x0108160d956328a0ULL, /* 10949: ul7 bit[5] */
-+	0x010815639565a880ULL, /* 10950: ul7 bit[4] */
-+	0x01081564160da860ULL, /* 10951: ul7 bit[3] */
-+	0x01081564960da840ULL, /* 10952: ul7 bit[2] */
-+	0x01081565160da820ULL, /* 10953: ul7 bit[1] */
-+	0x0108160d96fb2800ULL, /* 10954: ul7 bit[0] */
-+	0x01081566160da860ULL, /* 10955: ul7 bit[3] */
-+	0x01081566960da840ULL, /* 10956: ul7 bit[2] */
-+	0x0108156515672820ULL, /* 10957: ul7 bit[1] */
-+	0x010816fb160da800ULL, /* 10958: ul7 bit[0] */
-+	0x0108160d95682bc0ULL, /* 10959: ul7 bit[30] */
-+	0x01081568960daae0ULL, /* 10960: ul7 bit[23] */
-+	0x01081569160daac0ULL, /* 10961: ul7 bit[22] */
-+	0x01081569960daaa0ULL, /* 10962: ul7 bit[21] */
-+	0x0108156a160daa80ULL, /* 10963: ul7 bit[20] */
-+	0x0108156a960daa60ULL, /* 10964: ul7 bit[19] */
-+	0x0108156b160daa40ULL, /* 10965: ul7 bit[18] */
-+	0x0108156b960daa20ULL, /* 10966: ul7 bit[17] */
-+	0x0108156c160daa00ULL, /* 10967: ul7 bit[16] */
-+	0x0108156c960da9e0ULL, /* 10968: ul7 bit[15] */
-+	0x0108156d160da9c0ULL, /* 10969: ul7 bit[14] */
-+	0x0108156d960da9a0ULL, /* 10970: ul7 bit[13] */
-+	0x0108156e160da980ULL, /* 10971: ul7 bit[12] */
-+	0x0108156e960da960ULL, /* 10972: ul7 bit[11] */
-+	0x0108156f160da940ULL, /* 10973: ul7 bit[10] */
-+	0x0108156f960da920ULL, /* 10974: ul7 bit[9] */
-+	0x01081570160da900ULL, /* 10975: ul7 bit[8] */
-+	0x01081570960da8e0ULL, /* 10976: ul7 bit[7] */
-+	0x01081571160da8c0ULL, /* 10977: ul7 bit[6] */
-+	0x01081571960da8a0ULL, /* 10978: ul7 bit[5] */
-+	0x01081572160da880ULL, /* 10979: ul7 bit[4] */
-+	0x01081572960da860ULL, /* 10980: ul7 bit[3] */
-+	0x01081573160da840ULL, /* 10981: ul7 bit[2] */
-+	0x01081573960da820ULL, /* 10982: ul7 bit[1] */
-+	0x01081590160da800ULL, /* 10983: ul7 bit[0] */
-+	0x0704000008180523ULL, /* 10984: LD_PKT SPR[16] <- UDP L4+12..15 */
-+	0x0000000000000000ULL, /* 10985: NOP (RAW guard) */
-+	0x050280840000852fULL, /* 10986: SPR[10][15:0] <- UDP payload[4..5] */
-+	0x0000000000000000ULL, /* 10987: NOP (RAW guard) */
-+	0x01081576960da9e0ULL, /* 10988: ubep2 bit[15] */
-+	0x01081577160da9c0ULL, /* 10989: ubep2 bit[14] */
-+	0x0108160d9577a9a0ULL, /* 10990: ubep2 bit[13] */
-+	0x01081578160da980ULL, /* 10991: ubep2 bit[12] */
-+	0x01081578960da960ULL, /* 10992: ubep2 bit[11] */
-+	0x0108160d95792940ULL, /* 10993: ubep2 bit[10] */
-+	0x0108160d9579a920ULL, /* 10994: ubep2 bit[9] */
-+	0x0108160d957a2900ULL, /* 10995: ubep2 bit[8] */
-+	0x0108157a960da8e0ULL, /* 10996: ubep2 bit[7] */
-+	0x0108157b160da8c0ULL, /* 10997: ubep2 bit[6] */
-+	0x0108157b960da8a0ULL, /* 10998: ubep2 bit[5] */
-+	0x0108160d957c2880ULL, /* 10999: ubep2 bit[4] */
-+	0x0108157c960da860ULL, /* 11000: ubep2 bit[3] */
-+	0x0108157d160da840ULL, /* 11001: ubep2 bit[2] */
-+	0x0108157d960da820ULL, /* 11002: ubep2 bit[1] */
-+	0x010816fc160da800ULL, /* 11003: ubep2 bit[0] */
-+	0x0704000008180523ULL, /* 11004: LD_PKT SPR[16] <- UDP L4+12..15 (STUN cookie) */
-+	0x0000000000000000ULL, /* 11005: NOP (RAW guard) */
-+	0x050280800000853fULL, /* 11006: SPR[10][31:0] <- cookie[31:0] */
-+	0x0000000000000000ULL, /* 11007: NOP (RAW guard) */
-+	0x01081580960dabe0ULL, /* 11008: ustun bit[31] */
-+	0x01081581160dabc0ULL, /* 11009: ustun bit[30] */
-+	0x0108160d9581aba0ULL, /* 11010: ustun bit[29] */
-+	0x01081582160dab80ULL, /* 11011: ustun bit[28] */
-+	0x01081582960dab60ULL, /* 11012: ustun bit[27] */
-+	0x01081583160dab40ULL, /* 11013: ustun bit[26] */
-+	0x01081583960dab20ULL, /* 11014: ustun bit[25] */
-+	0x0108160d95842b00ULL, /* 11015: ustun bit[24] */
-+	0x01081584960daae0ULL, /* 11016: ustun bit[23] */
-+	0x01081585160daac0ULL, /* 11017: ustun bit[22] */
-+	0x01081585960daaa0ULL, /* 11018: ustun bit[21] */
-+	0x0108160d95862a80ULL, /* 11019: ustun bit[20] */
-+	0x01081586960daa60ULL, /* 11020: ustun bit[19] */
-+	0x01081587160daa40ULL, /* 11021: ustun bit[18] */
-+	0x0108160d9587aa20ULL, /* 11022: ustun bit[17] */
-+	0x01081588160daa00ULL, /* 11023: ustun bit[16] */
-+	0x0108160d9588a9e0ULL, /* 11024: ustun bit[15] */
-+	0x01081589160da9c0ULL, /* 11025: ustun bit[14] */
-+	0x0108160d9589a9a0ULL, /* 11026: ustun bit[13] */
-+	0x0108158a160da980ULL, /* 11027: ustun bit[12] */
-+	0x0108158a960da960ULL, /* 11028: ustun bit[11] */
-+	0x0108160d958b2940ULL, /* 11029: ustun bit[10] */
-+	0x0108158b960da920ULL, /* 11030: ustun bit[9] */
-+	0x0108158c160da900ULL, /* 11031: ustun bit[8] */
-+	0x0108158c960da8e0ULL, /* 11032: ustun bit[7] */
-+	0x0108160d958d28c0ULL, /* 11033: ustun bit[6] */
-+	0x0108158d960da8a0ULL, /* 11034: ustun bit[5] */
-+	0x0108158e160da880ULL, /* 11035: ustun bit[4] */
-+	0x0108158e960da860ULL, /* 11036: ustun bit[3] */
-+	0x0108158f160da840ULL, /* 11037: ustun bit[2] */
-+	0x0108160d958fa820ULL, /* 11038: ustun bit[1] */
-+	0x010816e7160da800ULL, /* 11039: ustun bit[0] */
-+	0x0704000008180523ULL, /* 11040: LD_PKT SPR[16] <- UDP L4+12..15 */
-+	0x0000000000000000ULL, /* 11041: NOP (RAW guard) */
-+	0x0502808600008527ULL, /* 11042: SPR[10][7:0] <- UDP payload[4] */
-+	0x0000000000000000ULL, /* 11043: NOP (RAW guard) */
-+	0x01081592960da8e0ULL, /* 11044: uquic4 bit[7] */
-+	0x01081593160da8c0ULL, /* 11045: uquic4 bit[6] */
-+	0x01081593960da8a0ULL, /* 11046: uquic4 bit[5] */
-+	0x01081594160da880ULL, /* 11047: uquic4 bit[4] */
-+	0x01081594960da860ULL, /* 11048: uquic4 bit[3] */
-+	0x01081595160da840ULL, /* 11049: uquic4 bit[2] */
-+	0x01081595960da820ULL, /* 11050: uquic4 bit[1] */
-+	0x0108160d96f22800ULL, /* 11051: uquic4 bit[0] */
-+	0x0102a00002008522ULL, /* 11052: mode=1 (tack_exact) */
-+	0x01081597159a8520ULL, /* 11053: -> tload_doff */
-+	0x0102a00004008522ULL, /* 11054: mode=2 (tshort_no_l7) */
-+	0x01081598159a8520ULL, /* 11055: -> tload_doff */
-+	0x0102a00006008522ULL, /* 11056: mode=3 (tdoff5_l7_only) */
-+	0x01081599159a8520ULL, /* 11057: -> tload_doff */
-+	0x0102a00008008522ULL, /* 11058: mode=4 (tmid_52) */
-+	0x0108159a159a8520ULL, /* 11059: -> tload_doff */
-+	0x0102a00000008522ULL, /* 11060: mode=0 (tboth) */
-+	0x0704000008180523ULL, /* 11061: LD_PKT SPR[16] <- TCP L4+12..15 */
-+	0x0000000000000000ULL, /* 11062: NOP (RAW guard) */
-+	0x050280840000052fULL, /* 11063: SPR[10][15:0] <- TCP doff_flags (keep mode[18:16]) */
-+	0x0000000000000000ULL, /* 11064: NOP (RAW guard) */
-+	0x0108159d15a6aa40ULL, /* 11065: tdoff bit[18] */
-+	0x0108159d95a3aa20ULL, /* 11066: tdoff bit[17] */
-+	0x0108159e15a1aa00ULL, /* 11067: tdoff bit[16] */
-+	0x0108159e95a029e0ULL, /* 11068: tdoff bit[15] */
-+	0x01081704159f29c0ULL, /* 11069: tdoff bit[14] */
-+	0x0108159f960da9a0ULL, /* 11070: tdoff bit[13] */
-+	0x0108170415aca980ULL, /* 11071: tdoff bit[12] */
-+	0x010815a0960da9c0ULL, /* 11072: tdoff bit[14] */
-+	0x010815a1160da9a0ULL, /* 11073: tdoff bit[13] */
-+	0x010815ad960da980ULL, /* 11074: tdoff bit[12] */
-+	0x010815a2170429e0ULL, /* 11075: tdoff bit[15] */
-+	0x0108170415a2a9c0ULL, /* 11076: tdoff bit[14] */
-+	0x010815a3170429a0ULL, /* 11077: tdoff bit[13] */
-+	0x0108170415a9a980ULL, /* 11078: tdoff bit[12] */
-+	0x010815a415a62a00ULL, /* 11079: tdoff bit[16] */
-+	0x010815a4970429e0ULL, /* 11080: tdoff bit[15] */
-+	0x0108170415a529c0ULL, /* 11081: tdoff bit[14] */
-+	0x010815a5970429a0ULL, /* 11082: tdoff bit[13] */
-+	0x01081704160da980ULL, /* 11083: tdoff bit[12] */
-+	0x0108159e960da9e0ULL, /* 11084: tdoff bit[15] */
-+	0x010815a717042a20ULL, /* 11085: tdoff bit[17] */
-+	0x010815a797042a00ULL, /* 11086: tdoff bit[16] */
-+	0x0108159e95a829e0ULL, /* 11087: tdoff bit[15] */
-+	0x010815a8970429c0ULL, /* 11088: tdoff bit[14] */
-+	0x010815a9170429a0ULL, /* 11089: tdoff bit[13] */
-+	0x010815a997042980ULL, /* 11090: tdoff bit[12] */
-+	0x010815aa160da8a0ULL, /* 11091: tack_flg bit[5] */
-+	0x0108160d95aaa880ULL, /* 11092: tack_flg bit[4] */
-+	0x010815ab160da860ULL, /* 11093: tack_flg bit[3] */
-+	0x010815ab960da840ULL, /* 11094: tack_flg bit[2] */
-+	0x010815ac160da820ULL, /* 11095: tack_flg bit[1] */
-+	0x010816df160da800ULL, /* 11096: tack_flg bit[0] */
-+	0x0704000008280523ULL, /* 11097: LD_PKT SPR[16] <- TCP L4+20..23 (doff=5) */
-+	0x010815ad95ae8520ULL, /* 11098: -> tcp_l7_common (+1 cycle RAW guard) */
-+	0x0704000008400523ULL, /* 11099: LD_PKT SPR[16] <- TCP L4+32..35 (doff=8) */
-+	0x0000000000000000ULL, /* 11100: NOP (RAW guard) */
-+	0x050280800000853fULL, /* 11101: SPR[10][31:0] <- TCP payload[0..3] */
-+	0x0000000000000000ULL, /* 11102: NOP (RAW guard) */
-+	0x010815b0160dabe0ULL, /* 11103: tl7 bit[31] */
-+	0x010815b095c8abc0ULL, /* 11104: tl7 bit[30] */
-+	0x010815b1160daba0ULL, /* 11105: tl7 bit[29] */
-+	0x0108160d95b1ab80ULL, /* 11106: tl7 bit[28] */
-+	0x010815b2160dab60ULL, /* 11107: tl7 bit[27] */
-+	0x010815b295bfab40ULL, /* 11108: tl7 bit[26] */
-+	0x0108160d95b32b20ULL, /* 11109: tl7 bit[25] */
-+	0x0108160d95b3ab00ULL, /* 11110: tl7 bit[24] */
-+	0x010815b4160daae0ULL, /* 11111: tl7 bit[23] */
-+	0x0108160d95b4aac0ULL, /* 11112: tl7 bit[22] */
-+	0x010815b5160daaa0ULL, /* 11113: tl7 bit[21] */
-+	0x010815b5960daa80ULL, /* 11114: tl7 bit[20] */
-+	0x010815b6160daa60ULL, /* 11115: tl7 bit[19] */
-+	0x010815b6960daa40ULL, /* 11116: tl7 bit[18] */
-+	0x0108160d95b72a20ULL, /* 11117: tl7 bit[17] */
-+	0x010815b7960daa00ULL, /* 11118: tl7 bit[16] */
-+	0x010815b8160da9e0ULL, /* 11119: tl7 bit[15] */
-+	0x0108160d95b8a9c0ULL, /* 11120: tl7 bit[14] */
-+	0x0108160d95b929a0ULL, /* 11121: tl7 bit[13] */
-+	0x010815b9960da980ULL, /* 11122: tl7 bit[12] */
-+	0x0108160d95ba2960ULL, /* 11123: tl7 bit[11] */
-+	0x010815ba960da940ULL, /* 11124: tl7 bit[10] */
-+	0x010815bb160da920ULL, /* 11125: tl7 bit[9] */
-+	0x0108160d95bba900ULL, /* 11126: tl7 bit[8] */
-+	0x010815bc160da8e0ULL, /* 11127: tl7 bit[7] */
-+	0x0108160d95bca8c0ULL, /* 11128: tl7 bit[6] */
-+	0x0108160d95bd28a0ULL, /* 11129: tl7 bit[5] */
-+	0x0108160d95bda880ULL, /* 11130: tl7 bit[4] */
-+	0x010815be160da860ULL, /* 11131: tl7 bit[3] */
-+	0x0108160d95bea840ULL, /* 11132: tl7 bit[2] */
-+	0x010815bf160da820ULL, /* 11133: tl7 bit[1] */
-+	0x010816fa160da800ULL, /* 11134: tl7 bit[0] */
-+	0x0108160d95c02b20ULL, /* 11135: tl7 bit[25] */
-+	0x010815c0960dab00ULL, /* 11136: tl7 bit[24] */
-+	0x010815c1160daae0ULL, /* 11137: tl7 bit[23] */
-+	0x010815c1960daac0ULL, /* 11138: tl7 bit[22] */
-+	0x010815c2160daaa0ULL, /* 11139: tl7 bit[21] */
-+	0x010815c2960daa80ULL, /* 11140: tl7 bit[20] */
-+	0x010815c3160daa60ULL, /* 11141: tl7 bit[19] */
-+	0x010815c3960daa40ULL, /* 11142: tl7 bit[18] */
-+	0x0108160d95c42a20ULL, /* 11143: tl7 bit[17] */
-+	0x0108160d95c4aa00ULL, /* 11144: tl7 bit[16] */
-+	0x010815c5160da9e0ULL, /* 11145: tl7 bit[15] */
-+	0x010815c5960da9c0ULL, /* 11146: tl7 bit[14] */
-+	0x010815c6160da9a0ULL, /* 11147: tl7 bit[13] */
-+	0x010815c6960da980ULL, /* 11148: tl7 bit[12] */
-+	0x010815c7160da960ULL, /* 11149: tl7 bit[11] */
-+	0x010815c7960da940ULL, /* 11150: tl7 bit[10] */
-+	0x010815c816012920ULL, /* 11151: tl7 bit[9] */
-+	0x0108160d96012900ULL, /* 11152: tl7 bit[8] */
-+	0x010815c9160daba0ULL, /* 11153: tl7 bit[29] */
-+	0x010815c995df2b80ULL, /* 11154: tl7 bit[28] */
-+	0x010815ca15d3ab60ULL, /* 11155: tl7 bit[27] */
-+	0x0108160d95caab40ULL, /* 11156: tl7 bit[26] */
-+	0x0108160d95cb2b20ULL, /* 11157: tl7 bit[25] */
-+	0x0108160d95cbab00ULL, /* 11158: tl7 bit[24] */
-+	0x010815cc160daae0ULL, /* 11159: tl7 bit[23] */
-+	0x0108160d95ccaac0ULL, /* 11160: tl7 bit[22] */
-+	0x010815cd160daaa0ULL, /* 11161: tl7 bit[21] */
-+	0x010815cd960daa80ULL, /* 11162: tl7 bit[20] */
-+	0x010815ce160daa60ULL, /* 11163: tl7 bit[19] */
-+	0x0108160d95ceaa40ULL, /* 11164: tl7 bit[18] */
-+	0x010815cf160daa20ULL, /* 11165: tl7 bit[17] */
-+	0x0108160d95cfaa00ULL, /* 11166: tl7 bit[16] */
-+	0x010815d0160da9e0ULL, /* 11167: tl7 bit[15] */
-+	0x0108160d95d0a9c0ULL, /* 11168: tl7 bit[14] */
-+	0x010815d1160da9a0ULL, /* 11169: tl7 bit[13] */
-+	0x0108160d95d1a980ULL, /* 11170: tl7 bit[12] */
-+	0x010815d2160da960ULL, /* 11171: tl7 bit[11] */
-+	0x0108160d95d2a940ULL, /* 11172: tl7 bit[10] */
-+	0x010815d3160da920ULL, /* 11173: tl7 bit[9] */
-+	0x010816f6160da900ULL, /* 11174: tl7 bit[8] */
-+	0x010815d4160dab40ULL, /* 11175: tl7 bit[26] */
-+	0x010815d4960dab20ULL, /* 11176: tl7 bit[25] */
-+	0x010815d5160dab00ULL, /* 11177: tl7 bit[24] */
-+	0x010815d5960daae0ULL, /* 11178: tl7 bit[23] */
-+	0x0108160d95d62ac0ULL, /* 11179: tl7 bit[22] */
-+	0x010815d6960daaa0ULL, /* 11180: tl7 bit[21] */
-+	0x010815d715dd2a80ULL, /* 11181: tl7 bit[20] */
-+	0x010815d7960daa60ULL, /* 11182: tl7 bit[19] */
-+	0x0108160d95d82a40ULL, /* 11183: tl7 bit[18] */
-+	0x010815d8960daa20ULL, /* 11184: tl7 bit[17] */
-+	0x0108160d95d92a00ULL, /* 11185: tl7 bit[16] */
-+	0x010815d9960da9e0ULL, /* 11186: tl7 bit[15] */
-+	0x0108160d95da29c0ULL, /* 11187: tl7 bit[14] */
-+	0x010815da960da9a0ULL, /* 11188: tl7 bit[13] */
-+	0x010815db160da980ULL, /* 11189: tl7 bit[12] */
-+	0x010815db960da960ULL, /* 11190: tl7 bit[11] */
-+	0x010815dc160da940ULL, /* 11191: tl7 bit[10] */
-+	0x010815dc960da920ULL, /* 11192: tl7 bit[9] */
-+	0x0108160d96f62900ULL, /* 11193: tl7 bit[8] */
-+	0x010815dd960daa60ULL, /* 11194: tl7 bit[19] */
-+	0x0108160d95de2a40ULL, /* 11195: tl7 bit[18] */
-+	0x010815de960daa20ULL, /* 11196: tl7 bit[17] */
-+	0x010815cf960daa00ULL, /* 11197: tl7 bit[16] */
-+	0x010815df960dab60ULL, /* 11198: tl7 bit[27] */
-+	0x010815e0160dab40ULL, /* 11199: tl7 bit[26] */
-+	0x010815e095e8ab20ULL, /* 11200: tl7 bit[25] */
-+	0x010815e1160dab00ULL, /* 11201: tl7 bit[24] */
-+	0x010815e1960daae0ULL, /* 11202: tl7 bit[23] */
-+	0x0108160d95e22ac0ULL, /* 11203: tl7 bit[22] */
-+	0x010815e2960daaa0ULL, /* 11204: tl7 bit[21] */
-+	0x010815e3160daa80ULL, /* 11205: tl7 bit[20] */
-+	0x0108160d95e3aa60ULL, /* 11206: tl7 bit[19] */
-+	0x0108160d95e42a40ULL, /* 11207: tl7 bit[18] */
-+	0x0108160d95e4aa20ULL, /* 11208: tl7 bit[17] */
-+	0x0108160d95e52a00ULL, /* 11209: tl7 bit[16] */
-+	0x010815e5960da9e0ULL, /* 11210: tl7 bit[15] */
-+	0x0108160d95e629c0ULL, /* 11211: tl7 bit[14] */
-+	0x010815e6960da9a0ULL, /* 11212: tl7 bit[13] */
-+	0x0108160d95e72980ULL, /* 11213: tl7 bit[12] */
-+	0x010815e7960da960ULL, /* 11214: tl7 bit[11] */
-+	0x010815e8160da940ULL, /* 11215: tl7 bit[10] */
-+	0x0108160d95dca920ULL, /* 11216: tl7 bit[9] */
-+	0x010815e915f52b00ULL, /* 11217: tl7 bit[24] */
-+	0x010815e9960daae0ULL, /* 11218: tl7 bit[23] */
-+	0x0108160d95ea2ac0ULL, /* 11219: tl7 bit[22] */
-+	0x010815ea960daaa0ULL, /* 11220: tl7 bit[21] */
-+	0x0108160d95eb2a80ULL, /* 11221: tl7 bit[20] */
-+	0x010815eb960daa60ULL, /* 11222: tl7 bit[19] */
-+	0x0108160d95ec2a40ULL, /* 11223: tl7 bit[18] */
-+	0x010815ec960daa20ULL, /* 11224: tl7 bit[17] */
-+	0x010815ed160daa00ULL, /* 11225: tl7 bit[16] */
-+	0x010815ed960da9e0ULL, /* 11226: tl7 bit[15] */
-+	0x0108160d95ee29c0ULL, /* 11227: tl7 bit[14] */
-+	0x010815ee960da9a0ULL, /* 11228: tl7 bit[13] */
-+	0x0108160d95ef2980ULL, /* 11229: tl7 bit[12] */
-+	0x010815ef960da960ULL, /* 11230: tl7 bit[11] */
-+	0x010815f0160da940ULL, /* 11231: tl7 bit[10] */
-+	0x0108160d95f0a920ULL, /* 11232: tl7 bit[9] */
-+	0x0108160d95f12900ULL, /* 11233: tl7 bit[8] */
-+	0x010815f1960da8e0ULL, /* 11234: tl7 bit[7] */
-+	0x0108160d95f228c0ULL, /* 11235: tl7 bit[6] */
-+	0x010815f2960da8a0ULL, /* 11236: tl7 bit[5] */
-+	0x0108160d95f32880ULL, /* 11237: tl7 bit[4] */
-+	0x010815f3960da860ULL, /* 11238: tl7 bit[3] */
-+	0x010815f4160da840ULL, /* 11239: tl7 bit[2] */
-+	0x010815f4960da820ULL, /* 11240: tl7 bit[1] */
-+	0x010816f1160da800ULL, /* 11241: tl7 bit[0] */
-+	0x010815f5960daae0ULL, /* 11242: tl7 bit[23] */
-+	0x0108160d95f62ac0ULL, /* 11243: tl7 bit[22] */
-+	0x010815f6960daaa0ULL, /* 11244: tl7 bit[21] */
-+	0x0108160d95f72a80ULL, /* 11245: tl7 bit[20] */
-+	0x010815f7960daa60ULL, /* 11246: tl7 bit[19] */
-+	0x010815f8160daa40ULL, /* 11247: tl7 bit[18] */
-+	0x0108160d95f8aa20ULL, /* 11248: tl7 bit[17] */
-+	0x0108160d95f92a00ULL, /* 11249: tl7 bit[16] */
-+	0x010815f9960da9e0ULL, /* 11250: tl7 bit[15] */
-+	0x0108160d95fa29c0ULL, /* 11251: tl7 bit[14] */
-+	0x010815fa960da9a0ULL, /* 11252: tl7 bit[13] */
-+	0x010815fb160da980ULL, /* 11253: tl7 bit[12] */
-+	0x0108160d95fba960ULL, /* 11254: tl7 bit[11] */
-+	0x010815fc160da940ULL, /* 11255: tl7 bit[10] */
-+	0x010815fc960da920ULL, /* 11256: tl7 bit[9] */
-+	0x010815fd160da900ULL, /* 11257: tl7 bit[8] */
-+	0x010815fd960da8e0ULL, /* 11258: tl7 bit[7] */
-+	0x010815fe160da8c0ULL, /* 11259: tl7 bit[6] */
-+	0x0108160d95fea8a0ULL, /* 11260: tl7 bit[5] */
-+	0x010815ff160da880ULL, /* 11261: tl7 bit[4] */
-+	0x0108160d95ffa860ULL, /* 11262: tl7 bit[3] */
-+	0x0108160d96002840ULL, /* 11263: tl7 bit[2] */
-+	0x01081600960da820ULL, /* 11264: tl7 bit[1] */
-+	0x0108160d96e52800ULL, /* 11265: tl7 bit[0] */
-+	0x0704000008000523ULL, /* 11266: LD_PKT SPR[16] <- TCP L4+0 (sport|dport) */
-+	0x0000000000000000ULL, /* 11267: NOP (RAW guard) */
-+	0x050280800000852fULL, /* 11268: SPR[10][15:0] <- TCP dport (clr=1) */
-+	0x0000000000000000ULL, /* 11269: NOP (RAW guard) */
-+	0x01081603960b29e0ULL, /* 11270: ttls_dp bit[15] */
-+	0x01081604160b29c0ULL, /* 11271: ttls_dp bit[14] */
-+	0x01081604960b29a0ULL, /* 11272: ttls_dp bit[13] */
-+	0x01081605160b2980ULL, /* 11273: ttls_dp bit[12] */
-+	0x01081605960b2960ULL, /* 11274: ttls_dp bit[11] */
-+	0x01081606160b2940ULL, /* 11275: ttls_dp bit[10] */
-+	0x0108160b1606a920ULL, /* 11276: ttls_dp bit[9] */
-+	0x0108160b16072900ULL, /* 11277: ttls_dp bit[8] */
-+	0x01081607960b28e0ULL, /* 11278: ttls_dp bit[7] */
-+	0x0108160b160828c0ULL, /* 11279: ttls_dp bit[6] */
-+	0x01081608960b28a0ULL, /* 11280: ttls_dp bit[5] */
-+	0x0108160b16092880ULL, /* 11281: ttls_dp bit[4] */
-+	0x01081609960b2860ULL, /* 11282: ttls_dp bit[3] */
-+	0x0108160b160a2840ULL, /* 11283: ttls_dp bit[2] */
-+	0x0108160a960b2820ULL, /* 11284: ttls_dp bit[1] */
-+	0x0108160b16e32800ULL, /* 11285: ttls_dp bit[0] */
-+	0x0108160b96f42a00ULL, /* 11286: dot pass==1 ? hit_tls_l7 : ttls_try_sport */
-+	0x050280840000852fULL, /* 11287: SPR[10][15:0] <- TCP sport (clr=1) */
-+	0x0102a00002000520ULL, /* 11288: SPR[10][16] <- 1 (dot pass 2) */
-+	0x0000000000000000ULL, /* 11289: NOP (RAW guard) */
-+	0x0108160d96030520ULL, /* 11290: -> ttls_dot_chk */
-+	0x0704000008000523ULL, /* 11291: LD_PKT SPR[16] <- L4+0 (sport|dport) */
-+	0x0502801140008520ULL, /* 11292: SPR[10] <- 0; SPR[10][0] <- is_udp (SPR[2][5]) */
-+	0x050282800000052fULL, /* 11293: SPR[10][16:1] <- dport (clr=0 -> keep is_udp, S=(0,0)) */
-+	0x0000000000000000ULL, /* 11294: NOP (RAW guard) */
-+	0x0108161016bbaa00ULL, /* 11295: l4p bit[16] */
-+	0x010816109690a9e0ULL, /* 11296: l4p bit[15] */
-+	0x010816111684a9c0ULL, /* 11297: l4p bit[14] */
-+	0x01081611965ca9a0ULL, /* 11298: l4p bit[13] */
-+	0x0108161216402980ULL, /* 11299: l4p bit[12] */
-+	0x01081612963aa960ULL, /* 11300: l4p bit[11] */
-+	0x0108161316312940ULL, /* 11301: l4p bit[10] */
-+	0x010816139627a920ULL, /* 11302: l4p bit[9] */
-+	0x010816141623a900ULL, /* 11303: l4p bit[8] */
-+	0x01081614961b28e0ULL, /* 11304: l4p bit[7] */
-+	0x010816151618a8c0ULL, /* 11305: l4p bit[6] */
-+	0x010816c89615a8a0ULL, /* 11306: l4p bit[5] */
-+	0x0108161616c8a880ULL, /* 11307: l4p bit[4] */
-+	0x010816c89616a860ULL, /* 11308: l4p bit[3] */
-+	0x010816171617a840ULL, /* 11309: l4p bit[2] */
-+	0x010816f916c8a800ULL, /* 11310: l4p bit[0] */
-+	0x0108161816c8a820ULL, /* 11311: l4p bit[1] */
-+	0x010816e416c8a800ULL, /* 11312: l4p bit[0] */
-+	0x010816c8961928a0ULL, /* 11313: l4p bit[5] */
-+	0x0108161996c8a880ULL, /* 11314: l4p bit[4] */
-+	0x010816c8961a2860ULL, /* 11315: l4p bit[3] */
-+	0x0108161a96c8a840ULL, /* 11316: l4p bit[2] */
-+	0x010816c896e02820ULL, /* 11317: l4p bit[1] */
-+	0x0108161b962228c0ULL, /* 11318: l4p bit[6] */
-+	0x0108161c161fa8a0ULL, /* 11319: l4p bit[5] */
-+	0x0108161c96c8a880ULL, /* 11320: l4p bit[4] */
-+	0x0108161d161ea860ULL, /* 11321: l4p bit[3] */
-+	0x010816c8961da840ULL, /* 11322: l4p bit[2] */
-+	0x010816c8961e2820ULL, /* 11323: l4p bit[1] */
-+	0x010816c896e12800ULL, /* 11324: l4p bit[0] */
-+	0x0108161f16c8a840ULL, /* 11325: l4p bit[2] */
-+	0x0108161e16c8a820ULL, /* 11326: l4p bit[1] */
-+	0x0108162016c8a880ULL, /* 11327: l4p bit[4] */
-+	0x0108162096c8a860ULL, /* 11328: l4p bit[3] */
-+	0x0108162116c8a840ULL, /* 11329: l4p bit[2] */
-+	0x0108162196c8a820ULL, /* 11330: l4p bit[1] */
-+	0x010816f716f32800ULL, /* 11331: l4p bit[0] */
-+	0x010816c89622a8a0ULL, /* 11332: l4p bit[5] */
-+	0x010816c896232880ULL, /* 11333: l4p bit[4] */
-+	0x0108161d16c8a860ULL, /* 11334: l4p bit[3] */
-+	0x0108162416c8a8e0ULL, /* 11335: l4p bit[7] */
-+	0x010816c89624a8c0ULL, /* 11336: l4p bit[6] */
-+	0x010816c8962528a0ULL, /* 11337: l4p bit[5] */
-+	0x0108162596c8a880ULL, /* 11338: l4p bit[4] */
-+	0x0108162616c8a860ULL, /* 11339: l4p bit[3] */
-+	0x010816c89626a840ULL, /* 11340: l4p bit[2] */
-+	0x010816c896272820ULL, /* 11341: l4p bit[1] */
-+	0x010816e116c8a800ULL, /* 11342: l4p bit[0] */
-+	0x010816c896282900ULL, /* 11343: l4p bit[8] */
-+	0x01081628962da8e0ULL, /* 11344: l4p bit[7] */
-+	0x010816c8962928c0ULL, /* 11345: l4p bit[6] */
-+	0x010816c89629a8a0ULL, /* 11346: l4p bit[5] */
-+	0x010816c8962a2880ULL, /* 11347: l4p bit[4] */
-+	0x0108162a962c2860ULL, /* 11348: l4p bit[3] */
-+	0x010816c8962b2840ULL, /* 11349: l4p bit[2] */
-+	0x010816c8962ba820ULL, /* 11350: l4p bit[1] */
-+	0x010816f516f32800ULL, /* 11351: l4p bit[0] */
-+	0x0108162c96c8a840ULL, /* 11352: l4p bit[2] */
-+	0x010816c8962d2820ULL, /* 11353: l4p bit[1] */
-+	0x010816f816c8a800ULL, /* 11354: l4p bit[0] */
-+	0x010816c8962e28c0ULL, /* 11355: l4p bit[6] */
-+	0x010816c8962ea8a0ULL, /* 11356: l4p bit[5] */
-+	0x0108162f16c8a880ULL, /* 11357: l4p bit[4] */
-+	0x010816c8962fa860ULL, /* 11358: l4p bit[3] */
-+	0x0108163016c8a840ULL, /* 11359: l4p bit[2] */
-+	0x0108163096c8a820ULL, /* 11360: l4p bit[1] */
-+	0x010816c896e92800ULL, /* 11361: l4p bit[0] */
-+	0x010816319636a920ULL, /* 11362: l4p bit[9] */
-+	0x0108163216c8a900ULL, /* 11363: l4p bit[8] */
-+	0x0108163296c8a8e0ULL, /* 11364: l4p bit[7] */
-+	0x010816c8963328c0ULL, /* 11365: l4p bit[6] */
-+	0x0108163396c8a8a0ULL, /* 11366: l4p bit[5] */
-+	0x0108163416352880ULL, /* 11367: l4p bit[4] */
-+	0x0108163496c8a860ULL, /* 11368: l4p bit[3] */
-+	0x010816c8961e2840ULL, /* 11369: l4p bit[2] */
-+	0x0108163596c8a860ULL, /* 11370: l4p bit[3] */
-+	0x010816c896362840ULL, /* 11371: l4p bit[2] */
-+	0x010816f016c8a820ULL, /* 11372: l4p bit[1] */
-+	0x0108163716c8a900ULL, /* 11373: l4p bit[8] */
-+	0x010816c89637a8e0ULL, /* 11374: l4p bit[7] */
-+	0x0108163816c8a8c0ULL, /* 11375: l4p bit[6] */
-+	0x010816c89638a8a0ULL, /* 11376: l4p bit[5] */
-+	0x0108163916c8a880ULL, /* 11377: l4p bit[4] */
-+	0x010816c89639a860ULL, /* 11378: l4p bit[3] */
-+	0x0108163a16c8a840ULL, /* 11379: l4p bit[2] */
-+	0x010816c896e22820ULL, /* 11380: l4p bit[1] */
-+	0x010816c8963b2940ULL, /* 11381: l4p bit[10] */
-+	0x010816c8963ba920ULL, /* 11382: l4p bit[9] */
-+	0x010816c8963c2900ULL, /* 11383: l4p bit[8] */
-+	0x0108163c96c8a8e0ULL, /* 11384: l4p bit[7] */
-+	0x0108163d16c8a8c0ULL, /* 11385: l4p bit[6] */
-+	0x0108163d96c8a8a0ULL, /* 11386: l4p bit[5] */
-+	0x010816c8963e2880ULL, /* 11387: l4p bit[4] */
-+	0x010816c8963ea860ULL, /* 11388: l4p bit[3] */
-+	0x010816c8963f2840ULL, /* 11389: l4p bit[2] */
-+	0x010816c8963fa820ULL, /* 11390: l4p bit[1] */
-+	0x010816db16c8a800ULL, /* 11391: l4p bit[0] */
-+	0x010816409645a960ULL, /* 11392: l4p bit[11] */
-+	0x0108164116c8a940ULL, /* 11393: l4p bit[10] */
-+	0x0108164196c8a920ULL, /* 11394: l4p bit[9] */
-+	0x0108164216c8a900ULL, /* 11395: l4p bit[8] */
-+	0x0108164296c8a8e0ULL, /* 11396: l4p bit[7] */
-+	0x0108164316c8a8c0ULL, /* 11397: l4p bit[6] */
-+	0x0108164396c8a8a0ULL, /* 11398: l4p bit[5] */
-+	0x0108164416c8a880ULL, /* 11399: l4p bit[4] */
-+	0x0108164496c8a860ULL, /* 11400: l4p bit[3] */
-+	0x0108164516c8a840ULL, /* 11401: l4p bit[2] */
-+	0x010816c896dc2820ULL, /* 11402: l4p bit[1] */
-+	0x0108164616582940ULL, /* 11403: l4p bit[10] */
-+	0x01081646964f2920ULL, /* 11404: l4p bit[9] */
-+	0x01081647164b2900ULL, /* 11405: l4p bit[8] */
-+	0x0108164796c8a8e0ULL, /* 11406: l4p bit[7] */
-+	0x0108164816c8a8c0ULL, /* 11407: l4p bit[6] */
-+	0x0108164896c8a8a0ULL, /* 11408: l4p bit[5] */
-+	0x0108164916c8a880ULL, /* 11409: l4p bit[4] */
-+	0x0108164996c8a860ULL, /* 11410: l4p bit[3] */
-+	0x010816c8964a2840ULL, /* 11411: l4p bit[2] */
-+	0x0108164a96c8a820ULL, /* 11412: l4p bit[1] */
-+	0x010816c896d92800ULL, /* 11413: l4p bit[0] */
-+	0x0108164b96c8a8e0ULL, /* 11414: l4p bit[7] */
-+	0x010816c8964c28c0ULL, /* 11415: l4p bit[6] */
-+	0x010816c8964ca8a0ULL, /* 11416: l4p bit[5] */
-+	0x010816c8964d2880ULL, /* 11417: l4p bit[4] */
-+	0x010816c8964da860ULL, /* 11418: l4p bit[3] */
-+	0x0108164e16c8a840ULL, /* 11419: l4p bit[2] */
-+	0x0108164e96c8a820ULL, /* 11420: l4p bit[1] */
-+	0x010816dc16c8a800ULL, /* 11421: l4p bit[0] */
-+	0x0108164f96532900ULL, /* 11422: l4p bit[8] */
-+	0x0108165016c8a8e0ULL, /* 11423: l4p bit[7] */
-+	0x010816c89650a8c0ULL, /* 11424: l4p bit[6] */
-+	0x010816c8965128a0ULL, /* 11425: l4p bit[5] */
-+	0x010816c89651a880ULL, /* 11426: l4p bit[4] */
-+	0x010816c896522860ULL, /* 11427: l4p bit[3] */
-+	0x0108165296c8a840ULL, /* 11428: l4p bit[2] */
-+	0x010816c896d12820ULL, /* 11429: l4p bit[1] */
-+	0x0108165396c8a8e0ULL, /* 11430: l4p bit[7] */
-+	0x0108165416c8a8c0ULL, /* 11431: l4p bit[6] */
-+	0x010816c89654a8a0ULL, /* 11432: l4p bit[5] */
-+	0x0108165516572880ULL, /* 11433: l4p bit[4] */
-+	0x010816c89655a860ULL, /* 11434: l4p bit[3] */
-+	0x010816c896562840ULL, /* 11435: l4p bit[2] */
-+	0x0108165696c8a820ULL, /* 11436: l4p bit[1] */
-+	0x010816c896d22800ULL, /* 11437: l4p bit[0] */
-+	0x0108165796c8a860ULL, /* 11438: l4p bit[3] */
-+	0x010816c896d32800ULL, /* 11439: l4p bit[0] */
-+	0x0108165896c8a920ULL, /* 11440: l4p bit[9] */
-+	0x0108165916c8a900ULL, /* 11441: l4p bit[8] */
-+	0x010816c89659a8e0ULL, /* 11442: l4p bit[7] */
-+	0x0108165a16c8a8c0ULL, /* 11443: l4p bit[6] */
-+	0x0108165a96c8a8a0ULL, /* 11444: l4p bit[5] */
-+	0x010816c8965b2880ULL, /* 11445: l4p bit[4] */
-+	0x0108165b96c8a860ULL, /* 11446: l4p bit[3] */
-+	0x010816c8965c2840ULL, /* 11447: l4p bit[2] */
-+	0x010816c8964aa820ULL, /* 11448: l4p bit[1] */
-+	0x0108165d16792980ULL, /* 11449: l4p bit[12] */
-+	0x0108165d966f2960ULL, /* 11450: l4p bit[11] */
-+	0x0108165e16632940ULL, /* 11451: l4p bit[10] */
-+	0x010816c8965ea920ULL, /* 11452: l4p bit[9] */
-+	0x010816c8965f2900ULL, /* 11453: l4p bit[8] */
-+	0x0108165f96c8a8e0ULL, /* 11454: l4p bit[7] */
-+	0x0108166016c8a8c0ULL, /* 11455: l4p bit[6] */
-+	0x010816c89660a8a0ULL, /* 11456: l4p bit[5] */
-+	0x0108166116c8a880ULL, /* 11457: l4p bit[4] */
-+	0x010816c89661a860ULL, /* 11458: l4p bit[3] */
-+	0x0108166216c8a840ULL, /* 11459: l4p bit[2] */
-+	0x0108166296c8a820ULL, /* 11460: l4p bit[1] */
-+	0x010816c896d42800ULL, /* 11461: l4p bit[0] */
-+	0x01081663966ba920ULL, /* 11462: l4p bit[9] */
-+	0x0108166416c8a900ULL, /* 11463: l4p bit[8] */
-+	0x01081664966828e0ULL, /* 11464: l4p bit[7] */
-+	0x010816c8966528c0ULL, /* 11465: l4p bit[6] */
-+	0x010816c89665a8a0ULL, /* 11466: l4p bit[5] */
-+	0x0108166616c8a880ULL, /* 11467: l4p bit[4] */
-+	0x010816c89666a860ULL, /* 11468: l4p bit[3] */
-+	0x010816c896672840ULL, /* 11469: l4p bit[2] */
-+	0x0108166796c8a820ULL, /* 11470: l4p bit[1] */
-+	0x010816de16c8a800ULL, /* 11471: l4p bit[0] */
-+	0x0108166896c8a8c0ULL, /* 11472: l4p bit[6] */
-+	0x0108166916c8a8a0ULL, /* 11473: l4p bit[5] */
-+	0x0108166996c8a880ULL, /* 11474: l4p bit[4] */
-+	0x0108166a16c8a860ULL, /* 11475: l4p bit[3] */
-+	0x0108166a96c8a840ULL, /* 11476: l4p bit[2] */
-+	0x0108166b16c8a820ULL, /* 11477: l4p bit[1] */
-+	0x010816c896de2800ULL, /* 11478: l4p bit[0] */
-+	0x010816c8966c2900ULL, /* 11479: l4p bit[8] */
-+	0x010816c8966ca8e0ULL, /* 11480: l4p bit[7] */
-+	0x0108166d16c8a8c0ULL, /* 11481: l4p bit[6] */
-+	0x0108166d96c8a8a0ULL, /* 11482: l4p bit[5] */
-+	0x0108166e16c8a880ULL, /* 11483: l4p bit[4] */
-+	0x010816c8966ea860ULL, /* 11484: l4p bit[3] */
-+	0x0108165696c8a840ULL, /* 11485: l4p bit[2] */
-+	0x0108166f96742940ULL, /* 11486: l4p bit[10] */
-+	0x0108167016c8a920ULL, /* 11487: l4p bit[9] */
-+	0x010816c89670a900ULL, /* 11488: l4p bit[8] */
-+	0x010816c8967128e0ULL, /* 11489: l4p bit[7] */
-+	0x010816c89671a8c0ULL, /* 11490: l4p bit[6] */
-+	0x0108167216c8a8a0ULL, /* 11491: l4p bit[5] */
-+	0x010816c89672a880ULL, /* 11492: l4p bit[4] */
-+	0x0108167316c8a860ULL, /* 11493: l4p bit[3] */
-+	0x010816c89673a820ULL, /* 11494: l4p bit[1] */
-+	0x010816c896d02800ULL, /* 11495: l4p bit[0] */
-+	0x010816c89674a920ULL, /* 11496: l4p bit[9] */
-+	0x0108167516c8a900ULL, /* 11497: l4p bit[8] */
-+	0x0108167596c8a8e0ULL, /* 11498: l4p bit[7] */
-+	0x0108167616c8a8c0ULL, /* 11499: l4p bit[6] */
-+	0x0108167696c8a8a0ULL, /* 11500: l4p bit[5] */
-+	0x010816c896772880ULL, /* 11501: l4p bit[4] */
-+	0x010816c89677a860ULL, /* 11502: l4p bit[3] */
-+	0x0108167816c8a840ULL, /* 11503: l4p bit[2] */
-+	0x0108167896c8a820ULL, /* 11504: l4p bit[1] */
-+	0x010816d116c8a800ULL, /* 11505: l4p bit[0] */
-+	0x01081679967f2960ULL, /* 11506: l4p bit[11] */
-+	0x010816c8967a2940ULL, /* 11507: l4p bit[10] */
-+	0x0108167a96c8a920ULL, /* 11508: l4p bit[9] */
-+	0x010816c8967b2900ULL, /* 11509: l4p bit[8] */
-+	0x0108167b96c8a8e0ULL, /* 11510: l4p bit[7] */
-+	0x0108167c16c8a8c0ULL, /* 11511: l4p bit[6] */
-+	0x010816c8967ca8a0ULL, /* 11512: l4p bit[5] */
-+	0x0108167d16c8a880ULL, /* 11513: l4p bit[4] */
-+	0x0108167d96c8a860ULL, /* 11514: l4p bit[3] */
-+	0x0108167e16c8a840ULL, /* 11515: l4p bit[2] */
-+	0x0108167e96c8a820ULL, /* 11516: l4p bit[1] */
-+	0x010816dd16c8a800ULL, /* 11517: l4p bit[0] */
-+	0x010816c8967fa940ULL, /* 11518: l4p bit[10] */
-+	0x010816c896802920ULL, /* 11519: l4p bit[9] */
-+	0x010816c89680a900ULL, /* 11520: l4p bit[8] */
-+	0x0108168116c8a8e0ULL, /* 11521: l4p bit[7] */
-+	0x0108168196c8a8c0ULL, /* 11522: l4p bit[6] */
-+	0x010816c8968228a0ULL, /* 11523: l4p bit[5] */
-+	0x0108168296c8a880ULL, /* 11524: l4p bit[4] */
-+	0x0108168316c8a860ULL, /* 11525: l4p bit[3] */
-+	0x0108168396c8a840ULL, /* 11526: l4p bit[2] */
-+	0x0108168416c8a820ULL, /* 11527: l4p bit[1] */
-+	0x010816f716c8a800ULL, /* 11528: l4p bit[0] */
-+	0x0108168516c8a9a0ULL, /* 11529: l4p bit[13] */
-+	0x0108168596c8a980ULL, /* 11530: l4p bit[12] */
-+	0x01081686168d2960ULL, /* 11531: l4p bit[11] */
-+	0x01081686968a2940ULL, /* 11532: l4p bit[10] */
-+	0x0108168716c8a920ULL, /* 11533: l4p bit[9] */
-+	0x010816c89687a900ULL, /* 11534: l4p bit[8] */
-+	0x010816c8968828e0ULL, /* 11535: l4p bit[7] */
-+	0x010816c89688a8c0ULL, /* 11536: l4p bit[6] */
-+	0x010816c8968928a0ULL, /* 11537: l4p bit[5] */
-+	0x010816c89689a880ULL, /* 11538: l4p bit[4] */
-+	0x0108162a96c8a860ULL, /* 11539: l4p bit[3] */
-+	0x0108168a96c8a920ULL, /* 11540: l4p bit[9] */
-+	0x0108168b16c8a900ULL, /* 11541: l4p bit[8] */
-+	0x010816c8968ba8e0ULL, /* 11542: l4p bit[7] */
-+	0x010816c8968c28c0ULL, /* 11543: l4p bit[6] */
-+	0x0108168c96c8a8a0ULL, /* 11544: l4p bit[5] */
-+	0x0108165716c8a880ULL, /* 11545: l4p bit[4] */
-+	0x010816c8968da940ULL, /* 11546: l4p bit[10] */
-+	0x010816c8968e2920ULL, /* 11547: l4p bit[9] */
-+	0x0108168e96c8a900ULL, /* 11548: l4p bit[8] */
-+	0x0108168f16c8a8e0ULL, /* 11549: l4p bit[7] */
-+	0x010816c8968fa8c0ULL, /* 11550: l4p bit[6] */
-+	0x0108169016c8a8a0ULL, /* 11551: l4p bit[5] */
-+	0x010816c896d52800ULL, /* 11552: l4p bit[0] */
-+	0x0108169116b029c0ULL, /* 11553: l4p bit[14] */
-+	0x0108169196a6a9a0ULL, /* 11554: l4p bit[13] */
-+	0x01081692169c2980ULL, /* 11555: l4p bit[12] */
-+	0x0108169296982960ULL, /* 11556: l4p bit[11] */
-+	0x010816c896932940ULL, /* 11557: l4p bit[10] */
-+	0x0108169396c8a920ULL, /* 11558: l4p bit[9] */
-+	0x0108169416c8a900ULL, /* 11559: l4p bit[8] */
-+	0x010816c89694a8e0ULL, /* 11560: l4p bit[7] */
-+	0x010816c8969528c0ULL, /* 11561: l4p bit[6] */
-+	0x0108169596c8a8a0ULL, /* 11562: l4p bit[5] */
-+	0x010816c896962880ULL, /* 11563: l4p bit[4] */
-+	0x0108169696c8a860ULL, /* 11564: l4p bit[3] */
-+	0x0108169716c8a840ULL, /* 11565: l4p bit[2] */
-+	0x0108169796c8a820ULL, /* 11566: l4p bit[1] */
-+	0x010816c896d62800ULL, /* 11567: l4p bit[0] */
-+	0x0108169896c8a940ULL, /* 11568: l4p bit[10] */
-+	0x0108169916c8a920ULL, /* 11569: l4p bit[9] */
-+	0x0108169996c8a900ULL, /* 11570: l4p bit[8] */
-+	0x010816c8969a28e0ULL, /* 11571: l4p bit[7] */
-+	0x0108169a96c8a8c0ULL, /* 11572: l4p bit[6] */
-+	0x010816c8969b28a0ULL, /* 11573: l4p bit[5] */
-+	0x010816c8969ba880ULL, /* 11574: l4p bit[4] */
-+	0x010816c89696a860ULL, /* 11575: l4p bit[3] */
-+	0x0108169c96a42960ULL, /* 11576: l4p bit[11] */
-+	0x010816c8969d2940ULL, /* 11577: l4p bit[10] */
-+	0x0108169d96a1a920ULL, /* 11578: l4p bit[9] */
-+	0x010816c8969e2900ULL, /* 11579: l4p bit[8] */
-+	0x0108169e96c8a8e0ULL, /* 11580: l4p bit[7] */
-+	0x010816c8969f28c0ULL, /* 11581: l4p bit[6] */
-+	0x010816c8969fa8a0ULL, /* 11582: l4p bit[5] */
-+	0x010816c896a02880ULL, /* 11583: l4p bit[4] */
-+	0x010816c896a0a860ULL, /* 11584: l4p bit[3] */
-+	0x010816a116c8a840ULL, /* 11585: l4p bit[2] */
-+	0x010816c896da2800ULL, /* 11586: l4p bit[0] */
-+	0x010816a216c8a900ULL, /* 11587: l4p bit[8] */
-+	0x010816c896a2a8e0ULL, /* 11588: l4p bit[7] */
-+	0x010816c896a328c0ULL, /* 11589: l4p bit[6] */
-+	0x010816a396c8a8a0ULL, /* 11590: l4p bit[5] */
-+	0x0108165516c8a880ULL, /* 11591: l4p bit[4] */
-+	0x010816c896a4a940ULL, /* 11592: l4p bit[10] */
-+	0x010816a516c8a920ULL, /* 11593: l4p bit[9] */
-+	0x010816a596c8a900ULL, /* 11594: l4p bit[8] */
-+	0x010816a616c8a8e0ULL, /* 11595: l4p bit[7] */
-+	0x010816c89697a8c0ULL, /* 11596: l4p bit[6] */
-+	0x010816a716c8a980ULL, /* 11597: l4p bit[12] */
-+	0x010816a796aba960ULL, /* 11598: l4p bit[11] */
-+	0x010816c896a82940ULL, /* 11599: l4p bit[10] */
-+	0x010816a896c8a920ULL, /* 11600: l4p bit[9] */
-+	0x010816a916c8a900ULL, /* 11601: l4p bit[8] */
-+	0x010816c896a9a8e0ULL, /* 11602: l4p bit[7] */
-+	0x010816c896aa28c0ULL, /* 11603: l4p bit[6] */
-+	0x010816c896aaa8a0ULL, /* 11604: l4p bit[5] */
-+	0x010816c896ab2880ULL, /* 11605: l4p bit[4] */
-+	0x010816c896d12860ULL, /* 11606: l4p bit[3] */
-+	0x010816c896ac2940ULL, /* 11607: l4p bit[10] */
-+	0x010816ac96c8a920ULL, /* 11608: l4p bit[9] */
-+	0x010816ad16c8a900ULL, /* 11609: l4p bit[8] */
-+	0x010816c896ada8e0ULL, /* 11610: l4p bit[7] */
-+	0x010816ae16c8a8c0ULL, /* 11611: l4p bit[6] */
-+	0x010816c896aea8a0ULL, /* 11612: l4p bit[5] */
-+	0x010816af16c8a880ULL, /* 11613: l4p bit[4] */
-+	0x010816c896afa860ULL, /* 11614: l4p bit[3] */
-+	0x010816c896d72800ULL, /* 11615: l4p bit[0] */
-+	0x010816b096c8a9a0ULL, /* 11616: l4p bit[13] */
-+	0x010816b116b72980ULL, /* 11617: l4p bit[12] */
-+	0x010816b196c8a960ULL, /* 11618: l4p bit[11] */
-+	0x010816c896b22940ULL, /* 11619: l4p bit[10] */
-+	0x010816c896b2a920ULL, /* 11620: l4p bit[9] */
-+	0x010816c896b32900ULL, /* 11621: l4p bit[8] */
-+	0x010816c896b3a8e0ULL, /* 11622: l4p bit[7] */
-+	0x010816b416c8a8c0ULL, /* 11623: l4p bit[6] */
-+	0x010816c896b4a8a0ULL, /* 11624: l4p bit[5] */
-+	0x010816c896b52880ULL, /* 11625: l4p bit[4] */
-+	0x010816c896b5a860ULL, /* 11626: l4p bit[3] */
-+	0x010816b616c8a840ULL, /* 11627: l4p bit[2] */
-+	0x010816c896b6a820ULL, /* 11628: l4p bit[1] */
-+	0x010816da16c8a800ULL, /* 11629: l4p bit[0] */
-+	0x010816b796c8a960ULL, /* 11630: l4p bit[11] */
-+	0x010816b816c8a940ULL, /* 11631: l4p bit[10] */
-+	0x010816c896b8a920ULL, /* 11632: l4p bit[9] */
-+	0x010816c896b92900ULL, /* 11633: l4p bit[8] */
-+	0x010816b996c8a8e0ULL, /* 11634: l4p bit[7] */
-+	0x010816ba16c8a8c0ULL, /* 11635: l4p bit[6] */
-+	0x010816ba96bb28a0ULL, /* 11636: l4p bit[5] */
-+	0x010816c896d82800ULL, /* 11637: l4p bit[0] */
-+	0x010816ba96c8a880ULL, /* 11638: l4p bit[4] */
-+	0x010816bc16c329e0ULL, /* 11639: l4p bit[15] */
-+	0x010816c896bca9c0ULL, /* 11640: l4p bit[14] */
-+	0x010816bd16c8a9a0ULL, /* 11641: l4p bit[13] */
-+	0x010816bd96c8a980ULL, /* 11642: l4p bit[12] */
-+	0x010816be16c8a960ULL, /* 11643: l4p bit[11] */
-+	0x010816c896bea940ULL, /* 11644: l4p bit[10] */
-+	0x010816bf16c8a920ULL, /* 11645: l4p bit[9] */
-+	0x010816c896bfa900ULL, /* 11646: l4p bit[8] */
-+	0x010816c016c8a8e0ULL, /* 11647: l4p bit[7] */
-+	0x010816c896c0a8c0ULL, /* 11648: l4p bit[6] */
-+	0x010816c116c8a8a0ULL, /* 11649: l4p bit[5] */
-+	0x010816c896c1a880ULL, /* 11650: l4p bit[4] */
-+	0x010816c216c8a860ULL, /* 11651: l4p bit[3] */
-+	0x010816c296c8a840ULL, /* 11652: l4p bit[2] */
-+	0x010816c89662a820ULL, /* 11653: l4p bit[1] */
-+	0x010816c396c8a9c0ULL, /* 11654: l4p bit[14] */
-+	0x010816c416c8a9a0ULL, /* 11655: l4p bit[13] */
-+	0x010816c896c4a980ULL, /* 11656: l4p bit[12] */
-+	0x010816c516c8a960ULL, /* 11657: l4p bit[11] */
-+	0x010816c896c5a940ULL, /* 11658: l4p bit[10] */
-+	0x010816c616c8a920ULL, /* 11659: l4p bit[9] */
-+	0x010816c696c8a900ULL, /* 11660: l4p bit[8] */
-+	0x010816c896c728e0ULL, /* 11661: l4p bit[7] */
-+	0x010816c896c7a8c0ULL, /* 11662: l4p bit[6] */
-+	0x010816c816c8a8a0ULL, /* 11663: l4p bit[5] */
-+	0x010816c896612880ULL, /* 11664: l4p bit[4] */
-+	0x010816c996c92a20ULL, /* 11665: bit[17]==1 ? l4_miss_p1 : l4_go_sport_01 */
-+	0x0108170416ce2a40ULL, /* 11666: bit[18]==1 ? l4_replay_dport_01 : d11_miss */
-+	0x050282840000052fULL, /* 11667: SPR[10][16:1] <- sport (clr=0) */
-+	0x0102a20002000521ULL, /* 11668: SPR[10][18:17] <- 0b01 (S=(0,1)) */
-+	0x0000000000000000ULL, /* 11669: NOP (RAW guard) */
-+	0x010816cb960f8520ULL, /* 11670: -> l4_trie_root */
-+	0x050282840000052fULL, /* 11671: SPR[10][16:1] <- sport (clr=0) */
-+	0x0102a20006000521ULL, /* 11672: SPR[10][18:17] <- 0b11 (S=(1,1)) */
-+	0x0000000000000000ULL, /* 11673: NOP (RAW guard) */
-+	0x010816cd96ce2a00ULL, /* 11674: sport>=32768 ? replay_dport : chk14 */
-+	0x0108160f96ce29e0ULL, /* 11675: sport>=16384 ? replay_dport : l4_trie_root */
-+	0x050282800000052fULL, /* 11676: SPR[10][16:1] <- dport (clr=0) */
-+	0x0102a20002000521ULL, /* 11677: SPR[10][18:17] <- 0b01 (S=(0,1) replay) */
-+	0x0000000000000000ULL, /* 11678: NOP (RAW guard) */
-+	0x010816d0160f8520ULL, /* 11679: -> l4_trie_root */
-+	0x010816cb96d0aa20ULL, /* 11680: s2_dns: bit[17] ? p1 : defer */
-+	0x010816e016c8aa40ULL, /* 11681: s2_dns: bit[18] ? miss : hit_dns */
-+	0x010816cb96d1aa20ULL, /* 11682: s2_ssh: bit[17] ? p1 : defer */
-+	0x010816e416c8aa40ULL, /* 11683: s2_ssh: bit[18] ? miss : hit_ssh */
-+	0x010816cb96d2aa20ULL, /* 11684: s2_voip: bit[17] ? p1 : defer */
-+	0x010816e616c8aa40ULL, /* 11685: s2_voip: bit[18] ? miss : hit_voip */
-+	0x010816cb96d3aa20ULL, /* 11686: s2_meet: bit[17] ? p1 : defer */
-+	0x010816e816c8aa40ULL, /* 11687: s2_meet: bit[18] ? miss : hit_im_meet */
-+	0x010816cb96d4aa20ULL, /* 11688: s2_vpn: bit[17] ? p1 : defer */
-+	0x010816e916c8aa40ULL, /* 11689: s2_vpn: bit[18] ? miss : hit_vpn */
-+	0x010816cb96d5aa20ULL, /* 11690: s2_king: bit[17] ? p1 : defer */
-+	0x010816ea16c8aa40ULL, /* 11691: s2_king: bit[18] ? miss : hit_game_king */
-+	0x010816cb96d6aa20ULL, /* 11692: s2_pubg: bit[17] ? p1 : defer */
-+	0x010816eb16c8aa40ULL, /* 11693: s2_pubg: bit[18] ? miss : hit_game_pubg */
-+	0x010816cb96d7aa20ULL, /* 11694: s2_genshin: bit[17] ? p1 : defer */
-+	0x010816ec16c8aa40ULL, /* 11695: s2_genshin: bit[18] ? miss : hit_game_genshin */
-+	0x010816cb96d8aa20ULL, /* 11696: s2_valve: bit[17] ? p1 : defer */
-+	0x010816ed16c8aa40ULL, /* 11697: s2_valve: bit[18] ? miss : hit_game_valve */
-+	0x010816cb96d9aa20ULL, /* 11698: s2_console: bit[17] ? p1 : defer */
-+	0x010816ee16c8aa40ULL, /* 11699: s2_console: bit[18] ? miss : hit_game_console */
-+	0x010816cb96daaa20ULL, /* 11700: s2_mc: bit[17] ? p1 : defer */
-+	0x010816ef16c8aa40ULL, /* 11701: s2_mc: bit[18] ? miss : hit_game_mc */
-+	0x010816cb96dbaa20ULL, /* 11702: s2_live: bit[17] ? p1 : defer */
-+	0x010816f016c8aa40ULL, /* 11703: s2_live: bit[18] ? miss : hit_live_media */
-+	0x010816cb96dcaa20ULL, /* 11704: s2_nas: bit[17] ? p1 : defer */
-+	0x010816f816c8aa40ULL, /* 11705: s2_nas: bit[18] ? miss : hit_nas_smb */
-+	0x010816cb96ddaa20ULL, /* 11706: s2_bulk: bit[17] ? p1 : defer */
-+	0x010816f916c8aa40ULL, /* 11707: s2_bulk: bit[18] ? miss : hit_download_bulk */
-+	0x010816cb96deaa20ULL, /* 11708: s2_ed2k: bit[17] ? p1 : defer */
-+	0x010816fd16c8aa40ULL, /* 11709: s2_ed2k: bit[18] ? miss : hit_ed2k_port */
-+	0x010280260200852cULL, /* 11710: hit_pure_ack: MOVI SPR[10][0+:13] <- 0x1301 */
-+	0x010816e017000520ULL, /* 11711: hit_pure_ack: -> d11_commit_meta */
-+	0x010280200400852cULL, /* 11712: hit_dns: MOVI SPR[10][0+:13] <- 0x1002 */
-+	0x010816e117000520ULL, /* 11713: hit_dns: -> d11_commit_meta */
-+	0x010280200600852cULL, /* 11714: hit_ntp_dhcp: MOVI SPR[10][0+:13] <- 0x1003 */
-+	0x010816e217000520ULL, /* 11715: hit_ntp_dhcp: -> d11_commit_meta */
-+	0x010280200800852cULL, /* 11716: hit_dot: MOVI SPR[10][0+:13] <- 0x1004 */
-+	0x010816e317000520ULL, /* 11717: hit_dot: -> d11_commit_meta */
-+	0x010280210800852cULL, /* 11718: hit_dot_l7: MOVI SPR[10][0+:13] <- 0x1084 */
-+	0x010816e417000520ULL, /* 11719: hit_dot_l7: -> d11_commit_meta */
-+	0x010280240a00852cULL, /* 11720: hit_ssh: MOVI SPR[10][0+:13] <- 0x1205 */
-+	0x010816e517000520ULL, /* 11721: hit_ssh: -> d11_commit_meta */
-+	0x010280250a00852cULL, /* 11722: hit_ssh_l7: MOVI SPR[10][0+:13] <- 0x1285 */
-+	0x010816e617000520ULL, /* 11723: hit_ssh_l7: -> d11_commit_meta */
-+	0x010280240c00852cULL, /* 11724: hit_voip: MOVI SPR[10][0+:13] <- 0x1206 */
-+	0x010816e717000520ULL, /* 11725: hit_voip: -> d11_commit_meta */
-+	0x010280250c00852cULL, /* 11726: hit_stun_l7: MOVI SPR[10][0+:13] <- 0x1286 */
-+	0x010816e817000520ULL, /* 11727: hit_stun_l7: -> d11_commit_meta */
-+	0x010280242600852cULL, /* 11728: hit_im_meet: MOVI SPR[10][0+:13] <- 0x1213 */
-+	0x010816e917000520ULL, /* 11729: hit_im_meet: -> d11_commit_meta */
-+	0x010280240e00852cULL, /* 11730: hit_vpn: MOVI SPR[10][0+:13] <- 0x1207 */
-+	0x010816ea17000520ULL, /* 11731: hit_vpn: -> d11_commit_meta */
-+	0x010280241000852cULL, /* 11732: hit_game_king: MOVI SPR[10][0+:13] <- 0x1208 */
-+	0x010816eb17000520ULL, /* 11733: hit_game_king: -> d11_commit_meta */
-+	0x010280241200852cULL, /* 11734: hit_game_pubg: MOVI SPR[10][0+:13] <- 0x1209 */
-+	0x010816ec17000520ULL, /* 11735: hit_game_pubg: -> d11_commit_meta */
-+	0x010280241400852cULL, /* 11736: hit_game_genshin: MOVI SPR[10][0+:13] <- 0x120a */
-+	0x010816ed17000520ULL, /* 11737: hit_game_genshin: -> d11_commit_meta */
-+	0x010280241800852cULL, /* 11738: hit_game_valve: MOVI SPR[10][0+:13] <- 0x120c */
-+	0x010816ee17000520ULL, /* 11739: hit_game_valve: -> d11_commit_meta */
-+	0x010280241a00852cULL, /* 11740: hit_game_console: MOVI SPR[10][0+:13] <- 0x120d */
-+	0x010816ef17000520ULL, /* 11741: hit_game_console: -> d11_commit_meta */
-+	0x010280243800852cULL, /* 11742: hit_game_mc: MOVI SPR[10][0+:13] <- 0x121c */
-+	0x010816f017000520ULL, /* 11743: hit_game_mc: -> d11_commit_meta */
-+	0x010280281e00852cULL, /* 11744: hit_live_media: MOVI SPR[10][0+:13] <- 0x140f */
-+	0x010816f117000520ULL, /* 11745: hit_live_media: -> d11_commit_meta */
-+	0x010280291e00852cULL, /* 11746: hit_rtsp_l7: MOVI SPR[10][0+:13] <- 0x148f */
-+	0x010816f217000520ULL, /* 11747: hit_rtsp_l7: -> d11_commit_meta */
-+	0x0102802d2000852cULL, /* 11748: hit_quic_l7: MOVI SPR[10][0+:13] <- 0x1690 */
-+	0x010816f317000520ULL, /* 11749: hit_quic_l7: -> d11_commit_meta */
-+	0x0102802c2000852cULL, /* 11750: hit_quic_port: MOVI SPR[10][0+:13] <- 0x1610 */
-+	0x010816f417000520ULL, /* 11751: hit_quic_port: -> d11_commit_meta */
-+	0x0102802d2200852cULL, /* 11752: hit_tls_l7: MOVI SPR[10][0+:13] <- 0x1691 */
-+	0x010816f517000520ULL, /* 11753: hit_tls_l7: -> d11_commit_meta */
-+	0x0102802c2200852cULL, /* 11754: hit_tls_port: MOVI SPR[10][0+:13] <- 0x1611 */
-+	0x010816f617000520ULL, /* 11755: hit_tls_port: -> d11_commit_meta */
-+	0x010280312400852cULL, /* 11756: hit_http_l7: MOVI SPR[10][0+:13] <- 0x1892 */
-+	0x010816f717000520ULL, /* 11757: hit_http_l7: -> d11_commit_meta */
-+	0x010280302400852cULL, /* 11758: hit_http_port: MOVI SPR[10][0+:13] <- 0x1812 */
-+	0x010816f817000520ULL, /* 11759: hit_http_port: -> d11_commit_meta */
-+	0x010280342800852cULL, /* 11760: hit_nas_smb: MOVI SPR[10][0+:13] <- 0x1a14 */
-+	0x010816f917000520ULL, /* 11761: hit_nas_smb: -> d11_commit_meta */
-+	0x010280342a00852cULL, /* 11762: hit_download_bulk: MOVI SPR[10][0+:13] <- 0x1a15 */
-+	0x010816fa17000520ULL, /* 11763: hit_download_bulk: -> d11_commit_meta */
-+	0x0102803dac00852cULL, /* 11764: hit_bt_tcp_l7: MOVI SPR[10][0+:13] <- 0x1ed6 */
-+	0x010816fb17000520ULL, /* 11765: hit_bt_tcp_l7: -> d11_commit_meta */
-+	0x0102803dae00852cULL, /* 11766: hit_dht_l7: MOVI SPR[10][0+:13] <- 0x1ed7 */
-+	0x010816fc17000520ULL, /* 11767: hit_dht_l7: -> d11_commit_meta */
-+	0x0102803db000852cULL, /* 11768: hit_bt_tracker_l7: MOVI SPR[10][0+:13] <- 0x1ed8 */
-+	0x010816fd17000520ULL, /* 11769: hit_bt_tracker_l7: -> d11_commit_meta */
-+	0x0102803c3200852cULL, /* 11770: hit_ed2k_port: MOVI SPR[10][0+:13] <- 0x1e19 */
-+	0x010816fe17000520ULL, /* 11771: hit_ed2k_port: -> d11_commit_meta */
-+	0x0000000000000000ULL, /* 11772: pad NOP */
-+	0x0000000000000000ULL, /* 11773: pad NOP */
-+	0x0000000000000000ULL, /* 11774: pad NOP */
-+	0x0000000000000000ULL, /* 11775: pad NOP */
-+	0x0704000018600523ULL, /* 11776: LD_META SPR[16] <- meta[0x1860] */
-+	0x0000000000000000ULL, /* 11777: NOP (LD_META -> copy guard) */
-+	0x050420500000052cULL, /* 11778: SPR[16][16+:13] <- SPR[10][0+:13] (preserve [31:29],[15:0]) */
-+	0x050280100000053fULL, /* 11779: SPR[10] <- SPR[2] (restore flags + RAW guard for SPR[16]) */
-+	0x040000800000061bULL, /* 11780: ST_META meta[0x1860] <- SPR[16] (+ RAW guard for SPR[10]) */
-+	0x0108170617082860ULL, /* 11781: is_ipv6 ? exit_v6 : exit_v4 */
-+	0x0000000000000000ULL, /* 11782: align4 NOP */
-+	0x0000000000000000ULL, /* 11783: align4 NOP */
-+	0x010280000000852cULL, /* 11784: d11_miss: MOVI SPR[10][0+:13] <- 0x0000 (clear BIT28:16) */
-+	0x0108170517000520ULL, /* 11785: d11_miss: -> d11_commit_meta (11776) */
-+	0x0000000000000000ULL, /* 11786: align4 NOP */
-+	0x0000000000000000ULL, /* 11787: align4 NOP */
-+	0x0700800028180523ULL, /* 11788: replay PC 6636/6604: LD_PKT SPR[2] <- L3+12 */
-+	0x010817070cf68520ULL, /* 11789: -> PC 6637 (NOP before 6638) */
-+	0x0000000000000000ULL, /* 11790: align4 NOP */
-+	0x0000000000000000ULL, /* 11791: align4 NOP */
-+	0x0700800028100523ULL, /* 11792: replay PC 6669: LD_PKT SPR[2] <- L3+8 */
-+	0x010817090d070520ULL, /* 11793: -> PC 6670 (NOP before 6671) */
-+	0x0502988600000523ULL, /* 11794: d11_v4_ihl_guard: copy SPR[10][12+:4] <- SPR[16][24+:4], clr=0 */
-+	0x0000000000000000ULL, /* 11795: NOP (RAW guard before IHL bit checks) */
-+	0x0108170a970429e0ULL, /* 11796: IHL[3] == 1 ? d11_miss : 11797 */
-+	0x01081704170b29c0ULL, /* 11797: IHL[2] == 1 ? 11798 : d11_miss */
-+	0x0108170b970429a0ULL, /* 11798: IHL[1] == 1 ? d11_miss : 11799 */
-+	0x0108170415202980ULL, /* 11799: IHL[0] == 1 ? d11_v4_len_check (10816) : d11_miss */
 +};
 +static_assert(ZX279133_PPU_SQM_D07_PC + ARRAY_SIZE(zx279133_sqm_ext_prog) <=
 +	      ZX279133_PPU_SQM_PROG_END);
@@ -6742,29 +5737,6 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	for (i = 0; i < ARRAY_SIZE(zx279133_sqm_ext_prog); i += 4) {
 +		ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_SQM_D07_PC + i,
 +					      &zx279133_sqm_ext_prog[i]);
-+		if (ret)
-+			return ret;
-+	}
-+	if (rx_hash && !rx_hash_ipv6) {
-+		u64 v4_commit[4] = {
-+			ZX279133_PPU_D11_ST_META3_INSN,
-+			ZX279133_PPU_D11_JMP_EXIT_V4,
-+			0,
-+			0,
-+		};
-+		u64 v4_ret[4] = {
-+			ZX279133_PPU_PC6604_ORIG,
-+			ZX279133_PPU_D11_RET_6605,
-+			0,
-+			0,
-+		};
-+
-+		ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_D11_COMMIT_ST_PC,
-+					      v4_commit);
-+		if (ret)
-+			return ret;
-+		ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_D11_EXIT_V4_PC,
-+					      v4_ret);
 +		if (ret)
 +			return ret;
 +	}
@@ -6793,13 +5765,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	u64 blk288[4], orig288[4];
 +	u64 blk804[4], orig804[4];
 +	u64 blk2332[4], orig2332[4];
-+	u64 blk6636[4], orig6636[4];
-+	u64 blk6668[4], orig6668[4];
-+	u64 blk6604[4], orig6604[4];
-+	bool use_v6, use_v4;
-+	bool wrote_288 = false, wrote_804 = false;
-+	bool wrote_2332 = false, wrote_6636 = false, wrote_6668 = false;
-+	bool wrote_6604 = false;
++	bool wrote_288 = false, wrote_804 = false, wrote_2332 = false;
 +	unsigned int i;
 +	u32 gate;
 +	int ret = 0;
@@ -6819,9 +5785,6 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	if (gate & ZX279133_PPU_CORE_AGCLK)
 +		writel(gate & ~ZX279133_PPU_CORE_AGCLK,
 +		       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
-+
-+	use_v6 = READ_ONCE(eth->rx_hash_ipv6_active);
-+	use_v4 = !use_v6 && READ_ONCE(eth->rx_hash_active);
 +
 +	ret = zx279133_ppu_instruction_read(eth, 288, blk288);
 +	if (ret)
@@ -6855,95 +5818,20 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +	memcpy(orig2332, blk2332, sizeof(orig2332));
 +	orig2332[2] = ZX279133_PPU_PC2334_ORIG;
 +
-+	if (use_v6) {
-+		ret = zx279133_ppu_instruction_read(eth, 6636, blk6636);
-+		if (ret)
-+			goto out_gate;
-+		if (blk6636[0] != ZX279133_PPU_PC6636_ORIG &&
-+		    blk6636[0] != ZX279133_PPU_PC6636_HOOK) {
-+			ret = -ESTALE;
-+			goto out_gate;
-+		}
-+		memcpy(orig6636, blk6636, sizeof(orig6636));
-+		orig6636[0] = ZX279133_PPU_PC6636_ORIG;
-+
-+		ret = zx279133_ppu_instruction_read(eth, 6668, blk6668);
-+		if (ret)
-+			goto out_gate;
-+		if (blk6668[1] != ZX279133_PPU_PC6669_ORIG &&
-+		    blk6668[1] != ZX279133_PPU_PC6669_HOOK) {
-+			ret = -ESTALE;
-+			goto out_gate;
-+		}
-+		memcpy(orig6668, blk6668, sizeof(orig6668));
-+		orig6668[1] = ZX279133_PPU_PC6669_ORIG;
-+	} else if (use_v4) {
-+		ret = zx279133_ppu_instruction_read(eth, 6604, blk6604);
-+		if (ret)
-+			goto out_gate;
-+		if (blk6604[0] != ZX279133_PPU_PC6604_ORIG &&
-+		    blk6604[0] != ZX279133_PPU_PC6604_HOOK) {
-+			ret = -ESTALE;
-+			goto out_gate;
-+		}
-+		memcpy(orig6604, blk6604, sizeof(orig6604));
-+		orig6604[0] = ZX279133_PPU_PC6604_ORIG;
-+	}
-+
 +	if (arm) {
-+		bool need_drain = false;
-+
 +		/*
-+		 * Never overwrite live PC 10800..11799 IRAM while any hook is
++		 * Never overwrite live PC 10800..10807 IRAM while PC 2334 is
 +		 * already armed: disarm first and drain in-flight PPU threads.
 +		 */
 +		if (blk2332[2] == ZX279133_PPU_PC2334_HOOK) {
 +			(void)zx279133_ppu_hash_write(eth, 2332, orig2332);
-+			need_drain = true;
-+		}
-+		if (use_v6) {
-+			if (blk6636[0] == ZX279133_PPU_PC6636_HOOK) {
-+				(void)zx279133_ppu_hash_write(eth, 6636, orig6636);
-+				need_drain = true;
-+			}
-+			if (blk6668[1] == ZX279133_PPU_PC6669_HOOK) {
-+				(void)zx279133_ppu_hash_write(eth, 6668, orig6668);
-+				need_drain = true;
-+			}
-+		} else if (use_v4 && blk6604[0] == ZX279133_PPU_PC6604_HOOK) {
-+			(void)zx279133_ppu_hash_write(eth, 6604, orig6604);
-+			need_drain = true;
-+		}
-+		if (need_drain)
 +			usleep_range(10, 20);
++		}
 +
 +		for (i = 0; i < ARRAY_SIZE(zx279133_sqm_ext_prog); i += 4) {
 +			ret = zx279133_ppu_hash_write(
 +				eth, ZX279133_PPU_SQM_D07_PC + i,
 +				&zx279133_sqm_ext_prog[i]);
-+			if (ret)
-+				goto out_gate;
-+		}
-+		if (use_v4) {
-+			u64 v4_commit[4] = {
-+				ZX279133_PPU_D11_ST_META3_INSN,
-+				ZX279133_PPU_D11_JMP_EXIT_V4,
-+				0,
-+				0,
-+			};
-+			u64 v4_ret[4] = {
-+				ZX279133_PPU_PC6604_ORIG,
-+				ZX279133_PPU_D11_RET_6605,
-+				0,
-+				0,
-+			};
-+
-+			ret = zx279133_ppu_hash_write(
-+				eth, ZX279133_PPU_D11_COMMIT_ST_PC, v4_commit);
-+			if (ret)
-+				goto out_gate;
-+			ret = zx279133_ppu_hash_write(
-+				eth, ZX279133_PPU_D11_EXIT_V4_PC, v4_ret);
 +			if (ret)
 +				goto out_gate;
 +		}
@@ -6973,33 +5861,10 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +						     blk2332[2]);
 +		if (ret)
 +			goto err_rollback;
-+
-+		if (use_v6) {
-+			blk6636[0] = ZX279133_PPU_PC6636_HOOK;
-+			wrote_6636 = true;
-+			ret = zx279133_ppu_sqm_write_checked(eth, 6636, blk6636,
-+							     0, blk6636[0]);
-+			if (ret)
-+				goto err_rollback;
-+
-+			blk6668[1] = ZX279133_PPU_PC6669_HOOK;
-+			wrote_6668 = true;
-+			ret = zx279133_ppu_sqm_write_checked(eth, 6668, blk6668,
-+							     1, blk6668[1]);
-+			if (ret)
-+				goto err_rollback;
-+		} else if (use_v4) {
-+			blk6604[0] = ZX279133_PPU_PC6604_HOOK;
-+			wrote_6604 = true;
-+			ret = zx279133_ppu_sqm_write_checked(eth, 6604, blk6604,
-+							     0, blk6604[0]);
-+			if (ret)
-+				goto err_rollback;
-+		}
 +		goto out_gate;
 +	}
 +
-+	/* Disarm path: unhook all active trampolines, drain, then restore PC 806/289. */
++	/* Disarm path: unhook D-07 at PC 2334, drain, then restore PC 806/289. */
 +	{
 +		int r_sub;
 +		bool ret2332_ok = false;
@@ -7010,22 +5875,6 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +			ret = r_sub;
 +		else
 +			ret2332_ok = true;
-+
-+		if (use_v6) {
-+			r_sub = zx279133_ppu_sqm_write_checked(eth, 6636, orig6636,
-+							       0, orig6636[0]);
-+			if (r_sub && !ret)
-+				ret = r_sub;
-+			r_sub = zx279133_ppu_sqm_write_checked(eth, 6668, orig6668,
-+							       1, orig6668[1]);
-+			if (r_sub && !ret)
-+				ret = r_sub;
-+		} else if (use_v4) {
-+			r_sub = zx279133_ppu_sqm_write_checked(eth, 6604, orig6604,
-+							       0, orig6604[0]);
-+			if (r_sub && !ret)
-+				ret = r_sub;
-+		}
 +
 +		usleep_range(10, 20);
 +
@@ -7044,18 +5893,10 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +
 +err_rollback:
 +	if (arm) {
-+		if (use_v6) {
-+			if (wrote_6668)
-+				(void)zx279133_ppu_hash_write(eth, 6668, orig6668);
-+			if (wrote_6636)
-+				(void)zx279133_ppu_hash_write(eth, 6636, orig6636);
-+		} else if (use_v4 && wrote_6604) {
-+			(void)zx279133_ppu_hash_write(eth, 6604, orig6604);
-+		}
-+		if (wrote_2332)
++		if (wrote_2332) {
 +			(void)zx279133_ppu_hash_write(eth, 2332, orig2332);
-+		if (wrote_2332 || wrote_6636 || wrote_6668 || wrote_6604)
 +			usleep_range(10, 20);
++		}
 +		if (wrote_804)
 +			(void)zx279133_ppu_hash_write(eth, 804, orig804);
 +		if (wrote_288)
@@ -7075,8 +5916,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +		WRITE_ONCE(eth->ppu_sqm_ext_active, true);
 +	} else if (!arm || ret) {
 +		WRITE_ONCE(eth->ppu_sqm_ext_active, false);
-+	}
-+	return ret;
++	}	return ret;
 +}
 +
 +int zx279133_np_sqm_runtime_sync(struct zx279133_eth *eth, bool enabled)
@@ -7137,13 +5977,13 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +			goto err_rollback;
 +		memcpy(sdt1_orig, data, sizeof(sdt1_orig));
 +		data[1] &= ~GENMASK(5, 0);
-+		if (enabled) {
-+			bytes[14] |= 0x04U;
-+			bytes[15] |= 0x10U;
-+		} else {
-+			bytes[14] &= ~0x04U;
-+			bytes[15] &= ~0x10U;
-+		}
++		/*
++		 * Never set SDT 1 pure-ACK / DSCP hardware queue-override bits
++		 * (bytes[14] & 0x04, bytes[15] & 0x10): every offloaded flow
++		 * strictly follows its assigned queue without packet reordering.
++		 */
++		bytes[14] &= ~0x04U;
++		bytes[15] &= ~0x10U;
 +		ret = zx279133_smmu0_write(eth, sdt1_addr, data, 4,
 +					   ZX279133_SMMU0_CMD_WRITE);
 +		if (ret)
@@ -8131,7 +6971,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	return 0;
  }
  
-@@ -3232,17 +7086,24 @@
+@@ -3232,17 +5924,24 @@
  	const u8 *p;
  	const u8 *end;
  	u32 lo[4], hi[4];
@@ -8157,7 +6997,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	ret = request_firmware(&fw, "zte/zx279133/mcode_intel.bin", eth->dev);
  	if (ret)
  		return dev_err_probe(eth->dev, ret,
-@@ -3281,50 +7142,104 @@
+@@ -3281,50 +5980,104 @@
  		writel(agclk & ~ZX279133_PPU_CORE_AGCLK,
  		       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
  
@@ -8287,7 +7127,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  		if (ret)
  			goto out_gate;
  	}
-@@ -3414,13 +7329,16 @@
+@@ -3414,13 +6167,16 @@
  	eth->ppu_version_minor = version_minor;
  	WRITE_ONCE(eth->ppu_firmware_crc32, fw_crc);
  	WRITE_ONCE(eth->vid_key_active, vlan_offload);
@@ -8306,7 +7146,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	}
  
  out_gate:
-@@ -3441,10 +7359,18 @@
+@@ -3441,10 +6197,18 @@
  static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
  {
  	eth->ppu_mcode_prepared = false;
@@ -8325,7 +7165,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  }
  
  static const u32 zx279133_spa_tpid_values[] = {
-@@ -3606,7 +7532,9 @@
+@@ -3606,7 +6370,9 @@
  	eth->nppu_early_saved[0] = readl(eth->base + ZX279133_ISU_CFG);
  	eth->nppu_early_saved[1] = readl(eth->base + ZX279133_ISU_INIT_REQ);
  	eth->nppu_early_saved[2] = readl(eth->base + ZX279133_ISU_DWRR_WEIGHT);
@@ -8336,7 +7176,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	eth->nppu_early_saved[4] = readl(eth->base + ZX279133_ODMA_ISU_SP_EN);
  
  	ret = readl_poll_timeout_atomic(eth->base + ZX279133_ISU_INIT_REQ,
-@@ -3625,9 +7553,10 @@
+@@ -3625,9 +6391,10 @@
  	       eth->base + ZX279133_ISU_CFG);
  	writel(ZX279133_ISU_DWRR_WEIGHT_VALUE,
  	       eth->base + ZX279133_ISU_DWRR_WEIGHT);
@@ -8350,7 +7190,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	writel(eth->nppu_early_saved[4] | ZX279133_ODMA_ISU_SP_EN_BIT,
  	       eth->base + ZX279133_ODMA_ISU_SP_EN);
  	eth->nppu_early_prepared = true;
-@@ -3652,7 +7581,9 @@
+@@ -3652,7 +6419,9 @@
  	writel(eth->nppu_early_saved[1] & ~ZX279133_ISU_INIT_REQ_MASK,
  	       eth->base + ZX279133_ISU_INIT_REQ);
  	writel(eth->nppu_early_saved[2], eth->base + ZX279133_ISU_DWRR_WEIGHT);
@@ -8361,7 +7201,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	writel(eth->nppu_early_saved[4], eth->base + ZX279133_ODMA_ISU_SP_EN);
  	eth->nppu_early_prepared = false;
  }
-@@ -3666,10 +7597,11 @@
+@@ -3666,10 +6435,11 @@
  		~(ZX279133_SPA_IPV6_CRC_BIT | ZX279133_SPA_TCP_CTRL_MASK)) |
  	       ZX279133_SPA_TCP_CTRL_VALUE << 12,
  	       eth->base + ZX279133_SPA_IPV6_CRC_MODE);
@@ -8377,7 +7217,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	eth->nppu_late_prepared = true;
  }
  
-@@ -3679,7 +7611,9 @@
+@@ -3679,7 +6449,9 @@
  		return;
  
  	writel(eth->nppu_late_saved[0], eth->base + ZX279133_SPA_IPV6_CRC_MODE);
@@ -8388,7 +7228,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	eth->nppu_late_prepared = false;
  }
  
-@@ -3711,10 +7645,19 @@
+@@ -3711,10 +6483,19 @@
  
  static void zx279133_sipc_final_prepare(struct zx279133_eth *eth)
  {
@@ -8412,7 +7252,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	eth->sipc_final_prepared = true;
  }
  
-@@ -3744,6 +7687,11 @@
+@@ -3744,6 +6525,11 @@
  	if (ret) {
  		dev_err(eth->dev, "NP init: SE table descriptors failed: %d\n",
  			ret);
@@ -8424,7 +7264,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  		return ret;
  	}
  	dev_info(eth->dev, "NP init: SE table descriptors done\n");
-@@ -3816,6 +7764,11 @@
+@@ -3816,6 +6602,11 @@
  		goto err_route_off;
  	}
  	dev_info(eth->dev, "NP init: LAN port bring-up done\n");
@@ -8436,7 +7276,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  
  	return 0;
  
-@@ -3830,11 +7783,15 @@
+@@ -3830,11 +6621,15 @@
  	zx279133_spa_restore(eth);
  	zx279133_ppu_cluster_runtime_restore(eth);
  	zx279133_ppu_mcode_restore(eth);
@@ -8452,7 +7292,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	zx279133_sipc_final_restore(eth);
  	zx279133_sdet_restore(eth);
  	zx279133_nppu_late_restore(eth);
-@@ -3843,6 +7800,7 @@
+@@ -3843,6 +6638,7 @@
  	zx279133_spa_restore(eth);
  	zx279133_ppu_cluster_runtime_restore(eth);
  	zx279133_ppu_mcode_restore(eth);
@@ -8460,7 +7300,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  }
  
  /* Native control uses the same windows and serialization as the live driver.
-@@ -3877,24 +7835,25 @@
+@@ -3877,24 +6673,25 @@
  int zx279133_native_sdt128_io(struct zx279133_eth *eth, u32 sdt, u32 index,
  			      u32 *data, bool write)
  {
@@ -10856,96 +9696,10 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  #include <net/page_pool/helpers.h>
  #include <net/xdp.h>
  #include <net/xdp_sock_drv.h>
-@@ -486,8 +491,601 @@
+@@ -486,8 +491,515 @@
  	return false;
  }
  
-+#ifdef CONFIG_NF_FLOW_TABLE_SQM
-+static bool zx279133_idm_rx_sqm_l4_valid(const struct sk_buff *skb)
-+{
-+	__be16 proto;
-+	unsigned int offset = ETH_HLEN, payload_len, v;
-+	u8 ip_proto;
-+
-+	if (unlikely(skb->len < ETH_HLEN))
-+		return false;
-+	proto = ((const struct ethhdr *)skb->data)->h_proto;
-+
-+	for (v = 0; v < 2 && eth_type_vlan(proto); v++) {
-+		const struct vlan_hdr *vh;
-+
-+		if (skb->len < offset + VLAN_HLEN)
-+			return false;
-+		vh = (const void *)(skb->data + offset);
-+		proto = vh->h_vlan_encapsulated_proto;
-+		offset += VLAN_HLEN;
-+	}
-+
-+	if (proto == htons(ETH_P_PPP_SES)) {
-+		const u8 *ppph;
-+		u16 ppp_len, ppp_proto;
-+
-+		if (skb->len < offset + 8U)
-+			return false;
-+		ppph = skb->data + offset;
-+		if (ppph[0] != 0x11U || ppph[1] != 0x00U)
-+			return false;
-+		ppp_len = get_unaligned_be16(ppph + 4);
-+		ppp_proto = get_unaligned_be16(ppph + 6);
-+		if (ppp_len < 2U || offset + 6U + ppp_len > skb->len)
-+			return false;
-+		if (ppp_proto == 0x0021U)
-+			proto = htons(ETH_P_IP);
-+		else if (ppp_proto == 0x0057U)
-+			proto = htons(ETH_P_IPV6);
-+		else
-+			return false;
-+		offset += 8U;
-+	}
-+
-+	if (proto == htons(ETH_P_IP)) {
-+		const struct iphdr *iph = (const void *)(skb->data + offset);
-+
-+		if (skb->len < offset + sizeof(*iph) || iph->version != 4 ||
-+		    iph->ihl != 5 || (iph->frag_off & htons(IP_MF | IP_OFFSET)) ||
-+		    ntohs(iph->tot_len) < sizeof(*iph) ||
-+		    ntohs(iph->tot_len) > skb->len - offset)
-+			return false;
-+		payload_len = ntohs(iph->tot_len) - sizeof(*iph);
-+		ip_proto = iph->protocol;
-+		offset += sizeof(*iph);
-+	} else if (proto == htons(ETH_P_IPV6)) {
-+		const struct ipv6hdr *ip6h = (const void *)(skb->data + offset);
-+
-+		if (skb->len < offset + sizeof(*ip6h) || ip6h->version != 6)
-+			return false;
-+		payload_len = ntohs(ip6h->payload_len);
-+		ip_proto = ip6h->nexthdr;
-+		offset += sizeof(*ip6h);
-+		if (payload_len > skb->len - offset)
-+			return false;
-+	} else {
-+		return false;
-+	}
-+
-+	if (ip_proto == IPPROTO_TCP) {
-+		const struct tcphdr *th = (const void *)(skb->data + offset);
-+
-+		return payload_len >= sizeof(*th) && th->doff >= 5 &&
-+		       (unsigned int)th->doff * 4 <= payload_len;
-+	}
-+	if (ip_proto == IPPROTO_UDP) {
-+		const struct udphdr *uh = (const void *)(skb->data + offset);
-+
-+		return payload_len >= sizeof(*uh) &&
-+		       ntohs(uh->len) >= sizeof(*uh) &&
-+		       ntohs(uh->len) <= payload_len &&
-+		       (proto == htons(ETH_P_IP) || uh->check);
-+	}
-+	return false;
-+}
-+#endif
-+
 +static bool zx279133_idm_rx_esp_valid(const struct sk_buff *skb)
 +{
 +	__be16 proto = ((const struct ethhdr *)skb->data)->h_proto;
@@ -11458,7 +10212,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  					 unsigned int queue, u16 count,
  					 bool *xdp_tx, bool *xdp_redirect)
  {
-@@ -564,6 +1162,31 @@
+@@ -564,6 +1076,31 @@
  			goto reuse_buffer;
  		}
  		if (word1 & BIT(15)) {
@@ -11490,7 +10244,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  			u64_stats_inc(&stats->rx_descriptor_flag_drops);
  			zx279133_stats_rx_dropped(eth, ndev);
  			goto reuse_buffer;
-@@ -577,8 +1200,9 @@
+@@ -577,8 +1114,9 @@
  		 * A LAN port switched to WAN-type hands its frames for the CPU
  		 * to the WAN queues, whole, with its transport VID in word 1.
  		 */
@@ -11502,7 +10256,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  
  		if (buffer.xsk) {
  			struct xdp_buff *replacement_xsk;
-@@ -753,6 +1377,12 @@
+@@ -753,6 +1291,12 @@
  		}
  
  		if (replacement) {
@@ -11515,7 +10269,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  			skb = napi_build_skb(page_address(page),
  					     ZX279133_RX_PAGE_SIZE);
  			if (!skb) {
-@@ -847,15 +1477,42 @@
+@@ -847,15 +1391,29 @@
  			/* The terminal PPU program marks only parsed transport tuples.
  			 * XDP may have changed that tuple before XDP_PASS delivery.
  			 */
@@ -11544,19 +10298,6 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
 +							atomic64_inc(&eth->rx_esp_hash_packets);
 +					}
 +				}
-+#ifdef CONFIG_NF_FLOW_TABLE_SQM
-+				if ((meta3 & (ZX279133_PPU_META3_HASH_VALID |
-+					      ZX279133_PPU_META3_SQM_HINT)) ==
-+				    (ZX279133_PPU_META3_HASH_VALID |
-+				     ZX279133_PPU_META3_SQM_HINT) &&
-+				    READ_ONCE(eth->ppu_sqm_ext_active) &&
-+				    (l4_valid || zx279133_idm_rx_sqm_l4_valid(skb))) {
-+					skb->zte_sqm_hint =
-+						(u16)((meta3 >> 16) &
-+						      ZX279133_PPU_META3_SQM_MASK);
-+					atomic64_inc(&eth->rx_sqm_port_hints);
-+				}
-+#endif
  			}
  			skb_record_rx_queue(skb, eth->xsk_pool ? 0 : (queue & 7) >> 2);
 +			if (unlikely(READ_ONCE(eth->l2br_active_count) > 0))
@@ -11565,7 +10306,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  			skb->protocol = eth_type_trans(skb, rx_ndev);
  			napi_gro_receive(napi, skb);
  			dev_sw_netstats_rx_add(rx_ndev, len);
-@@ -1040,25 +1697,35 @@
+@@ -1040,25 +1598,35 @@
  		u64_stats_inc(&stats->overlaps);
  	/* A common hardware supply can deliver a page from the other pool. */
  	xdp_set_return_frame_no_direct();
@@ -11620,7 +10361,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  	eth->rx_poll_cursor[group] = cursor;
  	if (xdp_tx)
  		zx279133_xdp_flush(eth);
-@@ -1420,56 +2087,63 @@
+@@ -1420,56 +1988,63 @@
   *    and the CPU133-only 0x5c0 = 7.
   */
  
@@ -11714,7 +10455,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  
  	writel(lower_32_bits(eth->rx_normal_bp_dma), idm + 0x0104);
  	writel(lower_32_bits(eth->idm_base + ZX279133_IDM_FREE_RING1),
-@@ -1478,11 +2152,31 @@
+@@ -1478,11 +2053,31 @@
  	       idm + 0x0118);
  	writel(lower_32_bits(eth->idm_base + ZX279133_IDM_FREE_RING3),
  	       idm + 0x011c);
@@ -11751,7 +10492,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  }
  
  static void zx279133_idm_tx_deconfigure(struct zx279133_eth *eth)
-@@ -1490,8 +2184,12 @@
+@@ -1490,8 +2085,12 @@
  	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
  	int i;
  
@@ -11765,7 +10506,7 @@ offload patches completely clean for DSA-switched routers (ZTE SR1010).
  }
  
  int zx279133_idm_tx_prepare(struct zx279133_eth *eth)
-@@ -1735,3 +2433,78 @@
+@@ -1735,3 +2334,78 @@
  	return 0;
  }
  EXPORT_SYMBOL_GPL(zx279133_idm_omci_xmit_ppu);

@@ -97,11 +97,13 @@ struct zte_npu_flows_req {
 #define ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED	(1U << 2)
 #define ZTE_NPU_QOS_F_NAT66_ENABLED	(1U << 3)
 #define ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED (1U << 4)
+#define ZTE_NPU_QOS_F_QUEUE_SPLIT	(1U << 5)
 #define ZTE_NPU_QOS_F_ALL_MASK		(ZTE_NPU_QOS_F_SQM_ENABLED | \
 					 ZTE_NPU_QOS_F_POLICE_ENABLED | \
 					 ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED | \
 					 ZTE_NPU_QOS_F_NAT66_ENABLED | \
-					 ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED)
+					 ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED | \
+					 ZTE_NPU_QOS_F_QUEUE_SPLIT)
 
 struct zte_npu_qos_shaper_entry {
 	char  ifname[16];
@@ -390,8 +392,12 @@ struct zte_npu_sqm_mac_snap_req {
 #define ZTE_NPU_CTL_IOC_SQM_MAC_SNAP	_IOWR(ZTE_NPU_CTL_IOC_MAGIC, 0x09, struct zte_npu_sqm_mac_snap_req)
 #endif
 
+#ifndef ZTE_NPU_QOS_F_QUEUE_SPLIT
+#define ZTE_NPU_QOS_F_QUEUE_SPLIT	(1U << 5)
+#endif
+
 #define ZTE_NPU_CTL_DEV_DEFAULT		"/dev/zx279133-ctl"
-#define ZTE_OAF_DB_DEFAULT_PATH		"/usr/share/sqm-npu/oaf.db"
+#define ZTE_OAF_DB_DEFAULT_PATH		"/etc/sqm-npu/oaf.db"
 #define ZTE_CUSTOM_OAF_DEFAULT_PATH	"/etc/sqm-npu/custom_oaf.cfg"
 #define ZTE_SQM_APPS_MAP_PATH		"/tmp/run/sqm-npu-apps.map"
 #define ZTE_SQM_APPS_JSON_PATH		"/tmp/run/sqm-npu-apps.json"

@@ -51,7 +51,7 @@ unreplied UDP probes, DNS/NTP queries, and tiny mice flows out of nf_flow_table.
  #include <linux/init.h>
  #include <linux/netlink.h>
  #include <linux/netfilter.h>
-@@ -17,9 +19,42 @@
+@@ -17,6 +19,15 @@
  #include <net/netfilter/nf_conntrack_extend.h>
  #include <net/netfilter/nf_flow_table.h>
  
@@ -60,41 +60,14 @@ unreplied UDP probes, DNS/NTP queries, and tiny mice flows out of nf_flow_table.
 +	      offsetof(struct nf_conn, master) + 16);
 +#endif
 +
-+static u8 admit_pkts __read_mostly = 12;
++static u8 admit_pkts __read_mostly = 0;
 +module_param(admit_pkts, byte, 0644);
 +MODULE_PARM_DESC(admit_pkts, "Minimum post-handshake packets before flowtable offload (0 disables)");
-+
-+static bool skip_ctrl_udp __read_mostly = true;
-+module_param(skip_ctrl_udp, bool, 0644);
-+MODULE_PARM_DESC(skip_ctrl_udp, "Skip flowtable offload for UDP DNS/NTP/DHCP control ports");
 +
  struct nft_flow_offload {
  	struct nft_flowtable	*flowtable;
  };
-+
-+static bool nft_flow_offload_is_ctrl_udp(const struct nf_conn *ct)
-+{
-+	const struct nf_conntrack_tuple *t =
-+		&ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
-+	u16 sport = ntohs(t->src.u.udp.port);
-+	u16 dport = ntohs(t->dst.u.udp.port);
-+
-+	if (unlikely(sport <= 547) &&
-+	    (sport == 53 || sport == 123 || sport == 67 ||
-+	     sport == 68 || sport == 546 || sport == 547))
-+		return true;
-+
-+	if (unlikely(dport <= 547) &&
-+	    (dport == 53 || dport == 123 || dport == 67 ||
-+	     dport == 68 || dport == 546 || dport == 547))
-+		return true;
-+
-+	return false;
-+}
- 
- static bool nft_flow_offload_skip(struct sk_buff *skb, int family)
- {
-@@ -59,6 +94,7 @@
+@@ -59,6 +70,7 @@
  	struct flow_offload *flow;
  	enum ip_conntrack_dir dir;
  	struct nf_conn *ct;
@@ -102,7 +75,7 @@ unreplied UDP probes, DNS/NTP queries, and tiny mice flows out of nf_flow_table.
  	int ret;
  
  	if (nft_flow_offload_skip(pkt->skb, nft_pf(pkt)))
-@@ -68,7 +104,11 @@
+@@ -68,7 +80,11 @@
  	if (!ct)
  		goto out;
  
@@ -115,7 +88,7 @@ unreplied UDP probes, DNS/NTP queries, and tiny mice flows out of nf_flow_table.
  	case IPPROTO_TCP:
  		tcph = skb_header_pointer(pkt->skb, nft_thoff(pkt),
  					  sizeof(_tcph), &_tcph);
-@@ -77,6 +117,8 @@
+@@ -77,6 +93,8 @@
  			goto out;
  		break;
  	case IPPROTO_UDP:
@@ -124,7 +97,7 @@ unreplied UDP probes, DNS/NTP queries, and tiny mice flows out of nf_flow_table.
  		break;
  #ifdef CONFIG_NF_CT_PROTO_GRE
  	case IPPROTO_GRE: {
-@@ -102,10 +144,32 @@
+@@ -102,10 +120,28 @@
  	if (!nf_ct_is_confirmed(ct))
  		goto out;
  
@@ -139,10 +112,6 @@ unreplied UDP probes, DNS/NTP queries, and tiny mice flows out of nf_flow_table.
  	if (!nf_flow_sqm_observe(nft_net(pkt), pkt->skb, ct, dir,
  				 nft_in(pkt), nft_out(pkt), nft_thoff(pkt)))
  		goto out;
-+
-+	if (l4proto == IPPROTO_UDP && READ_ONCE(skip_ctrl_udp) &&
-+	    unlikely(nft_flow_offload_is_ctrl_udp(ct)))
-+		goto out;
 +
 +	if (pkts < admit_min) {
 +#ifdef CONFIG_NF_CONNTRACK_MARK

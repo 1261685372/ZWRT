@@ -1691,9 +1691,9 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  #include <net/netfilter/nf_tables.h>
  #include <net/netfilter/nf_tables_core.h>
  #include <net/netfilter/nf_conntrack_core.h>
-@@ -56,12 +58,22 @@
- 	return false;
- }
+@@ -32,12 +34,22 @@
+ 	struct nft_flowtable	*flowtable;
+ };
  
 -static bool nft_flow_offload_skip(struct sk_buff *skb, int family)
 -{
@@ -1720,7 +1720,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  		const struct ip_options *opt;
  
  		opt = &(IPCB(skb)->opt);
-@@ -97,11 +109,11 @@
+@@ -73,11 +85,11 @@
  	u8 l4proto, admit_min, pkts;
  	int ret;
  
@@ -1734,7 +1734,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  		goto out;
  
  	if (unlikely(test_bit(IPS_OFFLOAD_BIT, &ct->status)))
-@@ -117,8 +129,6 @@
+@@ -93,8 +105,6 @@
  			goto out;
  		break;
  	case IPPROTO_UDP:
@@ -1743,7 +1743,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  		break;
  #ifdef CONFIG_NF_CT_PROTO_GRE
  	case IPPROTO_GRE: {
-@@ -136,6 +146,24 @@
+@@ -112,6 +122,24 @@
  	default:
  		goto out;
  	}
@@ -1768,7 +1768,7 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
  
  	if (nf_ct_ext_exist(ct, NF_CT_EXT_HELPER) ||
  	    ct->status & (IPS_SEQ_ADJUST | IPS_NAT_CLASH))
-@@ -150,11 +178,6 @@
+@@ -126,11 +154,6 @@
  		pkts++;
  		WRITE_ONCE(ct->ft_admit_pkts, pkts);
  	}
@@ -1778,9 +1778,9 @@ Signed-off-by: Antigravity <noreply@zte-zx279133.local>
 -				 nft_in(pkt), nft_out(pkt), nft_thoff(pkt)))
 -		goto out;
  
- 	if (l4proto == IPPROTO_UDP && READ_ONCE(skip_ctrl_udp) &&
- 	    unlikely(nft_flow_offload_is_ctrl_udp(ct)))
-@@ -312,10 +335,16 @@
+ 	if (pkts < admit_min) {
+ #ifdef CONFIG_NF_CONNTRACK_MARK
+@@ -284,10 +307,16 @@
  {
  	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
  

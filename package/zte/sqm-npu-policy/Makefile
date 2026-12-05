@@ -2,9 +2,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=sqm-npu-policy
-PKG_RELEASE:=28
-OAF_DB_COMPILER:=$(CURDIR)/scripts/compile-oaf-db.py
-PKG_FILE_DEPENDS:=$(CURDIR)/files $(CURDIR)/src $(OAF_DB_COMPILER)
+PKG_RELEASE:=29
+PKG_FILE_DEPENDS:=$(CURDIR)/files $(CURDIR)/src
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -12,16 +11,17 @@ include $(INCLUDE_DIR)/package.mk
 define Package/sqm-npu-policy
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=ZX279133/ZX279132 unified NPU SQM v5, ZOAF v2 DPI DB & C11 autorate
+  TITLE:=ZX279133/ZX279132 unified NPU SQM v5, external OAF & C11 autorate
   DEPENDS:=@TARGET_zte_zx279133 +zte-core +npu-qos +nftables
 endef
 
 define Package/sqm-npu-policy/description
- Unified ZX279133/ZX279132 NPU hardware SQM v5 backend supporting 1000-slot
- PPU SRAM DPI (PC 10800..11799), unconditional 2028-bucket PLCR-4K across all
- 5 boards, ZOAF v2 Chinese category/app feature DB (/usr/share/sqm-npu/oaf.db)
- with custom override, zero-NAND MAC behavior telemetry, fw4+NPU time-window
- MAC control, and C11 load-aware autorate.
+ Unified ZX279133/ZX279132 NPU hardware SQM v5 backend with zero built-in
+ traffic classification rules: uniform 8-queue DWRR (quantum 4096 B) when
+ unstarted or without OAF rules, dual-gated Q0..Q7 queue splitting upon loading
+ external OAF rules (/etc/sqm-npu/oaf.db or /etc/sqm-npu/custom_oaf.cfg),
+ 2028-bucket PLCR-4K rate limiting, low-wear MAC behavior telemetry, scheduled
+ MAC policy guard, and C11 load-aware autorate.
 endef
 
 define Package/sqm-npu-policy/conffiles
@@ -36,17 +36,14 @@ define Build/Prepare
 endef
 
 define Build/Compile
-	python3 $(OAF_DB_COMPILER) \
-		-i $(PKG_BUILD_DIR)/signatures.src \
-		-o $(PKG_BUILD_DIR)/oaf.db
+	:
 endef
 
 define Package/sqm-npu-policy/install
 	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d $(1)/etc/sqm-npu \
-		$(1)/usr/sbin $(1)/usr/share/sqm-npu
+		$(1)/usr/sbin
 	$(INSTALL_CONF) ./files/sqm-npu.config $(1)/etc/config/sqm-npu
 	$(INSTALL_CONF) ./files/custom_oaf.cfg $(1)/etc/sqm-npu/custom_oaf.cfg
-	$(INSTALL_DATA) $(PKG_BUILD_DIR)/oaf.db $(1)/usr/share/sqm-npu/oaf.db
 	$(INSTALL_BIN) ./files/sqm-npu.init $(1)/etc/init.d/sqm-npu
 	$(LN) zte-core $(1)/usr/sbin/sqm-npu-ctl
 	$(LN) zte-core $(1)/usr/sbin/sqm-npu-autorate
