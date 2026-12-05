@@ -527,7 +527,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +#endif /* _LINUX_ZTE_WOE_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,215 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _ZX279133_WIFI_H
 +#define _ZX279133_WIFI_H
@@ -539,6 +539,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +#include <linux/zte_woe.h>
 +
 +struct zx279133_eth;
++struct seq_file;
 +
 +/* Hardware SPA & SDT 6 WiFi logical ports: 16..47 (32 vports) */
 +#define ZX279133_WIFI_VPORT_BASE	16U
@@ -702,6 +703,34 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	u8 vport;
 +};
 +
++struct zte_woe_ops {
++	const char *name;
++	bool (*available)(struct zx279133_eth *eth);
++	bool (*any_enabled)(struct zx279133_eth *eth);
++	void (*sync_global_locked)(struct zx279133_eth *eth);
++	void (*hw_reprogram_locked)(struct zx279133_eth *eth);
++	void (*quiesce_locked)(struct zx279133_eth *eth);
++	bool (*dev_owned)(const struct zx279133_eth *eth,
++			  const struct net_device *dev);
++	int (*dev_vport)(const struct zx279133_eth *eth,
++			 const struct net_device *dev,
++			 u8 *vport, bool *is_wan);
++	struct net_device *(*vport_ndev_rcu)(const struct zx279133_eth *eth,
++					     u8 vport);
++	bool (*sta_present)(const struct zx279133_eth *eth,
++			    const struct net_device *dev, const u8 *mac);
++	unsigned int (*sta_snapshot)(const struct zx279133_eth *eth,
++				     struct zx279133_wifi_sta_snap *out,
++				     unsigned int max_entries);
++	void (*netdev_event)(struct zx279133_eth *eth, unsigned long event,
++			     struct net_device *dev);
++	void (*switchdev_event)(struct zx279133_eth *eth, unsigned long event,
++				void *ptr);
++	void (*debugfs_show)(struct seq_file *s, struct zx279133_eth *eth);
++};
++
++bool zx279133_wifi_wmm_qos_enabled(void);
++bool zx279133_wifi_compute_is_wan(struct net_device *dev);
 +void zx279133_wifi_hw_quiesce_locked(struct zx279133_eth *eth);
 +bool zx279133_wifi_sta_present(const struct zx279133_eth *eth,
 +			       const struct net_device *dev, const u8 *mac);
@@ -710,12 +739,13 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +					unsigned int max_entries);
 +void zx279133_idm_poll_wifi_rls_ring(struct zx279133_eth *eth, u32 ring);
 +
++extern const struct zte_woe_ops zx279133_mtk_woe_ops;
 +extern struct platform_driver zx279133_woe_driver;
 +
 +#endif /* _ZX279133_WIFI_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -0,0 +1,2164 @@
+@@ -0,0 +1,2304 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 unified WLAN vport & WLTBL hardware offload manager
@@ -938,7 +968,12 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	return !strncmp(dev->name, "apcli", 5);
 +}
 +
-+static bool zx279133_wifi_compute_is_wan(struct net_device *dev)
++bool zx279133_wifi_wmm_qos_enabled(void)
++{
++	return READ_ONCE(wifi_wmm_qos) && zx279133_qos_split_enabled();
++}
++
++bool zx279133_wifi_compute_is_wan(struct net_device *dev)
 +{
 +	bool wan = false;
 +
@@ -979,9 +1014,9 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	return NULL;
 +}
 +
-+int zx279133_wifi_dev_vport(const struct zx279133_eth *eth,
-+			    const struct net_device *dev,
-+			    u8 *vport, bool *is_wan)
++static int zx279133_mtk_woe_dev_vport(const struct zx279133_eth *eth,
++				      const struct net_device *dev,
++				      u8 *vport, bool *is_wan)
 +{
 +	const struct net_device *cur = dev;
 +	const struct zx279133_wifi_slot *s;
@@ -1008,14 +1043,35 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	return 0;
 +}
 +
++int zx279133_wifi_dev_vport(const struct zx279133_eth *eth,
++			    const struct net_device *dev,
++			    u8 *vport, bool *is_wan)
++{
++	const struct zte_woe_ops *ops = eth ? READ_ONCE(eth->woe_ops) : NULL;
++
++	if (!ops || !ops->dev_vport)
++		return -ENODEV;
++	return ops->dev_vport(eth, dev, vport, is_wan);
++}
++
++static bool zx279133_mtk_woe_dev_owned(const struct zx279133_eth *eth,
++				       const struct net_device *dev)
++{
++	return zx279133_mtk_woe_dev_vport(eth, dev, NULL, NULL) == 0;
++}
++
 +bool zx279133_wifi_dev_owned(const struct zx279133_eth *eth,
 +			     const struct net_device *dev)
 +{
-+	return zx279133_wifi_dev_vport(eth, dev, NULL, NULL) == 0;
++	const struct zte_woe_ops *ops = eth ? READ_ONCE(eth->woe_ops) : NULL;
++
++	if (!ops || !ops->dev_owned)
++		return false;
++	return ops->dev_owned(eth, dev);
 +}
 +
-+struct net_device *zx279133_wifi_vport_ndev_rcu(const struct zx279133_eth *eth,
-+						u8 vport)
++static struct net_device *
++zx279133_mtk_woe_vport_ndev_rcu(const struct zx279133_eth *eth, u8 vport)
 +{
 +	unsigned int idx;
 +
@@ -1023,9 +1079,20 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	    vport > ZX279133_WIFI_VPORT_MAX)
 +		return NULL;
 +	idx = vport - ZX279133_WIFI_VPORT_BASE;
-+	if (!READ_ONCE(eth->wifi_slots[idx].used))
++	if (!READ_ONCE(eth->wifi_slots[idx].used) ||
++	    !READ_ONCE(eth->wifi_slots[idx].up))
 +		return NULL;
 +	return rcu_dereference_bh(eth->wifi_slots[idx].ndev);
++}
++
++struct net_device *zx279133_wifi_vport_ndev_rcu(const struct zx279133_eth *eth,
++						u8 vport)
++{
++	const struct zte_woe_ops *ops = eth ? READ_ONCE(eth->woe_ops) : NULL;
++
++	if (!ops || !ops->vport_ndev_rcu)
++		return NULL;
++	return ops->vport_ndev_rcu(eth, vport);
 +}
 +
 +/*
@@ -1179,9 +1246,8 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +
 +	idx = vport - ZX279133_WIFI_VPORT_BASE;
 +	slot = &eth->wifi_slots[idx];
-+	wifi_ndev = rcu_dereference_bh(slot->ndev);
-+	if (unlikely(!READ_ONCE(slot->used) || !READ_ONCE(slot->up) ||
-+		     !wifi_ndev || !netif_running(wifi_ndev) ||
++	wifi_ndev = zx279133_wifi_vport_ndev_rcu(eth, vport);
++	if (unlikely(!wifi_ndev || !netif_running(wifi_ndev) ||
 +		     !netif_carrier_ok(wifi_ndev))) {
 +		atomic64_inc(&slot->dn_drop_packets);
 +		dev_kfree_skb_any(skb);
@@ -1212,7 +1278,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	atomic64_inc(&eth->wifi_slots[vport - ZX279133_WIFI_VPORT_BASE].up_punt_packets);
 +}
 +
-+void zx279133_wifi_sync_global_locked(struct zx279133_eth *eth)
++static void zx279133_mtk_woe_sync_global_locked(struct zx279133_eth *eth)
 +{
 +	bool woe_hw;
 +	bool wmm_en;
@@ -1224,15 +1290,23 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	woe_hw = zte_woe_any_enabled();
 +	if (!woe_hw)
 +		return;
-+	wmm_en = READ_ONCE(wifi_wmm_qos) && zx279133_qos_split_enabled();
++	wmm_en = zx279133_wifi_wmm_qos_enabled();
 +	mc2uc_en = zx279133_wifi_any_mc2uc(eth);
 +	(void)zx279133_np_wltbl_init_locked(eth, true, wmm_en, mc2uc_en);
 +}
 +
-+void zx279133_wifi_hw_reprogram_locked(struct zx279133_eth *eth)
++void zx279133_wifi_sync_global_locked(struct zx279133_eth *eth)
++{
++	const struct zte_woe_ops *ops = eth ? READ_ONCE(eth->woe_ops) : NULL;
++
++	if (ops && ops->sync_global_locked)
++		ops->sync_global_locked(eth);
++}
++
++static void zx279133_mtk_woe_hw_reprogram_locked(struct zx279133_eth *eth)
 +{
 +	bool woe_hw = zte_woe_any_enabled();
-+	bool wmm_en = woe_hw && READ_ONCE(wifi_wmm_qos) && zx279133_qos_enabled();
++	bool wmm_en = woe_hw && zx279133_wifi_wmm_qos_enabled();
 +	bool mc2uc_en = woe_hw && zx279133_wifi_any_mc2uc(eth);
 +	unsigned long flags;
 +	unsigned int i, b, t;
@@ -1317,7 +1391,15 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
 +}
 +
-+void zx279133_wifi_hw_quiesce_locked(struct zx279133_eth *eth)
++void zx279133_wifi_hw_reprogram_locked(struct zx279133_eth *eth)
++{
++	const struct zte_woe_ops *ops = eth ? READ_ONCE(eth->woe_ops) : NULL;
++
++	if (ops && ops->hw_reprogram_locked)
++		ops->hw_reprogram_locked(eth);
++}
++
++static void zx279133_mtk_woe_quiesce_locked(struct zx279133_eth *eth)
 +{
 +	u32 i;
 +
@@ -1337,8 +1419,17 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	(void)zx279133_tm_woe_red_relax_locked(eth, false);
 +}
 +
-+bool zx279133_wifi_sta_present(const struct zx279133_eth *eth,
-+			       const struct net_device *dev, const u8 *mac)
++void zx279133_wifi_hw_quiesce_locked(struct zx279133_eth *eth)
++{
++	const struct zte_woe_ops *ops = eth ? READ_ONCE(eth->woe_ops) : NULL;
++
++	if (ops && ops->quiesce_locked)
++		ops->quiesce_locked(eth);
++}
++
++static bool zx279133_mtk_woe_sta_present(const struct zx279133_eth *eth,
++					 const struct net_device *dev,
++					 const u8 *mac)
 +{
 +	u8 vport = 0;
 +	unsigned long flags;
@@ -1347,7 +1438,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +
 +	if (!eth || !dev || !mac || !READ_ONCE(eth->wifi_woe_hw_active))
 +		return false;
-+	if (zx279133_wifi_dev_vport(eth, dev, &vport, NULL))
++	if (zx279133_mtk_woe_dev_vport(eth, dev, &vport, NULL))
 +		return false;
 +
 +	spin_lock_irqsave((spinlock_t *)&eth->wifi_sta_lock, flags);
@@ -1363,9 +1454,18 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	return found;
 +}
 +
-+unsigned int zx279133_wifi_sta_snapshot(const struct zx279133_eth *eth,
-+					struct zx279133_wifi_sta_snap *out,
-+					unsigned int max_entries)
++bool zx279133_wifi_sta_present(const struct zx279133_eth *eth,
++			       const struct net_device *dev, const u8 *mac)
++{
++	const struct zte_woe_ops *ops = eth ? READ_ONCE(eth->woe_ops) : NULL;
++
++	return ops && ops->sta_present ? ops->sta_present(eth, dev, mac) : false;
++}
++
++static unsigned int
++zx279133_mtk_woe_sta_snapshot(const struct zx279133_eth *eth,
++			      struct zx279133_wifi_sta_snap *out,
++			      unsigned int max_entries)
 +{
 +	unsigned long flags;
 +	unsigned int i, cnt = 0;
@@ -1388,6 +1488,16 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	}
 +	spin_unlock_irqrestore((spinlock_t *)&eth->wifi_sta_lock, flags);
 +	return cnt;
++}
++
++unsigned int zx279133_wifi_sta_snapshot(const struct zx279133_eth *eth,
++					struct zx279133_wifi_sta_snap *out,
++					unsigned int max_entries)
++{
++	const struct zte_woe_ops *ops = eth ? READ_ONCE(eth->woe_ops) : NULL;
++
++	return ops && ops->sta_snapshot ?
++	       ops->sta_snapshot(eth, out, max_entries) : 0U;
 +}
 +
 +static void zx279133_wifi_sync_work_fn(struct work_struct *work)
@@ -2623,16 +2733,11 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +}
 +EXPORT_SYMBOL_GPL(zte_woe_reorder_init);
 +
-+static int zx279133_wifi_netdev_event(struct notifier_block *nb,
-+				      unsigned long event, void *ptr)
++static void zx279133_mtk_woe_netdev_event(struct zx279133_eth *eth,
++					  unsigned long event,
++					  struct net_device *dev)
 +{
-+	struct zx279133_eth *eth =
-+		container_of(nb, struct zx279133_eth, wifi_netdev_nb);
-+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
 +	u8 band = 0, bss = 0;
-+
-+	if (!dev || !net_eq(dev_net(dev), &init_net))
-+		return NOTIFY_DONE;
 +
 +	switch (event) {
 +	case NETDEV_REGISTER:
@@ -2641,11 +2746,11 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	case NETDEV_CHANGEUPPER:
 +	case NETDEV_CHANGENAME:
 +		if (zx279133_wifi_classify_netdev(dev, &band, &bss) ||
-+		    zx279133_wifi_dev_owned(eth, dev))
++		    zx279133_mtk_woe_dev_vport(eth, dev, NULL, NULL) == 0)
 +			(void)zx279133_wifi_bind_dev(eth, dev, bss, band, false);
 +		break;
 +	case NETDEV_DOWN:
-+		if (zx279133_wifi_dev_owned(eth, dev))
++		if (zx279133_mtk_woe_dev_vport(eth, dev, NULL, NULL) == 0)
 +			(void)zx279133_wifi_bind_dev(eth, dev, 0, 0, false);
 +		break;
 +	case NETDEV_UNREGISTER:
@@ -2654,24 +2759,36 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	default:
 +		break;
 +	}
++}
++
++static int zx279133_wifi_netdev_event(struct notifier_block *nb,
++				      unsigned long event, void *ptr)
++{
++	struct zx279133_eth *eth =
++		container_of(nb, struct zx279133_eth, wifi_netdev_nb);
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++	const struct zte_woe_ops *ops = READ_ONCE(eth->woe_ops);
++
++	if (!dev || !net_eq(dev_net(dev), &init_net))
++		return NOTIFY_DONE;
++	if (ops && ops->netdev_event)
++		ops->netdev_event(eth, event, dev);
 +	return NOTIFY_DONE;
 +}
 +
-+static int zx279133_wifi_switchdev_event(struct notifier_block *nb,
-+					 unsigned long event, void *ptr)
++static void zx279133_mtk_woe_switchdev_event(struct zx279133_eth *eth,
++					     unsigned long event, void *ptr)
 +{
-+	struct zx279133_eth *eth =
-+		container_of(nb, struct zx279133_eth, wifi_switchdev_nb);
 +	struct switchdev_notifier_port_attr_info *attr = ptr;
 +	struct net_device *dev;
 +
 +	if (event != SWITCHDEV_PORT_ATTR_SET || !attr || !attr->attr ||
 +	    attr->attr->id != SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS)
-+		return NOTIFY_DONE;
++		return;
 +
 +	dev = switchdev_notifier_info_to_dev(&attr->info);
-+	if (!dev || !zx279133_wifi_dev_owned(eth, dev))
-+		return NOTIFY_DONE;
++	if (!dev || zx279133_mtk_woe_dev_vport(eth, dev, NULL, NULL))
++		return;
 +
 +	if (attr->attr->u.brport_flags.mask & BR_ISOLATED)
 +		(void)zte_wifi_vport_set_isolate(
@@ -2684,13 +2801,24 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +		(void)zte_wifi_vport_set_mc2uc(
 +			dev, !!(attr->attr->u.brport_flags.val &
 +				BR_MULTICAST_TO_UNICAST));
++}
++
++static int zx279133_wifi_switchdev_event(struct notifier_block *nb,
++					 unsigned long event, void *ptr)
++{
++	struct zx279133_eth *eth =
++		container_of(nb, struct zx279133_eth, wifi_switchdev_nb);
++	const struct zte_woe_ops *ops = READ_ONCE(eth->woe_ops);
++
++	if (ops && ops->switchdev_event)
++		ops->switchdev_event(eth, event, ptr);
 +	return NOTIFY_DONE;
 +}
 +
 +#ifdef CONFIG_DEBUG_FS
-+static int zx279133_wifi_debugfs_show(struct seq_file *s, void *unused)
++static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
++					  struct zx279133_eth *eth)
 +{
-+	struct zx279133_eth *eth = s->private;
 +	unsigned long flags;
 +	unsigned int i, active_stas = 0, zcam_stas = 0, mul_stas = 0, active_bas = 0;
 +
@@ -2717,7 +2845,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +		   eth->ppu_wifi_d16_loaded ? 1U : 0U,
 +		   eth->ppu_wifi_d17_loaded ? 1U : 0U,
 +		   READ_ONCE(eth->ppu_l2br_d21_active) ? 1U : 0U,
-+		   (READ_ONCE(wifi_wmm_qos) && zx279133_qos_enabled()) ? 1U : 0U,
++		   zx279133_wifi_wmm_qos_enabled() ? 1U : 0U,
 +		   zte_woe_available() ? 1U : 0U,
 +		   zte_woe_any_enabled() ? 1U : 0U,
 +		   static_branch_unlikely(&zte_wifi_offload_needed_key) ? 1U : 0U,
@@ -2765,10 +2893,50 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +			   (long long)atomic64_read(&sl->dn_drop_packets));
 +	}
 +	mutex_unlock(&zx279133_wifi_reg_lock);
++}
++
++static int zx279133_wifi_debugfs_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_eth *eth = s->private;
++	const struct zte_woe_ops *ops = eth ? READ_ONCE(eth->woe_ops) : NULL;
++
++	if (ops && ops->debugfs_show)
++		ops->debugfs_show(s, eth);
 +	return 0;
 +}
 +DEFINE_SHOW_ATTRIBUTE(zx279133_wifi_debugfs);
 +#endif
++
++static bool zx279133_mtk_woe_available(struct zx279133_eth *eth)
++{
++	(void)eth;
++	return zte_woe_available();
++}
++
++static bool zx279133_mtk_woe_any_enabled(struct zx279133_eth *eth)
++{
++	(void)eth;
++	return zte_woe_any_enabled();
++}
++
++const struct zte_woe_ops zx279133_mtk_woe_ops = {
++	.name = "mtk-woe",
++	.available = zx279133_mtk_woe_available,
++	.any_enabled = zx279133_mtk_woe_any_enabled,
++	.sync_global_locked = zx279133_mtk_woe_sync_global_locked,
++	.hw_reprogram_locked = zx279133_mtk_woe_hw_reprogram_locked,
++	.quiesce_locked = zx279133_mtk_woe_quiesce_locked,
++	.dev_owned = zx279133_mtk_woe_dev_owned,
++	.dev_vport = zx279133_mtk_woe_dev_vport,
++	.vport_ndev_rcu = zx279133_mtk_woe_vport_ndev_rcu,
++	.sta_present = zx279133_mtk_woe_sta_present,
++	.sta_snapshot = zx279133_mtk_woe_sta_snapshot,
++	.netdev_event = zx279133_mtk_woe_netdev_event,
++	.switchdev_event = zx279133_mtk_woe_switchdev_event,
++#ifdef CONFIG_DEBUG_FS
++	.debugfs_show = zx279133_mtk_woe_debugfs_show,
++#endif
++};
 +
 +static void zx279133_wifi_cleanup_action(void *data)
 +{
@@ -2838,6 +3006,8 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	unsigned int i;
 +	int ret;
 +
++	if (!eth->woe_ops)
++		WRITE_ONCE(eth->woe_ops, &zx279133_mtk_woe_ops);
 +	spin_lock_init(&eth->wifi_sta_lock);
 +	for (i = 0; i < ZX279133_WIFI_MAX_RLS_RINGS; i++)
 +		spin_lock_init(&eth->wifi_rx_rls_lock[i]);
@@ -2882,7 +3052,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +}
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
-@@ -0,0 +1,3170 @@
+@@ -0,0 +1,3181 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279132 / ZX279133 Hardware Wi-Fi Offload Engine (WOE) Backend
@@ -5871,6 +6041,17 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	if (!soc)
 +		return -EINVAL;
 +
++	{
++		struct device_node *nppt_np =
++			of_find_compatible_node(NULL, NULL, "zte,zx279133-nppt");
++		bool ext_desc_32b = nppt_np &&
++			of_property_read_bool(nppt_np, "zte,woe-ext-desc-32b");
++
++		of_node_put(nppt_np);
++		if (ext_desc_32b)
++			return -ENODEV;
++	}
++
 +	w = devm_kzalloc(dev, sizeof(*w), GFP_KERNEL);
 +	if (!w)
 +		return -ENOMEM;
@@ -6131,7 +6312,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	struct zx279133_l2br_slot l2br_slots[ZX279133_MAX_L2_PON_BRIDGES];
  	struct zx279133_l2br_diag l2br_diags[ZX279133_MAX_L2BR_DIAGS];
  	struct zx279133_l2br_obs_ent l2br_obs_cache[ZX279133_L2BR_OBS_CACHE_SZ];
-@@ -1212,6 +1219,39 @@
+@@ -1212,6 +1219,40 @@
  	bool xpcs_runtime_held;
  	bool tx_stopping;
  	bool ptp_agc_prepared;
@@ -6160,6 +6341,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	atomic64_t wifi_trap62_rx_packets;
 +	atomic64_t wifi_trap63_rx_packets;
 +	atomic64_t wifi_trap64_tx_packets;
++	const struct zte_woe_ops *woe_ops;
 +	struct zx279133_wifi_slot wifi_slots[ZX279133_WIFI_VPORT_COUNT];
 +	struct notifier_block wifi_netdev_nb;
 +	struct notifier_block wifi_switchdev_nb;
