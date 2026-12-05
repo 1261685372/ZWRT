@@ -645,6 +645,9 @@ config KERNEL_DEBUG_GPIO
 config KERNEL_COREDUMP
 	bool
 
+config KERNEL_DEV_COREDUMP
+	bool
+
 config KERNEL_ELF_CORE
 	bool "Enable process core dump support"
 	select KERNEL_COREDUMP

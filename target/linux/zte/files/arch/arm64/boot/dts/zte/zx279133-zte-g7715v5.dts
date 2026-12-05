@@ -166,6 +166,9 @@
 			compatible = "pci17cb,1109";
 			reg = <0x10000 0 0 0 0>;
 			firmware-name = "zte-g7715v5";
+			qcom,ath12k-dualmac-fallback;
+			qcom,ath12k-2ghz-cca-threshold = <(-30)>;
+			zte,woe-offload;
 		};
 	};
 };

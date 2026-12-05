@@ -1,0 +1,70 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Read-only extraction of QCN9224 BDF / per-device RF calibration from ZTE "wlan" JFFS2 MTD.
+
+[ -e "/lib/firmware/$FIRMWARE" ] && exit 0
+
+case "$FIRMWARE" in
+ath12k/QCN9274/hw2.0/*/cal-pci-*.bin|\
+ath12k/QCN9274/hw2.0/*/board.bin|\
+ath12k/QCN9274/hw2.0/*/regdb.bin)
+	;;
+*)
+	exit 0
+	;;
+esac
+
+. /lib/functions.sh
+. /lib/functions/caldata.sh
+
+mtd_idx="$(find_mtd_index wlan)"
+[ -n "$mtd_idx" ] || exit 0
+
+mnt="/tmp/zte-wlan-cal.$$"
+mkdir -p "$mnt" || exit 0
+if ! mount -t jffs2 -o ro "/dev/mtdblock${mtd_idx}" "$mnt" 2>/dev/null; then
+	rmdir "$mnt" 2>/dev/null
+	exit 0
+fi
+
+src=""
+base="${FIRMWARE##*/}"
+case "$base" in
+cal-pci-*.bin)
+	for cand in \
+		"$mnt/$base" \
+		"$mnt/caldata.bin" \
+		"$mnt/qcn9224/caldata.bin" \
+		"$mnt/ath12k/$base" \
+		"$mnt/wlan/caldata.bin"; do
+		[ -s "$cand" ] && { src="$cand"; break; }
+	done
+	;;
+board.bin)
+	for cand in \
+		"$mnt/board.bin" \
+		"$mnt/bdwlan.bin" \
+		"$mnt/bdwlan.b255" \
+		"$mnt/qcn9224/bdwlan.bin" \
+		"$mnt/qcn9224/board.bin"; do
+		[ -s "$cand" ] && { src="$cand"; break; }
+	done
+	;;
+regdb.bin)
+	for cand in \
+		"$mnt/regdb.bin" \
+		"$mnt/qcn9224/regdb.bin"; do
+		[ -s "$cand" ] && { src="$cand"; break; }
+	done
+	;;
+esac
+
+if [ -n "$src" ]; then
+	dst="/lib/firmware/$FIRMWARE"
+	mkdir -p "${dst%/*}"
+	cp -f "$src" "$dst" && chmod 0644 "$dst"
+fi
+
+umount "$mnt" 2>/dev/null
+rmdir "$mnt" 2>/dev/null
+exit 0
