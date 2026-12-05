@@ -3,7 +3,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/mfd/zte,zx279201.yaml
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,34 @@
 +# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 +%YAML 1.2
 +---
@@ -23,18 +23,14 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +    const: zte,zx279201
 +  reg:
 +    maxItems: 1
-+
-+  phy-handle:
-+    $ref: /schemas/types.yaml#/definitions/phandle
-+
-+  zte,miniolt-enable:
-+    type: boolean
-+    description: Enable companion mini-OLT GPON SerDes and SPI ioctl ABI.
 +  spi-max-frequency:
 +    maximum: 500000
 +  phy-handle:
 +    $ref: /schemas/types.yaml#/definitions/phandle
 +    description: External copper PHY connected to the companion RJ45 MAC.
++  zte,miniolt-enable:
++    type: boolean
++    description: Enable companion mini-OLT GPON SerDes and SPI ioctl ABI.
 +
 +required:
 +  - compatible

@@ -2,12 +2,26 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Read-only extraction of QCN9224 BDF / per-device RF calibration from ZTE "wlan" JFFS2 MTD.
 
+[ -n "$FIRMWARE" ] || exit 0
 [ -e "/lib/firmware/$FIRMWARE" ] && exit 0
 
+base="${FIRMWARE##*/}"
 case "$FIRMWARE" in
+ath12k/QCN9274/hw2.0/cal-pci-*.bin|\
+ath12k/QCN9274/hw2.0/caldata.bin|\
+ath12k/QCN9274/hw2.0/board.bin|\
+ath12k/QCN9274/hw2.0/regdb.bin|\
 ath12k/QCN9274/hw2.0/*/cal-pci-*.bin|\
+ath12k/QCN9274/hw2.0/*/caldata.bin|\
 ath12k/QCN9274/hw2.0/*/board.bin|\
 ath12k/QCN9274/hw2.0/*/regdb.bin)
+	;;
+ath12k/QCN9274/hw2.0/*/*)
+	if [ -s "/lib/firmware/ath12k/QCN9274/hw2.0/$base" ]; then
+		dst="/lib/firmware/$FIRMWARE"
+		mkdir -p "${dst%/*}" && ln -sf "/lib/firmware/ath12k/QCN9274/hw2.0/$base" "$dst"
+	fi
+	exit 0
 	;;
 *)
 	exit 0
@@ -15,26 +29,26 @@ ath12k/QCN9274/hw2.0/*/regdb.bin)
 esac
 
 . /lib/functions.sh
-. /lib/functions/caldata.sh
 
 mtd_idx="$(find_mtd_index wlan)"
 [ -n "$mtd_idx" ] || exit 0
 
 mnt="/tmp/zte-wlan-cal.$$"
 mkdir -p "$mnt" || exit 0
-if ! mount -t jffs2 -o ro "/dev/mtdblock${mtd_idx}" "$mnt" 2>/dev/null; then
+if ! mount -t jffs2 -o ro "mtd:wlan" "$mnt" 2>/dev/null && \
+   ! mount -t jffs2 -o ro "/dev/mtdblock${mtd_idx}" "$mnt" 2>/dev/null; then
 	rmdir "$mnt" 2>/dev/null
 	exit 0
 fi
 
 src=""
-base="${FIRMWARE##*/}"
 case "$base" in
-cal-pci-*.bin)
+cal-pci-*.bin|caldata.bin)
 	for cand in \
 		"$mnt/$base" \
 		"$mnt/caldata.bin" \
 		"$mnt/qcn9224/caldata.bin" \
+		"$mnt/qcn9224/$base" \
 		"$mnt/ath12k/$base" \
 		"$mnt/wlan/caldata.bin"; do
 		[ -s "$cand" ] && { src="$cand"; break; }
@@ -45,15 +59,20 @@ board.bin)
 		"$mnt/board.bin" \
 		"$mnt/bdwlan.bin" \
 		"$mnt/bdwlan.b255" \
+		"$mnt/bdwlan.b0ff" \
+		"$mnt/qcn9224/board.bin" \
 		"$mnt/qcn9224/bdwlan.bin" \
-		"$mnt/qcn9224/board.bin"; do
+		"$mnt/qcn9224/bdwlan.b255" \
+		"$mnt/wlan/board.bin" \
+		"$mnt/wlan/bdwlan.bin"; do
 		[ -s "$cand" ] && { src="$cand"; break; }
 	done
 	;;
 regdb.bin)
 	for cand in \
 		"$mnt/regdb.bin" \
-		"$mnt/qcn9224/regdb.bin"; do
+		"$mnt/qcn9224/regdb.bin" \
+		"$mnt/wlan/regdb.bin"; do
 		[ -s "$cand" ] && { src="$cand"; break; }
 	done
 	;;

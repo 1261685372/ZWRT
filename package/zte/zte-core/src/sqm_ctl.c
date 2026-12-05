@@ -4532,7 +4532,8 @@ static bool sqm_is_direct_eth_port(const char *ifname)
 	ssize_t n;
 
 	if (!ifname || !*ifname || strlen(ifname) >= 16U ||
-	    ifname[0] == '.' || strchr(ifname, '.') != NULL)
+	    ifname[0] == '.' || strchr(ifname, '.') != NULL ||
+	    strcmp(ifname, "mini-olt") == 0)
 		return false;
 	snprintf(pbuf, sizeof(pbuf), "/sys/class/net/%.15s/device/driver", ifname);
 	n = readlink(zc_rel_path(pbuf, rel, sizeof(rel)), lbuf, sizeof(lbuf) - 1);

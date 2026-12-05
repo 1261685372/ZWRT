@@ -12,7 +12,7 @@
 | **内存引导测试包**（FIT `#config-1`） | `immortalwrt-zte-zx279133-zte_g7715v5-initramfs.itb` |
 | **正式持久化包** | *(首阶段暂不生成，全闪存分区只读保护)* |
 
-默认自动选装：`kmod-zte-zx279201`（`SSP0` SPI 伴随桥驱动）、`kmod-ath12k` + `ath12k-firmware-qcn9274` + `wpad-openssl`（Wi-Fi 7 驱动与固件），开机由 `/etc/hotplug.d/firmware/11-ath12k-caldata` 只读挂载原厂 `wlan` JFFS2 分区自动提取 `caldata.bin`；下行 FTTR 从光口实验工具 `zte-miniolt` 可在 `make menuconfig` → `Utilities` 按需选装。
+默认自动选装：`kmod-zte-zx279201`（`SSP0` SPI 伴随桥驱动）、`kmod-ath12k` + `ath12k-firmware-qcn9274` + `wpad-openssl`（Wi-Fi 7 驱动与固件），开机由 `/etc/hotplug.d/firmware/11-ath12k-caldata` 只读挂载原厂 `wlan` JFFS2 分区自动提取 `board.bin` / `caldata.bin` / `regdb.bin`，并由 DT 门控热插拔脚本自动派生双频独立本地管理 MAC 与 5 GHz `EHT160` 频宽；下行 FTTR 从光口实验工具 `zte-miniolt` 可在 `make menuconfig` → `Network` 按需选装。
 
 ## 二、串口参数与 `512 MiB` 内存防撞硬约束
 

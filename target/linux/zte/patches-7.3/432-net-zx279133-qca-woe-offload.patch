@@ -396,7 +396,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +#endif /* _ZX279133_WOE_SER_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
-@@ -0,0 +1,2731 @@
+@@ -0,0 +1,2757 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 QCN9224 Stock Direct WOE backend (REO8 + TCL3/WBM4).
@@ -719,6 +719,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +static void zx279133_qca_sync_active_locked(struct zte_nppt_woe *lease)
 +{
 +	struct zx279133_eth *eth = lease->provider->eth;
++	bool prev = READ_ONCE(eth->wifi_woe_hw_active);
 +	bool active = lease->rx_started && lease->tx_started &&
 +		      !lease->rx_stop_fault && !READ_ONCE(lease->tx_pool_fault);
 +
@@ -726,8 +727,12 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	WRITE_ONCE(eth->wifi_woe_hw_active, active);
 +	if (eth->hardware_prepared)
 +		(void)zx279133_np_l2br_runtime_sync(eth);
-+	if (eth->flow_offload)
-+		zx279133_nppt_queue_l2_fdb_sync(eth->flow_offload);
++	if (eth->flow_offload) {
++		if (prev != active)
++			zx279133_nppt_queue_topology_sync(eth->flow_offload);
++		else
++			zx279133_nppt_queue_l2_fdb_sync(eth->flow_offload);
++	}
 +}
 +
 +static void zx279133_woe_rx_mask(void __iomem *base, u32 reg,
@@ -2000,6 +2005,13 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	};
 +	spin_unlock_bh(&lease->provider->ap_lock);
 +
++	if (unlikely(READ_ONCE(eth->l2br_active_count) > 0)) {
++		struct net_device *ap_dev =
++			rcu_dereference(lease->aps[ap_group - 1].dev);
++
++		if (ap_dev)
++			zx279133_nppt_l2br_observe_skb(eth, ap_dev, skb);
++	}
 +	skb->zte_wifi_punted = 1;
 +	zx279133_wifi_note_punt(eth, port);
 +	accepted = lease->rx_receive(lease->rx_private, skb, napi, &info);
@@ -2418,6 +2430,15 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +			zx279133_qca_sync_active_locked(lease);
 +	}
 +	mutex_unlock(&eth->datapath_lock);
++	if (!ret) {
++		if (peer->bssid) {
++			if (eth->flow_offload)
++				zx279133_nppt_queue_topology_sync(
++					eth->flow_offload);
++		} else {
++			zx279133_flow_offload_resync(eth);
++		}
++	}
 +	return ret;
 +}
 +
@@ -2425,16 +2446,21 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +{
 +	struct zx279133_woe_provider *provider = lease->provider;
 +	struct zx279133_eth *eth = provider->eth;
++	bool was_ap;
 +	int ret;
 +
 +	if (group >= ARRAY_SIZE(provider->tids))
 +		return -EINVAL;
 +	mutex_lock(&eth->datapath_lock);
++	was_ap = provider->stations[group].peer.bssid &&
++		 provider->stations[group].ap_ready;
 +	ret = zx279133_woe_group_restore(provider, group);
 +	if (!ret && lease->tx_enabled && !lease->tx_started)
 +		ret = zx279133_woe_tx_start_locked(lease);
 +	zx279133_qca_sync_active_locked(lease);
 +	mutex_unlock(&eth->datapath_lock);
++	if (!ret && was_ap && eth->flow_offload)
++		zx279133_nppt_queue_topology_sync(eth->flow_offload);
 +	return ret;
 +}
 +
@@ -3216,7 +3242,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		return ret;
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -1145,7 +1145,8 @@
+@@ -1147,7 +1147,8 @@
  			xsk_buff_set_size(xdp, len);
  			xsk_buff_dma_sync_for_cpu(xdp);
  			data = xdp->data;
@@ -3226,7 +3252,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  				xdp_prog = rcu_dereference_bh(eth->xdp_prog);
  			if (xdp_prog) {
  				xdp_ran = true;
-@@ -1231,7 +1232,8 @@
+@@ -1233,7 +1234,8 @@
  		zx279133_idm_rx_prefetch_payload(page);
  		data = page_address(page) + ZX279133_IDM_RX_PAYLOAD_OFFSET;
  
@@ -3236,7 +3262,15 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  			struct bpf_prog *xdp_prog =
  				rcu_dereference_bh(eth->xdp_prog);
  
-@@ -1305,13 +1307,18 @@
+@@ -1301,19 +1303,25 @@
+ 			bool wifi_rx_active =
+ 				static_branch_unlikely(&zte_wifi_offload_needed_key) ||
+ 				READ_ONCE(eth->wifi_woe_hw_active) ||
+-				READ_ONCE(eth->wifi_woe_ppu_armed);
++				READ_ONCE(eth->wifi_woe_ppu_armed) ||
++				rcu_access_pointer(eth->woe_rx_client) != NULL;
+ 			bool skip_tun_wifi = false;
+ 
  			if (unlikely(wifi_rx_active) && !xdp_ran && tun_ctx) {
  				u32 m3_wifi = le32_to_cpu(READ_ONCE(desc->metadata[3]));
  				u8 trap_wifi = le32_to_cpu(READ_ONCE(desc->metadata[0])) & 0xffU;
@@ -3256,7 +3290,17 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  					skip_tun_wifi = true;
  			}
  
-@@ -1405,6 +1412,17 @@
+@@ -1361,7 +1369,8 @@
+ 			u8 source_port = (word1 >> 16) & 0x3f;
+ 			bool woe_active = unlikely(
+ 				READ_ONCE(eth->wifi_woe_hw_active) ||
+-				READ_ONCE(eth->wifi_woe_ppu_armed));
++				READ_ONCE(eth->wifi_woe_ppu_armed) ||
++				rcu_access_pointer(eth->woe_rx_client) != NULL);
+ 
+ 			if (static_branch_unlikely(&zte_wifi_offload_needed_key) ||
+ 			    woe_active) {
+@@ -1407,6 +1416,17 @@
  				 * word1 BIT(29)). Strictly gated on woe_active
  				 * so non-Wi-Fi boards can never drop frames.
  				 */
@@ -3274,7 +3318,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  				if (woe_active &&
  				    (reorder_flag ||
  				     trap_type == ZX279133_PPU_TRAP_WIFI_RX_ERR ||
-@@ -1437,8 +1455,19 @@
+@@ -1439,8 +1459,19 @@
  
  			bool zx201_sw_stripped = false;
  
@@ -3294,7 +3338,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  				rx_ndev = zx279133_wifi_vport_ndev_rcu(
  					eth, source_port);
  				if (!rx_ndev || !netif_running(rx_ndev)) {
-@@ -1852,7 +1881,8 @@
+@@ -1855,7 +1886,8 @@
  	spin_lock_bh(&eth->tx_lock);
  	zx279133_idm_tx_reclaim_locked(eth);
  	spin_unlock_bh(&eth->tx_lock);
