@@ -339,12 +339,32 @@ migrate_legacy_pon_mac() {
 	[ "$changed" -eq 1 ]
 }
 
+normalize_pon_mode_name() {
+	case "$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')" in
+		0|epon|epon-1g|1gepon) printf 'epon' ;;
+		1|10gepon|10gepon_asym|10gepon-asym|xepon) printf '10gepon_asym' ;;
+		4|10gepon_sym|10gepon-sym) printf '10gepon_sym' ;;
+		6|gpon) printf 'gpon' ;;
+		8|xgspon|xgs-pon) printf 'xgspon' ;;
+		7|xgpon|xg-pon|*) printf 'xgpon' ;;
+	esac
+}
+
+driver_current_pon_mode() {
+	local raw=""
+	[ -x /usr/sbin/zte-ponctl ] || return 0
+	raw="$(/usr/sbin/zte-ponctl status --json 2>/dev/null | sed -n 's/.*"driver":{[^}]*"mode":"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+	[ -n "$raw" ] && normalize_pon_mode_name "$raw"
+}
+
 apply_pon() {
 	local action="$1" force_reinit="$2" enabled auto_cal pon_dev=""
 	local old_mac="" new_mac="" net_migrated=0
+	local want_mode="" drv_mode="" mode_switch=0
 
 	has_pon_hardware || return 0
 	acquire_mgr_lock
+	sync 2>/dev/null || true
 
 	# Warm up factory cache without mutating blank UCI fields in /etc/config/pon
 	if [ ! -s "$FACTORY_CACHE" ] && [ -x /usr/sbin/zte-ponctl ]; then
@@ -373,7 +393,14 @@ apply_pon() {
 	if [ -n "$pon_dev" ] && [ -r "/sys/class/net/$pon_dev/address" ]; then
 		old_mac="$(cat "/sys/class/net/$pon_dev/address" 2>/dev/null || true)"
 	fi
-	[ -n "$pon_dev" ] && ip link set dev "$pon_dev" up 2>/dev/null || true
+
+	want_mode="$(normalize_pon_mode_name "$(uci -q get pon.main.mode || echo xgpon)")"
+	drv_mode="$(driver_current_pon_mode || true)"
+	if [ "$force_reinit" = "1" ] || { [ -n "$drv_mode" ] && [ "$drv_mode" != "$want_mode" ]; }; then
+		mode_switch=1
+		[ -x /etc/init.d/zte-pond ] && /etc/init.d/zte-pond stop 2>/dev/null || true
+		[ -n "$pon_dev" ] && ip link set dev "$pon_dev" down 2>/dev/null || true
+	fi
 
 	if [ "$auto_cal" = "1" ] && [ -x /usr/sbin/zte-pon-calibrate ]; then
 		if [ ! -s "$CALIB_STATE" ]; then
@@ -399,6 +426,8 @@ apply_pon() {
 		/usr/sbin/zte-ponctl apply
 	fi
 
+	[ -n "$pon_dev" ] && ip link set dev "$pon_dev" up 2>/dev/null || true
+
 	if [ -n "$pon_dev" ] && [ -r "/sys/class/net/$pon_dev/address" ]; then
 		new_mac="$(cat "/sys/class/net/$pon_dev/address" 2>/dev/null || true)"
 	fi
@@ -408,7 +437,7 @@ apply_pon() {
 	fi
 
 	if [ -x /etc/init.d/zte-pond ]; then
-		if pgrep -f '/usr/sbin/zte-pond' >/dev/null 2>&1; then
+		if [ "$mode_switch" = "0" ] && pgrep -f '/usr/sbin/zte-pond' >/dev/null 2>&1; then
 			/etc/init.d/zte-pond reload >/dev/null 2>&1 || true
 		else
 			/etc/init.d/zte-pond start >/dev/null 2>&1 || true

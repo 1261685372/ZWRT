@@ -213,14 +213,14 @@ start_service() {
 			ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
 		fi
 	else
-		if [ -d "/sys/class/net/$pon_dev" ]; then
-			ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
-		fi
-
 		ensure_bosa_calibration
 
 		if [ -x /usr/sbin/zte-ponctl ]; then
 			/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
+		fi
+
+		if [ -d "/sys/class/net/$pon_dev" ]; then
+			ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
 		fi
 	fi
 
@@ -258,6 +258,7 @@ reload_service() {
 		[ -d "/sys/class/net/$pon_dev" ] && ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
 	elif [ -x /usr/sbin/zte-ponctl ]; then
 		/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
+		[ -d "/sys/class/net/$pon_dev" ] && ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
 	fi
 	if pgrep -f '/usr/sbin/zte-pond' >/dev/null 2>&1; then
 		procd_send_signal zte-pond '*' HUP 2>/dev/null || restart
