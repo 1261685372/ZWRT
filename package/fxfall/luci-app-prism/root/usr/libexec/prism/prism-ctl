@@ -1254,21 +1254,33 @@ write_fw4_include_files() {
 	local tmp_out="${RUNTIME_DIR}/fw4-output.nft.tmp.$$"
 	{
 		printf 'iifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
-		[ "$eff_mode" = "hybrid" ] && printf 'meta mark %s accept comment "prism_tun_accept"\n' "$TPROXY_FWMARK_HEX"
-	} > "$tmp_in" && mv -f "$tmp_in" "${RUNTIME_DIR}/fw4-input.nft"
+		if [ "$eff_mode" = "hybrid" ]; then
+			printf 'meta mark %s accept comment "prism_tun_accept"\n' "$TPROXY_FWMARK_HEX"
+		fi
+	} > "$tmp_in" && mv -f "$tmp_in" "${RUNTIME_DIR}/fw4-input.nft" || {
+		rm -f "$tmp_in"
+		return 1
+	}
 	{
 		printf 'iifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
 		printf 'oifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
 		printf 'iifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
 		printf 'oifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
-	} > "$tmp_fwd" && mv -f "$tmp_fwd" "${RUNTIME_DIR}/fw4-forward.nft"
+	} > "$tmp_fwd" && mv -f "$tmp_fwd" "${RUNTIME_DIR}/fw4-forward.nft" || {
+		rm -f "$tmp_fwd"
+		return 1
+	}
 	printf 'oifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV" > "$tmp_out" && \
-		mv -f "$tmp_out" "${RUNTIME_DIR}/fw4-output.nft"
+		mv -f "$tmp_out" "${RUNTIME_DIR}/fw4-output.nft" || {
+		rm -f "$tmp_out"
+		return 1
+	}
 	return 0
 }
 
 remove_fw4_include_files() {
-	rm -f "${RUNTIME_DIR}/fw4-input.nft" "${RUNTIME_DIR}/fw4-forward.nft" "${RUNTIME_DIR}/fw4-output.nft"
+	rm -f "${RUNTIME_DIR}/fw4-input.nft" "${RUNTIME_DIR}/fw4-forward.nft" "${RUNTIME_DIR}/fw4-output.nft" \
+		"${RUNTIME_DIR}"/fw4-*.nft.tmp.*
 	return 0
 }
 

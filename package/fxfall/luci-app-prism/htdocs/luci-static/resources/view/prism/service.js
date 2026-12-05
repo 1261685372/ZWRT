@@ -83,7 +83,7 @@ return view.extend({
 				: api.badge('notice', _('TUN 内核栈 (') + (st.tun_device || 'prism0') + ')');
 
 			var npuBadge = (npu.enabled === '1')
-				? api.badge('success', _('NPU 直通已就绪 (命中 ') + (npu.rx_route_hits || '0') + ')')
+				? api.badge('success', _('NPU 直通已就绪 (直灌 ') + (npu.rx_xmit_packets || '0') + _(' 包)'))
 				: api.badge('neutral', _('软件标准转发'));
 
 			var secBadge = sec.available
