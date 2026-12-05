@@ -353,7 +353,7 @@ static bool sockaddr_equal(const struct sockaddr_storage *a, const struct sockad
 
 static void handle_udp_listener(int epfd, relay_listener_t *ln)
 {
-	uint8_t pkt[65536];
+	uint8_t pkt[16384];
 	for (int loop = 0; loop < 32; loop++) {
 		struct sockaddr_storage peer;
 		socklen_t plen = sizeof(peer);
@@ -487,7 +487,7 @@ bool lumen_relay_handle_event(int epfd, lumen_ev_tag_t *tag, uint32_t events)
 			udp_sess_close(epfd, s);
 			return true;
 		}
-		uint8_t pkt[65536];
+		uint8_t pkt[16384];
 		for (int loop = 0; loop < 32; loop++) {
 			ssize_t n = recv(s->t_fd, pkt, sizeof(pkt), 0);
 			if (n <= 0)

@@ -27,9 +27,14 @@ function renderOverviewSection(st, refreshFn) {
 	else
 		runBadge = api.makeBadge('warn', _('待重载'));
 
-	var rssText = st.running
-		? ((st.rss_kb || 0) + ' KiB RSS / ' + (st.rss_anon_kb || 0) + ' KiB Heap')
-		: '0 KiB';
+	var privKb = Number(st.rss_anon_kb || 0) || Number(st.rss_kb || 0);
+	var totalKb = Number(st.rss_kb || 0);
+	var sharedKb = Math.max(0, totalKb - privKb);
+	var rssNode = st.running
+		? E('div', {
+			'title': _('RssAnon 为 lumend 实际独占物理内存；共享库为系统 OpenSSL / libc 只读共享页，多进程共用不重复占用 RAM')
+		}, _('独占内存：') + privKb + _(' KiB（共享库 ') + sharedKb + _(' KiB）'))
+		: E('div', {}, _('独占内存：0 KiB'));
 
 	var runServiceAction = function(act, modalTitle) {
 		ui.showModal(modalTitle, [ E('p', { 'class': 'spinning' }, _('正在执行服务控制操作...')) ]);
@@ -56,7 +61,7 @@ function renderOverviewSection(st, refreshFn) {
 					api.makeBadge(st.nft_active ? 'ok' : 'muted', st.nft_active ? _('nftables 已挂载') : _('无数据面规则'))
 				]),
 				E('div', { 'style': rowStyle }, [
-					E('div', {}, _('常驻内存：') + rssText),
+					rssNode,
 					E('div', {}, _('并发连接：') + activeConns + _('（反代 ') + (stats.proxy_active || 0) +
 						' / TCP ' + (stats.relay_tcp_active || 0) + ' / UDP ' + (stats.relay_udp_active || 0) + '）'),
 					E('div', {}, _('累计流量：') + api.formatBytes(totalBytes) + _(' · ACL 拦截：') + (stats.acl_drops || 0))
@@ -109,6 +114,8 @@ function renderOverviewSection(st, refreshFn) {
 return view.extend({
 	load: function() {
 		return uci.load('lumen').then(function() {
+			if (!uci.get('lumen', 'config'))
+				uci.add('lumen', 'main', 'config');
 			return api.status().catch(function() { return {}; });
 		});
 	},
@@ -164,9 +171,7 @@ return view.extend({
 		o.datatype = 'range(1,59)';
 		o.default = '5';
 
-		o = sg.taboption('general', form.Value, 'acme_renew_days', _('证书到期前自动续签天数'));
-		o.datatype = 'range(7,60)';
-		o.default = '30';
+		api.addAcmeRenewalOptions(sg, form, 'general');
 
 		o = sg.taboption('general', form.Value, 'acme_email', _('默认 ACME 邮箱 (可选)'));
 		o.optional = true;
@@ -264,6 +269,7 @@ return view.extend({
 		};
 
 		return m.render().then(function(formEl) {
+			api.bindAcmeRenewalLinkage(formEl, 'config');
 			api.logs(150).then(function(r) {
 				if (logPreEl) logPreEl.textContent = (r && r.logs) || _('暂无日志');
 			}).catch(function() {});

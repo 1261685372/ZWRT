@@ -1,6 +1,8 @@
 config main 'config'
 	option enabled '1'
 	option ddns_interval '5'
+	option acme_auto_renew '1'
+	option acme_renew_cycle '60'
 	option acme_renew_days '30'
 	option acme_email ''
 	option tcp_idle '300'

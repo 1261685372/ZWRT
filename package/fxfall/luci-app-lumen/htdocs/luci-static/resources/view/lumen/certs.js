@@ -74,6 +74,8 @@ function allocCertSectionId() {
 return view.extend({
 	load: function() {
 		return uci.load('lumen').then(function() {
+			if (!uci.get('lumen', 'config'))
+				uci.add('lumen', 'main', 'config');
 			return api.status().catch(function() { return {}; });
 		});
 	},
@@ -106,13 +108,16 @@ return view.extend({
 					'class': 'btn cbi-button cbi-button-action',
 					'click': function() {
 						ui.showModal(_('证书续签巡检'), [
-							E('p', { 'class': 'spinning' }, _('正在检查全部 ACME 证书剩余有效期...'))
+							E('p', { 'class': 'spinning' }, _('正在按续签周期策略检查 ACME 证书有效期...'))
 						]);
 						api.action('acme_renew_all', '').then(function(r) {
 							ui.hideModal();
+							var checked = (r && r.checked) || 0;
+							var renewed = (r && r.renewed) || 0;
+							var skipped = (r && r.skipped != null) ? r.skipped : Math.max(0, checked - renewed);
 							ui.addTimeLimitedNotification(null,
-								E('p', _('已巡检 ') + ((r && r.checked) || 0) + _(' 张证书。')),
-								3000, (r && r.ok === false) ? 'warning' : 'info');
+								E('p', _('已检查 ') + checked + _(' 张证书：续签 ') + renewed + _(' 张，未到续签期跳过 ') + skipped + _(' 张。')),
+								3500, (r && r.ok === false) ? 'warning' : 'info');
 							return refreshLiveState();
 						}).catch(function(err) {
 							ui.hideModal();
@@ -129,8 +134,21 @@ return view.extend({
 			var badge;
 			if (info && info.ok && info.days_left != null) {
 				var dl = Number(info.days_left);
+				var de = (info.days_elapsed != null) ? Number(info.days_elapsed) : null;
+				var autoOn = (uci.get('lumen', 'config', 'acme_auto_renew') !== '0');
+				var rdays = parseInt(uci.get('lumen', 'config', 'acme_renew_days') || '30', 10) || 30;
+				var cyc = parseInt(uci.get('lumen', 'config', 'acme_renew_cycle') || String(90 - rdays), 10) || (90 - rdays);
+				var tipParts = [];
+				if (de != null)
+					tipParts.push(_('已签发 ') + de + _(' 天'));
+				if (mode === 'acme') {
+					tipParts.push(autoOn
+						? (_('满 ') + cyc + _(' 天（到期前 ') + rdays + _(' 天）自动续签'))
+						: _('自动续签已关闭'));
+				}
 				badge = api.makeBadge(dl > 14 ? 'ok' : (dl > 0 ? 'warn' : 'bad'),
-					dl > 0 ? (_('有效 · 剩 ') + dl + _(' 天')) : _('已过期'));
+					dl > 0 ? (_('有效 · 剩 ') + dl + _(' 天')) : _('已过期'),
+					tipParts.length ? { 'title': tipParts.join(' · ') } : {});
 			} else if (info && info.last_error) {
 				badge = api.makeBadge('bad', info.last_error);
 			} else {
@@ -168,7 +186,7 @@ return view.extend({
 		poll.add(refreshLiveState, 10);
 
 		m = new form.Map('lumen', _('SSL 证书'),
-			_('支持 ACME v2 DNS-01 泛域名自动签发、每日自动续签与手动 PEM 证书管理，反向代理自动按 SNI 域名匹配。'));
+			_('支持 ACME v2 DNS-01 泛域名自动签发、按周期自动续签与手动 PEM 证书管理，反向代理自动按 SNI 域名匹配。'));
 
 		var s = m.section(form.GridSection, 'cert', _('证书列表'));
 		s.addremove = true;
@@ -315,7 +333,13 @@ return view.extend({
 		o.modalonly = false;
 		o.textvalue = renderCertLiveCell;
 
+		var sr = m.section(form.NamedSection, 'config', 'main', _('自动续签策略'));
+		sr.addremove = false;
+		sr.anonymous = true;
+		api.addAcmeRenewalOptions(sr, form, null);
+
 		return m.render().then(function(formEl) {
+			api.bindAcmeRenewalLinkage(formEl, 'config');
 			return E('div', {}, [ topHost, formEl ]);
 		});
 	}

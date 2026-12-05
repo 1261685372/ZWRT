@@ -431,6 +431,33 @@ static const char *dash_empty(const char *s)
 	return s;
 }
 
+static void free_config_contents(lumen_config_t *cfg)
+{
+	if (!cfg)
+		return;
+	free(cfg->relays);
+	cfg->relays = NULL;
+	cfg->relay_count = 0;
+	free(cfg->certs);
+	cfg->certs = NULL;
+	cfg->cert_count = 0;
+	free(cfg->proxies);
+	cfg->proxies = NULL;
+	cfg->proxy_count = 0;
+}
+
+static void sync_runtime_meta(lumen_runtime_meta_t *rt, const lumen_config_t *cfg)
+{
+	memset(rt, 0, sizeof(*rt));
+	snprintf(rt->log_file, sizeof(rt->log_file), "%s", cfg->log_file);
+	snprintf(rt->stats_file, sizeof(rt->stats_file), "%s", cfg->stats_file);
+	rt->tcp_idle_sec = cfg->tcp_idle_sec;
+	rt->udp_idle_sec = cfg->udp_idle_sec;
+	rt->relay_count = cfg->relay_count;
+	rt->cert_count = cfg->cert_count;
+	rt->proxy_count = cfg->proxy_count;
+}
+
 static bool load_config_file(const char *path, lumen_config_t *cfg)
 {
 	memset(cfg, 0, sizeof(*cfg));
@@ -465,7 +492,15 @@ static bool load_config_file(const char *path, lumen_config_t *cfg)
 			if (ti >= 15) cfg->tcp_idle_sec = ti;
 			if (ui >= 15) cfg->udp_idle_sec = ui;
 		} else if (strcmp(cols[0], "cert") == 0 && nc >= 4 && cfg->cert_count < LUMEN_MAX_CERTS) {
+			lumen_cert_entry_t *narr = realloc(cfg->certs, (size_t)(cfg->cert_count + 1) * sizeof(*narr));
+			if (!narr) {
+				free_config_contents(cfg);
+				fclose(fp);
+				return false;
+			}
+			cfg->certs = narr;
 			lumen_cert_entry_t *ce = &cfg->certs[cfg->cert_count++];
+			memset(ce, 0, sizeof(*ce));
 			snprintf(ce->id, sizeof(ce->id), "%s", cols[1]);
 			snprintf(ce->cert_path, sizeof(ce->cert_path), "%s", cols[2]);
 			snprintf(ce->key_path, sizeof(ce->key_path), "%s", cols[3]);
@@ -474,7 +509,15 @@ static bool load_config_file(const char *path, lumen_config_t *cfg)
 			int tport = atoi(cols[6]);
 			if (lport <= 0 || lport > 65535 || tport <= 0 || tport > 65535)
 				continue;
+			lumen_relay_cfg_t *narr = realloc(cfg->relays, (size_t)(cfg->relay_count + 1) * sizeof(*narr));
+			if (!narr) {
+				free_config_contents(cfg);
+				fclose(fp);
+				return false;
+			}
+			cfg->relays = narr;
 			lumen_relay_cfg_t *rc = &cfg->relays[cfg->relay_count++];
+			memset(rc, 0, sizeof(*rc));
 			snprintf(rc->name, sizeof(rc->name), "%s", cols[1]);
 			rc->listen_family = parse_family(cols[2]);
 			rc->listen_port = (uint16_t)lport;
@@ -487,7 +530,15 @@ static bool load_config_file(const char *path, lumen_config_t *cfg)
 			int lport = atoi(cols[3]);
 			if (lport <= 0 || lport > 65535)
 				continue;
+			lumen_proxy_rule_t *narr = realloc(cfg->proxies, (size_t)(cfg->proxy_count + 1) * sizeof(*narr));
+			if (!narr) {
+				free_config_contents(cfg);
+				fclose(fp);
+				return false;
+			}
+			cfg->proxies = narr;
 			lumen_proxy_rule_t *pr = &cfg->proxies[cfg->proxy_count++];
+			memset(pr, 0, sizeof(*pr));
 			snprintf(pr->name, sizeof(pr->name), "%s", cols[1]);
 			pr->listen_family = parse_family(cols[2]);
 			pr->listen_port = (uint16_t)lport;
@@ -537,12 +588,12 @@ static void read_proc_mem_kb(long *rss_kb, long *anon_kb)
 	fclose(fp);
 }
 
-static void write_stats_snapshot(const char *stats_path, const lumen_config_t *cfg)
+static void write_stats_snapshot(const lumen_runtime_meta_t *rt)
 {
-	if (!stats_path || !stats_path[0])
+	if (!rt || !rt->stats_file[0])
 		return;
 	char tmp[280];
-	snprintf(tmp, sizeof(tmp), "%s.tmp", stats_path);
+	snprintf(tmp, sizeof(tmp), "%s.tmp", rt->stats_file);
 
 	long rss_kb = 0, anon_kb = 0;
 	read_proc_mem_kb(&rss_kb, &anon_kb);
@@ -554,9 +605,9 @@ static void write_stats_snapshot(const char *stats_path, const lumen_config_t *c
 	json_object_object_add(root, "uptime_sec", json_object_new_int64((int64_t)(now - g_metrics.start_time)));
 	json_object_object_add(root, "rss_kb", json_object_new_int64(rss_kb));
 	json_object_object_add(root, "rss_anon_kb", json_object_new_int64(anon_kb));
-	json_object_object_add(root, "relay_rules", json_object_new_int(cfg->relay_count));
-	json_object_object_add(root, "proxy_rules", json_object_new_int(cfg->proxy_count));
-	json_object_object_add(root, "certs_loaded", json_object_new_int(cfg->cert_count));
+	json_object_object_add(root, "relay_rules", json_object_new_int(rt->relay_count));
+	json_object_object_add(root, "proxy_rules", json_object_new_int(rt->proxy_count));
+	json_object_object_add(root, "certs_loaded", json_object_new_int(rt->cert_count));
 	json_object_object_add(root, "relay_tcp_active", json_object_new_int64((int64_t)g_metrics.relay_tcp_active));
 	json_object_object_add(root, "relay_udp_active", json_object_new_int64((int64_t)g_metrics.relay_udp_active));
 	json_object_object_add(root, "relay_tcp_total", json_object_new_int64((int64_t)g_metrics.relay_tcp_total));
@@ -583,7 +634,7 @@ static void write_stats_snapshot(const char *stats_path, const lumen_config_t *c
 
 	if (json_object_to_file_ext(tmp, root, JSON_C_TO_STRING_PRETTY) == 0) {
 		chmod(tmp, 0644);
-		rename(tmp, stats_path);
+		rename(tmp, rt->stats_file);
 	} else {
 		unlink(tmp);
 	}
@@ -637,19 +688,20 @@ int main(int argc, char **argv)
 	memset(&g_metrics, 0, sizeof(g_metrics));
 	g_metrics.start_time = time(NULL);
 
-	lumen_config_t *cfg = calloc(1, sizeof(*cfg));
-	if (!cfg) return 1;
-	if (!load_config_file(conf_path, cfg)) {
+	lumen_runtime_meta_t rt;
+	lumen_config_t init_cfg;
+	if (!load_config_file(conf_path, &init_cfg)) {
 		lumen_log("ERR", "cannot load config %s", conf_path);
-		free(cfg);
+		free_config_contents(&init_cfg);
 		return 1;
 	}
-	snprintf(g_log_path, sizeof(g_log_path), "%s", cfg->log_file);
+	sync_runtime_meta(&rt, &init_cfg);
+	snprintf(g_log_path, sizeof(g_log_path), "%s", rt.log_file);
 
 	int epfd = epoll_create1(EPOLL_CLOEXEC);
 	if (epfd < 0) {
 		lumen_log("ERR", "epoll_create1 failed: %s", strerror(errno));
-		free(cfg);
+		free_config_contents(&init_cfg);
 		return 1;
 	}
 
@@ -661,12 +713,13 @@ int main(int argc, char **argv)
 		}
 	}
 
-	lumen_relay_reload(epfd, cfg);
-	lumen_proxy_reload(epfd, cfg);
+	lumen_relay_reload(epfd, &init_cfg);
+	lumen_proxy_reload(epfd, &init_cfg);
+	free_config_contents(&init_cfg);
 	flush_deferred_frees();
-	write_stats_snapshot(cfg->stats_file, cfg);
+	write_stats_snapshot(&rt);
 	lumen_log("INFO", "lumend %s started (relays=%d, proxy_rules=%d, certs=%d)",
-		LUMEN_VERSION, cfg->relay_count, cfg->proxy_count, cfg->cert_count);
+		LUMEN_VERSION, rt.relay_count, rt.proxy_count, rt.cert_count);
 
 	struct epoll_event events[128];
 	time_t last_tick = time(NULL);
@@ -674,18 +727,18 @@ int main(int argc, char **argv)
 	while (!g_stop_flag) {
 		if (g_reload_flag) {
 			g_reload_flag = 0;
-			lumen_config_t *ncfg = calloc(1, sizeof(*ncfg));
-			if (ncfg && load_config_file(conf_path, ncfg)) {
-				free(cfg);
-				cfg = ncfg;
-				snprintf(g_log_path, sizeof(g_log_path), "%s", cfg->log_file);
-				lumen_relay_reload(epfd, cfg);
-				lumen_proxy_reload(epfd, cfg);
+			lumen_config_t ncfg;
+			if (load_config_file(conf_path, &ncfg)) {
+				sync_runtime_meta(&rt, &ncfg);
+				snprintf(g_log_path, sizeof(g_log_path), "%s", rt.log_file);
+				lumen_relay_reload(epfd, &ncfg);
+				lumen_proxy_reload(epfd, &ncfg);
+				free_config_contents(&ncfg);
 				flush_deferred_frees();
-				write_stats_snapshot(cfg->stats_file, cfg);
+				write_stats_snapshot(&rt);
 				lumen_log("INFO", "hot-reloaded configuration & TLS certificates");
 			} else {
-				free(ncfg);
+				free_config_contents(&ncfg);
 				lumen_log("ERR", "hot-reload skipped: failed to parse %s", conf_path);
 			}
 		}
@@ -709,10 +762,10 @@ int main(int argc, char **argv)
 		time_t now = time(NULL);
 		if (now - last_tick >= 2) {
 			last_tick = now;
-			lumen_relay_sweep(epfd, now, cfg->tcp_idle_sec, cfg->udp_idle_sec);
-			lumen_proxy_sweep(epfd, now, cfg->tcp_idle_sec);
+			lumen_relay_sweep(epfd, now, rt.tcp_idle_sec, rt.udp_idle_sec);
+			lumen_proxy_sweep(epfd, now, rt.tcp_idle_sec);
 			flush_deferred_frees();
-			write_stats_snapshot(cfg->stats_file, cfg);
+			write_stats_snapshot(&rt);
 		}
 	}
 
@@ -723,7 +776,6 @@ int main(int argc, char **argv)
 	close(epfd);
 	if (pid_path && pid_path[0])
 		unlink(pid_path);
-	free(cfg);
 	closelog();
 	return 0;
 }

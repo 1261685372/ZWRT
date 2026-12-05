@@ -22,7 +22,7 @@
 #include <openssl/ssl.h>
 #include <json-c/json.h>
 
-#define LUMEN_VERSION            "1.2.0"
+#define LUMEN_VERSION            "1.2.1"
 #define LUMEN_RUNTIME_DIR        "/var/run/lumen"
 #define LUMEN_ETC_DIR            "/etc/lumen"
 #define LUMEN_DEFAULT_CONF       "/var/run/lumen/lumend.conf"
@@ -80,9 +80,9 @@ typedef struct {
 } lumen_ev_tag_t;
 
 typedef struct {
-	int family;
-	uint8_t addr[16];
+	uint8_t family;
 	uint8_t prefix_len;
+	uint8_t addr[16];
 } lumen_cidr_t;
 
 typedef struct {
@@ -147,14 +147,24 @@ typedef struct {
 	int udp_idle_sec;
 
 	int relay_count;
-	lumen_relay_cfg_t relays[LUMEN_MAX_RELAYS];
+	lumen_relay_cfg_t *relays;
 
 	int cert_count;
-	lumen_cert_entry_t certs[LUMEN_MAX_CERTS];
+	lumen_cert_entry_t *certs;
 
 	int proxy_count;
-	lumen_proxy_rule_t proxies[LUMEN_MAX_PROXY_RULES];
+	lumen_proxy_rule_t *proxies;
 } lumen_config_t;
+
+typedef struct {
+	char log_file[256];
+	char stats_file[256];
+	int tcp_idle_sec;
+	int udp_idle_sec;
+	int relay_count;
+	int cert_count;
+	int proxy_count;
+} lumen_runtime_meta_t;
 
 #define LUMEN_MAX_BIND_STATUS 64
 

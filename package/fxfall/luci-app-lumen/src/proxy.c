@@ -101,10 +101,34 @@ static SSL_CTX *g_client_ctx_verify = NULL;
 static SSL_CTX *g_client_ctx_insecure = NULL;
 
 static int g_cert_count = 0;
-static lumen_cert_entry_t g_certs[LUMEN_MAX_CERTS];
+static lumen_cert_entry_t *g_certs = NULL;
 static int g_rule_count = 0;
-static lumen_proxy_rule_t g_rules[LUMEN_MAX_PROXY_RULES];
+static lumen_proxy_rule_t *g_rules = NULL;
 static char g_acme_dir[256] = LUMEN_ACME_HTTP01_DIR;
+
+static int sni_servername_cb(SSL *s, int *al, void *arg);
+
+static SSL_CTX *ensure_fallback_srv_ctx(void)
+{
+	if (!g_fallback_srv_ctx) {
+		g_fallback_srv_ctx = lumen_create_fallback_ssl_ctx();
+		if (g_fallback_srv_ctx)
+			SSL_CTX_set_tlsext_servername_callback(g_fallback_srv_ctx, sni_servername_cb);
+	}
+	return g_fallback_srv_ctx;
+}
+
+static SSL_CTX *ensure_client_ssl_ctx(bool insecure)
+{
+	if (insecure) {
+		if (!g_client_ctx_insecure)
+			g_client_ctx_insecure = lumen_create_client_ssl_ctx(true);
+		return g_client_ctx_insecure;
+	}
+	if (!g_client_ctx_verify)
+		g_client_ctx_verify = lumen_create_client_ssl_ctx(false);
+	return g_client_ctx_verify;
+}
 
 static void free_px_listener_cb(void *p) { free(p); }
 static void free_px_conn_cb(void *p) { free(p); }
@@ -228,7 +252,7 @@ static SSL_CTX *select_cert_ctx_for_host(const char *servername, uint16_t listen
 		if (g_certs[c].ctx)
 			return g_certs[c].ctx;
 	}
-	return g_fallback_srv_ctx;
+	return ensure_fallback_srv_ctx();
 }
 
 static int sni_servername_cb(SSL *s, int *al, void *arg)
@@ -950,8 +974,8 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 	c->b_fd = bfd;
 	c->b_tls = rule->backend_tls;
 	if (c->b_tls) {
-		SSL_CTX *bctx = rule->tls_insecure ? g_client_ctx_insecure : g_client_ctx_verify;
-		c->b_ssl = SSL_new(bctx);
+		SSL_CTX *bctx = ensure_client_ssl_ctx(rule->tls_insecure);
+		c->b_ssl = bctx ? SSL_new(bctx) : NULL;
 		if (!c->b_ssl) {
 			close(bfd);
 			c->b_fd = -1;
@@ -1303,44 +1327,81 @@ bool lumen_proxy_handle_event(int epfd, lumen_ev_tag_t *tag, uint32_t events)
 
 int lumen_proxy_reload(int epfd, lumen_config_t *cfg)
 {
-	if (!g_fallback_srv_ctx) {
-		g_fallback_srv_ctx = lumen_create_fallback_ssl_ctx();
-		if (g_fallback_srv_ctx)
-			SSL_CTX_set_tlsext_servername_callback(g_fallback_srv_ctx, sni_servername_cb);
-	}
-	if (!g_client_ctx_verify)
-		g_client_ctx_verify = lumen_create_client_ssl_ctx(false);
-	if (!g_client_ctx_insecure)
-		g_client_ctx_insecure = lumen_create_client_ssl_ctx(true);
-
 	if (cfg->acme_http01_dir[0])
 		snprintf(g_acme_dir, sizeof(g_acme_dir), "%s", cfg->acme_http01_dir);
 
 	for (int i = 0; i < g_cert_count; i++) {
-		if (g_certs[i].ctx) {
+		if (g_certs && g_certs[i].ctx) {
 			SSL_CTX_free(g_certs[i].ctx);
 			g_certs[i].ctx = NULL;
 		}
 	}
+	free(g_certs);
+	g_certs = NULL;
 	g_cert_count = 0;
 
-	for (int i = 0; i < cfg->cert_count && g_cert_count < LUMEN_MAX_CERTS; i++) {
-		lumen_cert_entry_t *dst = &g_certs[g_cert_count];
-		*dst = cfg->certs[i];
-		dst->ctx = lumen_create_cert_ssl_ctx(dst->cert_path, dst->key_path,
-			dst->domains, &dst->domain_count, LUMEN_MAX_CERT_DOMAINS);
-		if (dst->ctx) {
-			SSL_CTX_set_tlsext_servername_callback(dst->ctx, sni_servername_cb);
-			lumen_log("INFO", "cert[%s]: loaded %s (%d SANs)", dst->id, dst->cert_path, dst->domain_count);
-			g_cert_count++;
-		} else {
-			lumen_log("WARN", "cert[%s]: skipped invalid/missing cert %s", dst->id, dst->cert_path);
+	int max_c = cfg->cert_count < LUMEN_MAX_CERTS ? cfg->cert_count : LUMEN_MAX_CERTS;
+	if (max_c > 0) {
+		g_certs = calloc((size_t)max_c, sizeof(*g_certs));
+		if (g_certs) {
+			for (int i = 0; i < max_c; i++) {
+				lumen_cert_entry_t *dst = &g_certs[g_cert_count];
+				*dst = cfg->certs[i];
+				dst->ctx = lumen_create_cert_ssl_ctx(dst->cert_path, dst->key_path,
+					dst->domains, &dst->domain_count, LUMEN_MAX_CERT_DOMAINS);
+				if (dst->ctx) {
+					SSL_CTX_set_tlsext_servername_callback(dst->ctx, sni_servername_cb);
+					lumen_log("INFO", "cert[%s]: loaded %s (%d SANs)", dst->id, dst->cert_path, dst->domain_count);
+					g_cert_count++;
+				} else {
+					lumen_log("WARN", "cert[%s]: skipped invalid/missing cert %s", dst->id, dst->cert_path);
+				}
+			}
+			if (g_cert_count == 0) {
+				free(g_certs);
+				g_certs = NULL;
+			}
 		}
 	}
 
-	g_rule_count = cfg->proxy_count;
-	for (int i = 0; i < g_rule_count; i++)
-		g_rules[i] = cfg->proxies[i];
+	free(g_rules);
+	g_rules = NULL;
+	g_rule_count = 0;
+	int max_r = cfg->proxy_count < LUMEN_MAX_PROXY_RULES ? cfg->proxy_count : LUMEN_MAX_PROXY_RULES;
+	if (max_r > 0) {
+		g_rules = calloc((size_t)max_r, sizeof(*g_rules));
+		if (g_rules) {
+			memcpy(g_rules, cfg->proxies, (size_t)max_r * sizeof(*g_rules));
+			g_rule_count = max_r;
+		}
+	}
+
+	bool need_tls_srv = false, need_verify_cli = false, need_insec_cli = false;
+	for (int i = 0; i < g_rule_count; i++) {
+		const lumen_proxy_rule_t *r = &g_rules[i];
+		if (r->tls)
+			need_tls_srv = true;
+		if (r->mode == LUMEN_PROXY_PASS && r->backend_tls) {
+			if (r->tls_insecure) need_insec_cli = true;
+			else need_verify_cli = true;
+		}
+	}
+	if ((!need_tls_srv || g_cert_count > 0) && g_fallback_srv_ctx) {
+		SSL_CTX_free(g_fallback_srv_ctx);
+		g_fallback_srv_ctx = NULL;
+	}
+	if (!need_verify_cli && g_client_ctx_verify) {
+		SSL_CTX_free(g_client_ctx_verify);
+		g_client_ctx_verify = NULL;
+	} else if (need_verify_cli) {
+		(void)ensure_client_ssl_ctx(false);
+	}
+	if (!need_insec_cli && g_client_ctx_insecure) {
+		SSL_CTX_free(g_client_ctx_insecure);
+		g_client_ctx_insecure = NULL;
+	} else if (need_insec_cli) {
+		(void)ensure_client_ssl_ctx(true);
+	}
 
 	lumen_clear_bind_status("proxy");
 

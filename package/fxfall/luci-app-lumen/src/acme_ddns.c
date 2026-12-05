@@ -322,12 +322,30 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 
 	if (!force && access(cert_pem, R_OK) == 0) {
 		int rdays = 30;
+		int cycle_days = 60;
 		struct uci_section *ms = uci_lookup_section(ctx, pkg, "config");
-		if (ms) rdays = atoi(uci_str(ctx, ms, "acme_renew_days", "30"));
-		struct json_object *ci = lumen_cert_info_json(cert_pem), *dl = NULL;
-		long days_left = (json_object_object_get_ex(ci, "days_left", &dl) && dl) ? (long)json_object_get_int64(dl) : -1;
+		if (ms) {
+			rdays = atoi(uci_str(ctx, ms, "acme_renew_days", "30"));
+			if (rdays < 7) rdays = 7;
+			if (rdays > 83) rdays = 83;
+			const char *cyc_s = uci_lookup_option_string(ctx, ms, "acme_renew_cycle");
+			cycle_days = (cyc_s && cyc_s[0]) ? atoi(cyc_s) : (90 - rdays);
+			if (cycle_days < 7) cycle_days = 7;
+			if (cycle_days > 83) cycle_days = 83;
+		}
+		struct json_object *ci = lumen_cert_info_json(cert_pem);
+		struct json_object *dl_o = NULL, *de_o = NULL, *nb_o = NULL, *na_o = NULL;
+		long days_left = (json_object_object_get_ex(ci, "days_left", &dl_o) && dl_o) ? (long)json_object_get_int64(dl_o) : -1;
+		long days_elapsed = (json_object_object_get_ex(ci, "days_elapsed", &de_o) && de_o) ? (long)json_object_get_int64(de_o) : 0;
+		time_t nb = (json_object_object_get_ex(ci, "not_before", &nb_o) && nb_o) ? (time_t)json_object_get_int64(nb_o) : 0;
+		time_t na = (json_object_object_get_ex(ci, "not_after", &na_o) && na_o) ? (time_t)json_object_get_int64(na_o) : 0;
 		json_object_put(ci);
-		if (days_left > rdays)
+
+		bool due_by_expiry = (days_left <= rdays);
+		bool due_by_cycle = (nb > 0 && na > nb &&
+			(na - nb) >= (time_t)(cycle_days + 5) * 86400 &&
+			days_elapsed >= cycle_days);
+		if (!due_by_expiry && !due_by_cycle)
 			return 0;
 	}
 
@@ -736,7 +754,7 @@ int lumen_cmd_acme_issue(const char *cert_id, bool force)
 	return rc == 0 ? 0 : 1;
 }
 
-int lumen_cmd_acme_renew_all(void)
+int lumen_cmd_acme_renew_all(bool is_cron)
 {
 	struct uci_context *ctx = uci_alloc_context();
 	struct uci_package *pkg = NULL;
@@ -746,8 +764,19 @@ int lumen_cmd_acme_renew_all(void)
 		return 1;
 	}
 
+	if (is_cron) {
+		struct uci_section *ms = uci_lookup_section(ctx, pkg, "config");
+		if (ms && !uci_bool(ctx, ms, "acme_auto_renew", true)) {
+			uci_free_context(ctx);
+			puts("{\"ok\":true,\"checked\":0,\"renewed\":0,\"skipped\":0,\"failed\":0,\"renewed_any\":false,\"auto_renew\":false}");
+			return 0;
+		}
+	}
+
+	struct json_object *cstate = lumen_load_json_file_obj(LUMEN_CERT_STATE);
+	bool state_dirty = false;
 	bool renewed_any = false;
-	int checked = 0, failed = 0;
+	int checked = 0, renewed = 0, skipped = 0, failed = 0;
 	struct uci_element *e;
 	uci_foreach_element(&pkg->sections, e) {
 		struct uci_section *s = uci_to_section(e);
@@ -758,13 +787,35 @@ int lumen_cmd_acme_renew_all(void)
 		checked++;
 		char err[256] = {0};
 		bool r = false;
-		if (issue_one_cert(ctx, pkg, s, false, false, &r, err, sizeof(err)) != 0)
+		int rc = issue_one_cert(ctx, pkg, s, false, false, &r, err, sizeof(err));
+		if (rc != 0) {
 			failed++;
-		if (r) renewed_any = true;
+			struct json_object *ce = json_object_new_object();
+			json_object_object_add(ce, "ok", json_object_new_boolean(0));
+			json_object_object_add(ce, "last_error", json_object_new_string(err));
+			json_object_object_add(ce, "updated_at", json_object_new_int64((int64_t)time(NULL)));
+			json_object_object_add(cstate, s->e.name, ce);
+			state_dirty = true;
+		} else if (r) {
+			renewed++;
+			renewed_any = true;
+			char cpath[280];
+			snprintf(cpath, sizeof(cpath), "%s/certs/%s/fullchain.pem", LUMEN_ETC_DIR, s->e.name);
+			struct json_object *ce = lumen_cert_info_json(cpath);
+			json_object_object_add(ce, "mode", json_object_new_string("acme"));
+			json_object_object_add(ce, "updated_at", json_object_new_int64((int64_t)time(NULL)));
+			json_object_object_add(cstate, s->e.name, ce);
+			state_dirty = true;
+		} else {
+			skipped++;
+		}
 	}
+	if (state_dirty)
+		lumen_save_json_file_obj(LUMEN_CERT_STATE, cstate);
+	json_object_put(cstate);
 	uci_free_context(ctx);
-	printf("{\"ok\":%s,\"checked\":%d,\"failed\":%d,\"renewed_any\":%s}\n",
-		failed == 0 ? "true" : "false", checked, failed, renewed_any ? "true" : "false");
+	printf("{\"ok\":%s,\"checked\":%d,\"renewed\":%d,\"skipped\":%d,\"failed\":%d,\"renewed_any\":%s}\n",
+		failed == 0 ? "true" : "false", checked, renewed, skipped, failed, renewed_any ? "true" : "false");
 	return failed == 0 ? 0 : 1;
 }
 
@@ -790,8 +841,10 @@ int lumen_ctl_dispatch(const char *subcmd, int argc, char **argv)
 		bool force = (argc >= 3 && (strcmp(argv[2], "1") == 0 || strcmp(argv[2], "--force") == 0));
 		return lumen_cmd_acme_issue(cid, force);
 	}
-	if (strcmp(subcmd, "acme-renew-all") == 0)
-		return lumen_cmd_acme_renew_all();
+	if (strcmp(subcmd, "acme-renew-all") == 0) {
+		bool is_cron = (argc >= 2 && strcmp(argv[1], "--cron") == 0);
+		return lumen_cmd_acme_renew_all(is_cron);
+	}
 	if (strcmp(subcmd, "save-manual-cert") == 0) {
 		if (argc < 4) {
 			puts("{\"ok\":false,\"error\":\"usage: lumend save-manual-cert <id> <cert> <key>\"}");

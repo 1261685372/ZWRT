@@ -191,12 +191,32 @@ teardown_dataplane() {
 }
 
 setup_cron() {
-	local enabled interval changed=0
+	local enabled interval auto_renew renew_days renew_cycle step_days changed=0
 	enabled="$(uci -q get lumen.config.enabled || echo '0')"
 	interval="$(uci -q get lumen.config.ddns_interval || echo '5')"
+	auto_renew="$(uci -q get lumen.config.acme_auto_renew || echo '1')"
+	renew_days="$(uci -q get lumen.config.acme_renew_days || true)"
+	renew_cycle="$(uci -q get lumen.config.acme_renew_cycle || true)"
+
 	case "$interval" in ''|*[!0-9]*) interval=5 ;; esac
 	[ "$interval" -lt 1 ] && interval=1
 	[ "$interval" -gt 59 ] && interval=30
+
+	if [ -z "$renew_days" ] && [ -n "$renew_cycle" ]; then
+		case "$renew_cycle" in *[!0-9]*) renew_cycle=60 ;; esac
+		renew_days=$((90 - renew_cycle))
+	fi
+	case "$renew_days" in ''|*[!0-9]*) renew_days=30 ;; esac
+	[ "$renew_days" -lt 7 ] && renew_days=7
+	[ "$renew_days" -gt 83 ] && renew_days=83
+
+	if [ "$renew_days" -ge 25 ]; then
+		step_days=5
+	elif [ "$renew_days" -ge 14 ]; then
+		step_days=3
+	else
+		step_days=2
+	fi
 
 	mkdir -p /etc/crontabs
 	touch "$CRON_FILE"
@@ -207,7 +227,9 @@ setup_cron() {
 
 	if [ "$enabled" = "1" ]; then
 		printf '*/%s * * * * /usr/libexec/lumen/lumen-ctl ddns-sync >/dev/null 2>&1\n' "$interval" >> "$CRON_FILE"
-		printf '18 3 * * * /usr/libexec/lumen/lumen-ctl acme-renew-all >/dev/null 2>&1\n' >> "$CRON_FILE"
+		if [ "$auto_renew" != "0" ]; then
+			printf '18 3 */%s * * /usr/libexec/lumen/lumen-ctl acme-renew-all --cron >/dev/null 2>&1\n' "$step_days" >> "$CRON_FILE"
+		fi
 		changed=1
 	fi
 
@@ -425,12 +447,13 @@ case "${1:-status}" in
 		acme_job_status
 		;;
 	acme-renew-all)
+		shift
 		exec 8>"$ACME_LOCK_FILE"
 		if ! flock -n 8 2>/dev/null; then
 			printf '{"ok":false,"renewed_any":false,"error":"ACME job already running"}\n'
 			exit 0
 		fi
-		res="$("$LUMEND" acme-renew-all)"
+		res="$("$LUMEND" acme-renew-all "$@")"
 		case "$res" in
 			*'"renewed_any":true'*|*'"renewed_any": true'*)
 				/etc/init.d/lumen reload >/dev/null 2>&1 || true

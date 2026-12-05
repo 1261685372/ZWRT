@@ -397,19 +397,22 @@ struct json_object *lumen_cert_info_json(const char *cert_pem)
 	int dcnt = 0;
 	extract_cert_domains(cert, domains, &dcnt, LUMEN_MAX_CERT_DOMAINS);
 
-	time_t nb = 0, na = 0;
+	time_t nb = 0, na = 0, now = time(NULL);
 	char nb_iso[64] = {0}, na_iso[64] = {0};
 	asn1_time_to_epoch(X509_get0_notBefore(cert), &nb, nb_iso, sizeof(nb_iso));
 	asn1_time_to_epoch(X509_get0_notAfter(cert), &na, na_iso, sizeof(na_iso));
-	long days_left = na > 0 ? (long)((na - time(NULL)) / 86400) : -999;
+	long days_left = na > 0 ? (long)((na - now) / 86400) : -999;
+	long days_elapsed = (nb > 0 && now >= nb) ? (long)((now - nb) / 86400) : 0;
 
 	json_object_object_add(obj, "ok", json_object_new_boolean(1));
 	json_object_object_add(obj, "cn", json_object_new_string(cn));
 	json_object_object_add(obj, "issuer", json_object_new_string(issuer_cn));
 	json_object_object_add(obj, "not_before_str", json_object_new_string(nb_iso));
 	json_object_object_add(obj, "not_after_str", json_object_new_string(na_iso));
+	json_object_object_add(obj, "not_before", json_object_new_int64((int64_t)nb));
 	json_object_object_add(obj, "not_after", json_object_new_int64((int64_t)na));
 	json_object_object_add(obj, "days_left", json_object_new_int64(days_left));
+	json_object_object_add(obj, "days_elapsed", json_object_new_int64(days_elapsed));
 
 	struct json_object *darr = json_object_new_array();
 	for (int i = 0; i < dcnt; i++)
@@ -444,6 +447,7 @@ static void apply_nonblock_ssl_modes(SSL_CTX *ctx)
 		SSL_MODE_ENABLE_PARTIAL_WRITE |
 		SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
 		SSL_MODE_RELEASE_BUFFERS);
+	SSL_CTX_sess_set_cache_size(ctx, 64);
 }
 
 SSL_CTX *lumen_create_fallback_ssl_ctx(void)
