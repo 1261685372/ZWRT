@@ -100,7 +100,7 @@ Subject: [PATCH] net: mdio: add ZX279133 MDIO bus controller with OF PHY enumera
  obj-$(CONFIG_MDIO_IPQ8064)		+= mdio-ipq8064.o
 --- /dev/null
 +++ b/drivers/net/mdio/mdio-zx279133.c
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,284 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -123,7 +123,7 @@ Subject: [PATCH] net: mdio: add ZX279133 MDIO bus controller with OF PHY enumera
 +#define ZX279133_MDIO_CONTROL_REG	GENMASK(4, 0)
 +#define ZX279133_MDIO_CONTROL_PHY	GENMASK(9, 5)
 +#define ZX279133_MDIO_CONTROL_OP	GENMASK(11, 10)
-+#define ZX279133_MDIO_CONTROL_C22	BIT(12)
++#define ZX279133_MDIO_CONTROL_FACTORY_BIT12	BIT(12)
 +#define ZX279133_MDIO_CONTROL_C45	BIT(13)
 +#define ZX279133_MDIO_CONTROL_START	BIT(14)
 +
@@ -168,7 +168,7 @@ Subject: [PATCH] net: mdio: add ZX279133 MDIO bus controller with OF PHY enumera
 +	if (addr < 0 || addr > 0x1f || regnum < 0 || regnum > 0x1f)
 +		return -EINVAL;
 +
-+	*control = ZX279133_MDIO_CONTROL_C22 |
++	*control = ZX279133_MDIO_CONTROL_FACTORY_BIT12 |
 +		   FIELD_PREP(ZX279133_MDIO_CONTROL_OP, op) |
 +		   FIELD_PREP(ZX279133_MDIO_CONTROL_PHY, addr) |
 +		   FIELD_PREP(ZX279133_MDIO_CONTROL_REG, regnum);
@@ -211,14 +211,21 @@ Subject: [PATCH] net: mdio: add ZX279133 MDIO bus controller with OF PHY enumera
 +	return zx279133_mdio_transfer(priv, control);
 +}
 +
-+static int zx279133_mdio_c45_control(int addr, int devnum, u32 *control)
++static int zx279133_mdio_c45_control(struct zx279133_mdio *priv, int addr,
++				     int devnum, u32 *control)
 +{
 +	if (addr < 0 || addr > 0x1f || devnum < 0 || devnum > 0x1f)
 +		return -EINVAL;
 +
-+	*control = ZX279133_MDIO_CONTROL_C45 |
-+		   FIELD_PREP(ZX279133_MDIO_CONTROL_PHY, addr) |
-+		   FIELD_PREP(ZX279133_MDIO_CONTROL_REG, devnum);
++	/* The factory C45 sequence retains bit 12 and other non-command bits. */
++	*control = readl(priv->base + ZX279133_MDIO_CONTROL);
++	*control &= ~(ZX279133_MDIO_CONTROL_REG |
++		      ZX279133_MDIO_CONTROL_PHY |
++		      ZX279133_MDIO_CONTROL_OP |
++		      ZX279133_MDIO_CONTROL_START);
++	*control |= ZX279133_MDIO_CONTROL_C45 |
++		    FIELD_PREP(ZX279133_MDIO_CONTROL_PHY, addr) |
++		    FIELD_PREP(ZX279133_MDIO_CONTROL_REG, devnum);
 +
 +	return 0;
 +}
@@ -243,7 +250,7 @@ Subject: [PATCH] net: mdio: add ZX279133 MDIO bus controller with OF PHY enumera
 +	u32 control;
 +	int ret;
 +
-+	ret = zx279133_mdio_c45_control(addr, devnum, &control);
++	ret = zx279133_mdio_c45_control(priv, addr, devnum, &control);
 +	if (ret)
 +		return ret;
 +
@@ -267,15 +274,19 @@ Subject: [PATCH] net: mdio: add ZX279133 MDIO bus controller with OF PHY enumera
 +	u32 control;
 +	int ret;
 +
-+	ret = zx279133_mdio_c45_control(addr, devnum, &control);
++	if (regnum < 0 || regnum > 0xffff)
++		return -EINVAL;
++
++	ret = zx279133_mdio_c45_control(priv, addr, devnum, &control);
 +	if (ret)
 +		return ret;
++
++	/* Match the factory sequence by loading data before the address phase. */
++	writel(value, priv->base + ZX279133_MDIO_WRITE_DATA);
 +
 +	ret = zx279133_mdio_c45_address(priv, control, regnum);
 +	if (ret)
 +		return ret;
-+
-+	writel(value, priv->base + ZX279133_MDIO_WRITE_DATA);
 +
 +	control |= FIELD_PREP(ZX279133_MDIO_CONTROL_OP,
 +			      ZX279133_MDIO_OP_WRITE);

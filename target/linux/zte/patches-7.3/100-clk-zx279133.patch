@@ -331,7 +331,7 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
  obj-y					+= actions/
 --- /dev/null
 +++ b/drivers/clk/clk-zx279133.c
-@@ -0,0 +1,1460 @@
+@@ -0,0 +1,1518 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -365,10 +365,11 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +#define ZX279133_CPU_PLL_SAFE_PARENT	6
 +#define ZX279133_TOPCRM_SEC_WCLK_MUX_CTRL	0x08
 +#define ZX279133_TOPCRM_PON_NPPT_WCLK_MUX_CTRL	0x0c
++#define ZX279133_TOPCRM_PCIE_REF_MUX_CTRL	0x10
 +#define ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL	0x44
 +#define ZX279133_TOPCRM_PON_GATE_CTRL	0x48
 +#define ZX279133_TOPCRM_BUS_DIV_CTRL	0x5c
-+#define ZX279133_TOPCRM_NUM_CLKS	(ZX279133_TOPCRM_CLK_PCIE_CCI_ACLK + 1)
++#define ZX279133_TOPCRM_NUM_CLKS	(ZX279133_TOPCRM_CLK_PCIE_40M + 1)
 +#define ZX279133_UART0_CLK_CTRL	0x24
 +#define ZX279133_UART_PCLK_GATE	0
 +#define ZX279133_UART_WCLK_GATE	1
@@ -405,11 +406,11 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +#define ZX279133_I2C_PCLK_GATE	0
 +#define ZX279133_I2C_WCLK_GATE	1
 +#define ZX279133_I2C_WCLK_MUX	9
-+#define ZX279133_LSP1_NUM_CLKS	(ZX279133_LSP1_CLK_I2C1_WCLK + 1)
-+#define ZX279133_LSP1_NUM_RESETS	(ZX279133_LSP1_RESET_I2C1 + 1)
++#define ZX279133_LSP1_NUM_CLKS	(ZX279133_LSP1_CLK_SSP0_WCLK + 1)
++#define ZX279133_LSP1_NUM_RESETS	(ZX279133_LSP1_RESET_SSP0 + 1)
 +#define ZX279133_TOPCRM_PVT_PCLK_GATE_CTRL	0x30
 +#define ZX279133_TOPCRM_PVT_PCLK_GATE	12
-+#define ZX279133_TOPCRM_PVT_DIV_CTRL	0x58
++#define ZX279133_TOPCRM_MISC_DIV_CTRL	0x58
 +#define ZX279133_TOPCRM_PVT_GATE_CTRL	0x40
 +#define ZX279133_TOPCRM_SPIFC_GATE_CTRL	0x38
 +#define ZX279133_TOPCRM_SPIFC_GATE_BIT	16
@@ -491,6 +492,9 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +	struct clk_gate wdt_gates[2];
 +	struct clk_divider mdio_dividers[2];
 +	struct clk_gate mdio_gates[2];
++	struct clk_mux ssp0_mux;
++	struct clk_divider ssp0_divider;
++	struct clk_gate ssp0_gate;
 +	struct clk_mux i2c_muxes[2];
 +	struct clk_gate i2c_gates[2];
 +	struct reset_controller_dev rcdev;
@@ -918,6 +922,7 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +	struct clk_parent_data a53_mclk_parents[8] = {};
 +	struct clk_parent_data cci_aclk_parents[8] = {};
 +	struct clk_parent_data pon_nppt_wclk_parents[8] = {};
++	struct clk_parent_data pcie_ref_parents[2] = {};
 +	struct clk_hw *pvt_div;
 +	struct clk_hw *hw;
 +	void __iomem *base;
@@ -1051,12 +1056,32 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +
 +	hw = priv->parents[ZX279133_PARENT_CLK50M];
 +	pvt_div = devm_clk_hw_register_divider_parent_hw(dev, "clk1m22", hw, 0,
-+							 base + ZX279133_TOPCRM_PVT_DIV_CTRL,
++							 base + ZX279133_TOPCRM_MISC_DIV_CTRL,
 +							 0, 6, CLK_DIVIDER_READ_ONLY,
 +							 &priv->lock);
 +	if (IS_ERR(pvt_div))
 +		return dev_err_probe(dev, PTR_ERR(pvt_div),
 +				     "failed to register clk1m22 divider\n");
++
++	hw = devm_clk_hw_register_divider_parent_hw(dev, "pcie_40m",
++						    priv->parents[ZX279133_PARENT_CLK400M],
++						    0, base + ZX279133_TOPCRM_MISC_DIV_CTRL,
++						    8, 5, 0, &priv->lock);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "failed to register PCIe 40 MHz divider\n");
++	priv->data.hws[ZX279133_TOPCRM_CLK_PCIE_40M] = hw;
++
++	pcie_ref_parents[0].hw = priv->parents[ZX279133_PARENT_CLK25M];
++	pcie_ref_parents[1].hw = hw;
++	hw = zx279133_register_mux(dev, "pcie_25m_mux", pcie_ref_parents,
++				   ARRAY_SIZE(pcie_ref_parents),
++				   base + ZX279133_TOPCRM_PCIE_REF_MUX_CTRL,
++				   0, 1, 0, &priv->lock);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "failed to register PCIe reference mux\n");
++	priv->data.hws[ZX279133_TOPCRM_CLK_PCIE_REF] = hw;
 +
 +	sec_wclk_parents[0].hw = priv->parents[ZX279133_PARENT_CLK25M];
 +	sec_wclk_parents[1].hw = priv->parents[ZX279133_PARENT_CLK50M];
@@ -1621,6 +1646,39 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +		priv->data.hws[clk_id + 1] = hw;
 +	}
 +
++	/* SSP0 uses the same two sources as I2C, with a one-based divider. */
++	reg = base + 0x14;
++	priv->reset_regs[ZX279133_LSP1_RESET_SSP0] = reg;
++	hw = devm_clk_hw_register_gate_parent_data(dev, "ssp0_pclk",
++						   &lsp1_pclk_parent, 0, reg,
++						   0, 0, &priv->lock);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "SSP0 PCLK registration failed\n");
++	priv->data.hws[ZX279133_LSP1_CLK_SSP0_PCLK] = hw;
++
++	priv->ssp0_mux.reg = reg;
++	priv->ssp0_mux.shift = 9;
++	priv->ssp0_mux.mask = 1;
++	priv->ssp0_mux.lock = &priv->lock;
++	priv->ssp0_divider.reg = reg;
++	priv->ssp0_divider.shift = 11;
++	priv->ssp0_divider.width = 6;
++	priv->ssp0_divider.flags = CLK_DIVIDER_ONE_BASED;
++	priv->ssp0_divider.lock = &priv->lock;
++	priv->ssp0_gate.reg = reg;
++	priv->ssp0_gate.bit_idx = 1;
++	priv->ssp0_gate.lock = &priv->lock;
++	hw = devm_clk_hw_register_composite_pdata(dev, "ssp0_wclk",
++			lsp1_i2c_wclk_parents, ARRAY_SIZE(lsp1_i2c_wclk_parents),
++			&priv->ssp0_mux.hw, &clk_mux_ops,
++			&priv->ssp0_divider.hw, &clk_divider_ops,
++			&priv->ssp0_gate.hw, &clk_gate_ops, 0);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "SSP0 WCLK registration failed\n");
++	priv->data.hws[ZX279133_LSP1_CLK_SSP0_WCLK] = hw;
++
 +	priv->data.num = ZX279133_LSP1_NUM_CLKS;
 +	data = &priv->data;
 +	priv->rcdev.ops = &zx279133_lsp1_reset_ops;
@@ -1794,7 +1852,7 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +MODULE_LICENSE("GPL");
 --- /dev/null
 +++ b/include/dt-bindings/clock/zte,zx279133-lsp.h
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,29 @@
 +/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
 +#ifndef _DT_BINDINGS_CLOCK_ZTE_ZX279133_LSP_H
 +#define _DT_BINDINGS_CLOCK_ZTE_ZX279133_LSP_H
@@ -1820,11 +1878,13 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +#define ZX279133_LSP1_CLK_I2C0_WCLK	13
 +#define ZX279133_LSP1_CLK_I2C1_PCLK	14
 +#define ZX279133_LSP1_CLK_I2C1_WCLK	15
++#define ZX279133_LSP1_CLK_SSP0_PCLK	16
++#define ZX279133_LSP1_CLK_SSP0_WCLK	17
 +
 +#endif
 --- /dev/null
 +++ b/include/dt-bindings/clock/zte,zx279133-topcrm.h
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,42 @@
 +/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
 +#ifndef _DT_BINDINGS_CLOCK_ZTE_ZX279133_TOPCRM_H
 +#define _DT_BINDINGS_CLOCK_ZTE_ZX279133_TOPCRM_H
@@ -1863,11 +1923,13 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +#define ZX279133_TOPCRM_CLK_SEC_WCLK		31
 +#define ZX279133_TOPCRM_CLK_PCIE_PCLK		32
 +#define ZX279133_TOPCRM_CLK_PCIE_CCI_ACLK	33
++#define ZX279133_TOPCRM_CLK_PCIE_REF		34
++#define ZX279133_TOPCRM_CLK_PCIE_40M		35
 +
 +#endif
 --- /dev/null
 +++ b/include/dt-bindings/reset/zte,zx279133-lsp.h
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,14 @@
 +/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
 +#ifndef _DT_BINDINGS_RESET_ZTE_ZX279133_LSP_H
 +#define _DT_BINDINGS_RESET_ZTE_ZX279133_LSP_H
@@ -1879,6 +1941,7 @@ Subject: [PATCH] clk: add ZX279133 clock and reset definitions
 +#define ZX279133_LSP1_RESET_MDIO1	1
 +#define ZX279133_LSP1_RESET_I2C0	2
 +#define ZX279133_LSP1_RESET_I2C1	3
++#define ZX279133_LSP1_RESET_SSP0	4
 +
 +#endif
 --- /dev/null

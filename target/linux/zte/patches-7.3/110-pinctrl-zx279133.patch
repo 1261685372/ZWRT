@@ -3,7 +3,7 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 ---
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/pinctrl/zte,zx279133-pinctrl.yaml
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,238 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -17,9 +17,9 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +
 +description: |
 +  The ZX279133 pin controller contains 70 pins in six physical pin banks.
-+  This binding describes GPIO muxing, the SPI flash controller pins, and the
-+  PWM outputs. Other peripheral mux selections established by firmware remain
-+  unchanged.
++  This binding describes GPIO muxing and pin functions for I2C0, I2C1, MDIO0,
++  PCIe, the PON burst-enable signal, PWM outputs, SSP0, and the SPI flash
++  controller.
 +
 +properties:
 +  compatible:
@@ -36,7 +36,7 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +
 +    properties:
 +      function:
-+        enum: [gpio, i2c0, pon_ben, pwm, spifc]
++        enum: [gpio, i2c0, i2c1, mdio0, pcie0, pcie1, pcie2, pon_ben, pwm, spifc, ssp0]
 +
 +      pins:
 +        minItems: 1
@@ -153,6 +153,66 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +              items:
 +                enum: [p0-6, p0-7]
 +
++      - if:
++          properties:
++            function:
++              const: i2c1
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p0-8, p0-9]
++
++      - if:
++          properties:
++            function:
++              const: mdio0
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p2-10, p2-11]
++
++      - if:
++          properties:
++            function:
++              const: pcie0
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p4-2, p4-3]
++
++      - if:
++          properties:
++            function:
++              const: pcie1
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p4-4, p4-5, p4-6, p4-7]
++
++      - if:
++          properties:
++            function:
++              const: pcie2
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p4-4, p4-5]
++
++      - if:
++          properties:
++            function:
++              const: ssp0
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p1-0, p1-1, p1-2, p1-3, p1-4]
++
 +    required:
 +      - function
 +      - pins
@@ -214,7 +274,7 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
  
 --- /dev/null
 +++ b/drivers/pinctrl/pinctrl-zx279133.c
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,485 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitops.h>
@@ -288,14 +348,33 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +	"p0-6", "p0-7",
 +};
 +
++static const char * const zx279133_i2c1_groups[] = {
++	"p0-8", "p0-9",
++};
++
 +static const char * const zx279133_pon_ben_groups[] = { "p2-2" };
++static const char * const zx279133_mdio0_groups[] = { "p2-10", "p2-11" };
++static const char * const zx279133_pcie0_groups[] = { "p4-2", "p4-3" };
++static const char * const zx279133_pcie1_groups[] = {
++	"p4-4", "p4-5", "p4-6", "p4-7",
++};
++static const char * const zx279133_pcie2_groups[] = { "p4-4", "p4-5" };
++static const char * const zx279133_ssp0_groups[] = {
++	"p1-0", "p1-1", "p1-2", "p1-3", "p1-4",
++};
 +
 +enum zx279133_mux_function {
 +	ZX279133_MUX_GPIO,
 +	ZX279133_MUX_SPIFC,
 +	ZX279133_MUX_PWM,
 +	ZX279133_MUX_I2C0,
++	ZX279133_MUX_I2C1,
 +	ZX279133_MUX_PON_BEN,
++	ZX279133_MUX_MDIO0,
++	ZX279133_MUX_PCIE0,
++	ZX279133_MUX_PCIE1,
++	ZX279133_MUX_PCIE2,
++	ZX279133_MUX_SSP0,
 +};
 +
 +static const struct pinfunction zx279133_functions[] = {
@@ -307,8 +386,20 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +			    ARRAY_SIZE(zx279133_pwm_groups)),
 +	PINCTRL_PINFUNCTION("i2c0", zx279133_i2c0_groups,
 +			    ARRAY_SIZE(zx279133_i2c0_groups)),
++	PINCTRL_PINFUNCTION("i2c1", zx279133_i2c1_groups,
++			    ARRAY_SIZE(zx279133_i2c1_groups)),
 +	PINCTRL_PINFUNCTION("pon_ben", zx279133_pon_ben_groups,
 +			    ARRAY_SIZE(zx279133_pon_ben_groups)),
++	PINCTRL_PINFUNCTION("mdio0", zx279133_mdio0_groups,
++			    ARRAY_SIZE(zx279133_mdio0_groups)),
++	PINCTRL_PINFUNCTION("pcie0", zx279133_pcie0_groups,
++			    ARRAY_SIZE(zx279133_pcie0_groups)),
++	PINCTRL_PINFUNCTION("pcie1", zx279133_pcie1_groups,
++			    ARRAY_SIZE(zx279133_pcie1_groups)),
++	PINCTRL_PINFUNCTION("pcie2", zx279133_pcie2_groups,
++			    ARRAY_SIZE(zx279133_pcie2_groups)),
++	PINCTRL_PINFUNCTION("ssp0", zx279133_ssp0_groups,
++			    ARRAY_SIZE(zx279133_ssp0_groups)),
 +};
 +
 +static const struct zx279133_mux_range zx279133_mux_ranges[][6] = {
@@ -461,8 +552,32 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +		if (group != 6 && group != 7)
 +			return -EINVAL;
 +		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_I2C1:
++		if (group != 8 && group != 9)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
 +	case ZX279133_MUX_PON_BEN:
 +		if (group != 27)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_MDIO0:
++		if (group != 35 && group != 36)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_PCIE0:
++		if (group < 58 || group > 59)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_PCIE1:
++		if (group < 60 || group > 63)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_PCIE2:
++		if (group < 60 || group > 61)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_SSP0:
++		if (group < 15 || group > 19)
 +			return -EINVAL;
 +		return zx279133_set_pin_mux(pctldev, group, 0);
 +	default:

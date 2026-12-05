@@ -9,7 +9,7 @@ Wi-Fi-populated board device trees.
 
 --- a/drivers/pci/controller/dwc/Kconfig
 +++ b/drivers/pci/controller/dwc/Kconfig
-@@ -577,4 +577,13 @@
+@@ -577,4 +577,15 @@
  	  By default, this symbol is enabled when ARCH_ULTRARISC is active,
  	  requiring no further configuration on that platform.
  
@@ -17,6 +17,8 @@ Wi-Fi-populated board device trees.
 +	bool "ZTE ZX279133 / ZX279132 PCIe controller (host mode)"
 +	depends on OF && (ARM64 || COMPILE_TEST)
 +	depends on PCI_MSI
++	select IRQ_MSI_LIB
++	select IRQ_FASTEOI_HIERARCHY_HANDLERS
 +	select PCIE_DW_HOST
 +	help
 +	  Say Y here to enable DesignWare PCIe Root Complex and MSI controller
@@ -35,7 +37,7 @@ Wi-Fi-populated board device trees.
  # pci_root.c driver but don't support standard ECAM config access.
 --- /dev/null
 +++ b/drivers/pci/controller/dwc/pcie-zx279133.c
-@@ -0,0 +1,1267 @@
+@@ -0,0 +1,1281 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PCIe Root Complex and MSI controller driver for ZTE ZX279133 / ZX279132 SoCs
@@ -62,7 +64,6 @@ Wi-Fi-populated board device trees.
 +#include <linux/iopoll.h>
 +#include <linux/irq.h>
 +#include <linux/clk.h>
-+#include <linux/irqchip/chained_irq.h>
 +#include <linux/irqchip/irq-msi-lib.h>
 +#include <linux/irqdomain.h>
 +#include <linux/kernel.h>
@@ -120,21 +121,20 @@ Wi-Fi-populated board device trees.
 +#define ZX_TOP_RESET_CTRL		0x0060
 +#define ZX_TOP_PCIE_PHY_RSTN		BIT(6)
 +
++/* ZX279133 ZXIC MSI glue registers in RC DBI window */
++#define ZX_PCIE_DBI_MSI_ADDR_LO		0x0054
++#define ZX_PCIE_DBI_MSI_ADDR_HI		0x0058
++#define ZX_PCIE_DBI_MSI_CTRL		0x005c
++#define ZX_PCIE_DBI_MSI_ENABLE		0x0060
++
 +/* DBI Link Control 2 offset (PCIe cap @ 0x70 + PCI_EXP_LNKCTL2 0x30) */
 +#define ZX_PCIE_DBI_LNKCTL2		0x00a0
 +#define ZX_PCIE_DBI_LNKCTL2_TLS_MASK	GENMASK(3, 0)
 +
-+/* ZX279132-specific Gen3 equalization preset DBI values */
++/* Gen3 equalization preset DBI values (ZX279132 and ZX279133 Gen3) */
 +#define ZX132_PORT_FORCE_VAL		0x00400004
 +#define ZX132_GEN3_EQ_PSET_MASK		0x00ffff00
 +#define ZX132_GEN3_EQ_PSET_VAL		0x00002200
-+
-+struct zx279133_msi;
-+
-+struct zx279133_msi_slot {
-+	struct zx279133_msi	*msi;
-+	u32			vec;
-+};
 +
 +struct zx279133_msi {
 +	struct device		*dev;
@@ -142,12 +142,12 @@ Wi-Fi-populated board device trees.
 +	phys_addr_t		vector_phys;
 +	u32			num_vectors;
 +	u32			irq_mask;
++	u32			vec_enable;
++	bool			is_zx279132;
 +	raw_spinlock_t		lock;
 +	DECLARE_BITMAP(used, ZX_MSI_MAX_VECTORS);
 +	struct irq_domain	*domain;
 +	u32			spi_num[ZX_MSI_MAX_VECTORS];
-+	int			virq[ZX_MSI_MAX_VECTORS];
-+	struct zx279133_msi_slot slots[ZX_MSI_MAX_VECTORS];
 +};
 +
 +struct zx279133_pcie_soc_data {
@@ -163,6 +163,7 @@ Wi-Fi-populated board device trees.
 +	void __iomem		*spimode_base;
 +	struct clk		*pclk;
 +	struct clk		*cci_aclk;
++	struct clk		*ref_clk;
 +	struct reset_control	*phy_rst;
 +	phys_addr_t		csr_phys;
 +	phys_addr_t		msi_phys;
@@ -321,45 +322,6 @@ Wi-Fi-populated board device trees.
 +	return res;
 +}
 +
-+#ifdef CONFIG_SMP
-+static void zx279133_irq_noop(struct irq_data *d)
-+{
-+}
-+
-+static int zx279133_msi_set_affinity(struct irq_data *d,
-+				     const struct cpumask *mask, bool force)
-+{
-+	struct zx279133_msi *msi = irq_data_get_irq_chip_data(d);
-+	struct irq_data *parent;
-+
-+	if (d->hwirq >= msi->num_vectors || msi->virq[d->hwirq] <= 0)
-+		return -EINVAL;
-+
-+	parent = irq_get_irq_data(msi->virq[d->hwirq]);
-+	if (!parent || !parent->chip || !parent->chip->irq_set_affinity)
-+		return -EINVAL;
-+
-+	return parent->chip->irq_set_affinity(parent, mask, force);
-+}
-+#endif
-+
-+static bool zx279133_init_dev_msi_info(struct device *dev,
-+				       struct irq_domain *domain,
-+				       struct irq_domain *real_parent,
-+				       struct msi_domain_info *info)
-+{
-+	if (!msi_lib_init_dev_msi_info(dev, domain, real_parent, info))
-+		return false;
-+
-+#ifdef CONFIG_SMP
-+	info->chip->irq_ack = zx279133_irq_noop;
-+	info->chip->irq_pre_redirect = irq_chip_pre_redirect_parent;
-+#else
-+	info->chip->irq_ack = irq_chip_ack_parent;
-+#endif
-+	return true;
-+}
-+
 +#define ZX_MSI_FLAGS_REQUIRED	(MSI_FLAG_USE_DEF_DOM_OPS | \
 +				 MSI_FLAG_USE_DEF_CHIP_OPS | \
 +				 MSI_FLAG_PCI_MSI_MASK_PARENT)
@@ -370,9 +332,10 @@ Wi-Fi-populated board device trees.
 +static const struct msi_parent_ops zx279133_msi_parent_ops = {
 +	.required_flags		= ZX_MSI_FLAGS_REQUIRED,
 +	.supported_flags	= ZX_MSI_FLAGS_SUPPORTED,
++	.chip_flags		= MSI_CHIP_FLAG_SET_ACK | MSI_CHIP_FLAG_SET_EOI,
 +	.bus_select_token	= DOMAIN_BUS_PCI_MSI,
 +	.prefix			= "ZX-MSI-",
-+	.init_dev_msi_info	= zx279133_init_dev_msi_info,
++	.init_dev_msi_info	= msi_lib_init_dev_msi_info,
 +};
 +
 +static void zx279133_msi_compose_msg(struct irq_data *d, struct msi_msg *msg)
@@ -384,61 +347,71 @@ Wi-Fi-populated board device trees.
 +	msg->data = d->hwirq;
 +}
 +
-+static void zx279133_msi_mask(struct irq_data *d)
-+{
-+	struct zx279133_msi *msi = irq_data_get_irq_chip_data(d);
-+	unsigned long flags;
-+
-+	raw_spin_lock_irqsave(&msi->lock, flags);
-+	msi->irq_mask |= BIT(d->hwirq);
-+	if (msi->pci)
-+		dw_pcie_writel_dbi(msi->pci, PCIE_MSI_INTR0_MASK, msi->irq_mask);
-+	raw_spin_unlock_irqrestore(&msi->lock, flags);
-+}
-+
-+static void zx279133_msi_unmask(struct irq_data *d)
-+{
-+	struct zx279133_msi *msi = irq_data_get_irq_chip_data(d);
-+	unsigned long flags;
-+
-+	raw_spin_lock_irqsave(&msi->lock, flags);
-+	msi->irq_mask &= ~BIT(d->hwirq);
-+	if (msi->pci)
-+		dw_pcie_writel_dbi(msi->pci, PCIE_MSI_INTR0_MASK, msi->irq_mask);
-+	raw_spin_unlock_irqrestore(&msi->lock, flags);
-+}
-+
 +static void zx279133_msi_ack(struct irq_data *d)
 +{
 +	struct zx279133_msi *msi = irq_data_get_irq_chip_data(d);
 +	struct dw_pcie *pci = READ_ONCE(msi->pci);
 +
-+	if (pci)
++	if (pci) {
 +		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_STATUS, BIT(d->hwirq));
++		/* Flush posted AXI W1C write before level-triggered SPI EOI */
++		(void)dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS);
++	}
 +}
 +
 +static struct irq_chip zx279133_msi_bottom_chip = {
 +	.name			= "ZX279133-MSI",
-+	.irq_compose_msi_msg	= zx279133_msi_compose_msg,
-+	.irq_mask		= zx279133_msi_mask,
-+	.irq_unmask		= zx279133_msi_unmask,
-+#ifdef CONFIG_SMP
-+	.irq_ack		= zx279133_irq_noop,
-+	.irq_pre_redirect	= zx279133_msi_ack,
-+	.irq_set_affinity	= zx279133_msi_set_affinity,
-+#else
 +	.irq_ack		= zx279133_msi_ack,
-+#endif
++	.irq_mask		= irq_chip_mask_parent,
++	.irq_unmask		= irq_chip_unmask_parent,
++	.irq_eoi		= irq_chip_eoi_parent,
++	.irq_set_affinity	= irq_chip_set_affinity_parent,
++	.irq_compose_msi_msg	= zx279133_msi_compose_msg,
 +};
++
++static void zx279133_msi_release_vectors(struct zx279133_msi *msi,
++					 unsigned int bit,
++					 unsigned int nr_irqs)
++{
++	struct dw_pcie *pci;
++	unsigned long flags;
++	u32 mask = GENMASK(bit + nr_irqs - 1, bit);
++
++	raw_spin_lock_irqsave(&msi->lock, flags);
++	msi->irq_mask |= mask;
++	msi->vec_enable &= ~mask;
++	pci = READ_ONCE(msi->pci);
++	if (pci) {
++		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK, msi->irq_mask);
++		if (!msi->is_zx279132)
++			dw_pcie_writel_dbi(pci, ZX_PCIE_DBI_MSI_ENABLE,
++					   msi->vec_enable);
++		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_STATUS, mask);
++		(void)dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS);
++	}
++	bitmap_release_region(msi->used, bit, order_base_2(nr_irqs));
++	raw_spin_unlock_irqrestore(&msi->lock, flags);
++}
 +
 +static int zx279133_msi_domain_alloc(struct irq_domain *domain,
 +				     unsigned int virq, unsigned int nr_irqs,
 +				     void *args)
 +{
 +	struct zx279133_msi *msi = domain->host_data;
++	struct irq_fwspec fwspec = {
++		.fwnode = domain->parent->fwnode,
++		.param_count = 3,
++		.param = { 0, 0, IRQ_TYPE_LEVEL_HIGH },
++	};
++	struct irq_data *parent_data;
++	struct dw_pcie *pci;
 +	unsigned long flags;
 +	unsigned int i;
-+	int bit;
++	int bit, ret;
++	u32 mask;
++
++	if (!is_power_of_2(nr_irqs) || nr_irqs > msi->num_vectors)
++		return -EINVAL;
 +
 +	raw_spin_lock_irqsave(&msi->lock, flags);
 +	bit = bitmap_find_free_region(msi->used, msi->num_vectors,
@@ -449,12 +422,49 @@ Wi-Fi-populated board device trees.
 +		return -ENOSPC;
 +
 +	for (i = 0; i < nr_irqs; i++) {
++		fwspec.param[1] = msi->spi_num[bit + i];
++		ret = irq_domain_alloc_irqs_parent(domain, virq + i, 1, &fwspec);
++		if (ret)
++			goto err_free_parent;
++
++		parent_data = irq_domain_get_irq_data(domain->parent, virq + i);
++		if (parent_data && parent_data->chip &&
++		    parent_data->chip->irq_set_type) {
++			ret = parent_data->chip->irq_set_type(parent_data,
++							      IRQ_TYPE_LEVEL_HIGH);
++			if (ret) {
++				i++;
++				goto err_free_parent;
++			}
++		}
++
 +		irq_domain_set_info(domain, virq + i, bit + i,
 +				    &zx279133_msi_bottom_chip, msi,
-+				    handle_edge_irq, NULL, NULL);
++				    handle_fasteoi_ack_irq, NULL, NULL);
 +	}
 +
++	mask = GENMASK(bit + nr_irqs - 1, bit);
++	raw_spin_lock_irqsave(&msi->lock, flags);
++	msi->irq_mask &= ~mask;
++	msi->vec_enable |= mask;
++	pci = READ_ONCE(msi->pci);
++	if (pci) {
++		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_STATUS, mask);
++		(void)dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS);
++		if (!msi->is_zx279132)
++			dw_pcie_writel_dbi(pci, ZX_PCIE_DBI_MSI_ENABLE,
++					   msi->vec_enable);
++		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK, msi->irq_mask);
++	}
++	raw_spin_unlock_irqrestore(&msi->lock, flags);
++
 +	return 0;
++
++err_free_parent:
++	if (i > 0)
++		irq_domain_free_irqs_parent(domain, virq, i);
++	zx279133_msi_release_vectors(msi, bit, nr_irqs);
++	return ret;
 +}
 +
 +static void zx279133_msi_domain_free(struct irq_domain *domain,
@@ -462,35 +472,16 @@ Wi-Fi-populated board device trees.
 +{
 +	struct irq_data *d = irq_domain_get_irq_data(domain, virq);
 +	struct zx279133_msi *msi = domain->host_data;
-+	unsigned long flags;
 +
-+	raw_spin_lock_irqsave(&msi->lock, flags);
-+	bitmap_release_region(msi->used, d->hwirq, order_base_2(nr_irqs));
-+	raw_spin_unlock_irqrestore(&msi->lock, flags);
++	irq_domain_free_irqs_parent(domain, virq, nr_irqs);
++	zx279133_msi_release_vectors(msi, d->hwirq, nr_irqs);
 +}
 +
 +static const struct irq_domain_ops zx279133_msi_domain_ops = {
++	.select	= msi_lib_irq_domain_select,
 +	.alloc	= zx279133_msi_domain_alloc,
 +	.free	= zx279133_msi_domain_free,
 +};
-+
-+static void zx279133_msi_isr(struct irq_desc *desc)
-+{
-+	struct zx279133_msi_slot *slot = irq_desc_get_handler_data(desc);
-+	struct zx279133_msi *msi = slot->msi;
-+	struct irq_chip *chip = irq_desc_get_chip(desc);
-+	struct dw_pcie *pci = READ_ONCE(msi->pci);
-+	u32 bit = BIT(slot->vec);
-+
-+	chained_irq_enter(chip, desc);
-+
-+	if (pci && (dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS) & bit)) {
-+		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_STATUS, bit);
-+		generic_handle_demux_domain_irq(msi->domain, slot->vec);
-+	}
-+
-+	chained_irq_exit(chip, desc);
-+}
 +
 +static int zx279133_msi_probe(struct platform_device *pdev)
 +{
@@ -501,7 +492,6 @@ Wi-Fi-populated board device trees.
 +	struct resource *res;
 +	struct irq_domain_info info = {};
 +	int count, ret;
-+	u32 i;
 +
 +	msi = devm_kzalloc(dev, sizeof(*msi), GFP_KERNEL);
 +	if (!msi)
@@ -517,69 +507,55 @@ Wi-Fi-populated board device trees.
 +	msi->vector_phys = res->start;
 +
 +	count = of_property_count_u32_elems(np, "msi_num");
-+	if (count <= 0)
-+		return dev_err_probe(dev, -EINVAL, "missing msi_num array\n");
-+	msi->num_vectors = min_t(u32, count, ZX_MSI_MAX_VECTORS);
++	if (count > 0) {
++		msi->num_vectors = min_t(u32, count, ZX_MSI_MAX_VECTORS);
++		ret = of_property_read_u32_array(np, "msi_num", msi->spi_num,
++						 msi->num_vectors);
++		if (ret)
++			return ret;
++		gic_np = of_irq_find_parent(np);
++		if (!gic_np)
++			return -ENODEV;
++	} else {
++		struct of_phandle_args args;
++		u32 span, i;
 +
-+	ret = of_property_read_u32_array(np, "msi_num", msi->spi_num,
-+					 msi->num_vectors);
-+	if (ret)
-+		return ret;
++		ret = of_parse_phandle_with_args(np, "msi-ranges",
++						 "#interrupt-cells", 0, &args);
++		if (ret)
++			return dev_err_probe(dev, -EINVAL,
++					     "missing msi_num or msi-ranges\n");
++		gic_np = args.np;
++		if (args.args_count != 3 || args.args[0] != 0) {
++			of_node_put(gic_np);
++			return -EINVAL;
++		}
++		ret = of_property_read_u32_index(np, "msi-ranges", 4, &span);
++		if (ret || !span)
++			span = ZX_MSI_MAX_VECTORS;
++		msi->num_vectors = min_t(u32, span, ZX_MSI_MAX_VECTORS);
++		for (i = 0; i < msi->num_vectors; i++)
++			msi->spi_num[i] = args.args[1] + i;
++	}
 +
-+	gic_np = of_irq_find_parent(np);
-+	if (!gic_np)
-+		return -ENODEV;
++	info.parent = irq_find_host(gic_np);
++	of_node_put(gic_np);
++	if (!info.parent)
++		return -EPROBE_DEFER;
 +
 +	info.fwnode = dev_fwnode(dev);
 +	info.ops = &zx279133_msi_domain_ops;
 +	info.size = msi->num_vectors;
 +	info.host_data = msi;
++	info.dev = dev;
 +
 +	msi->domain = msi_create_parent_irq_domain(&info,
 +						   &zx279133_msi_parent_ops);
-+	if (!msi->domain) {
-+		of_node_put(gic_np);
++	if (!msi->domain)
 +		return -ENOMEM;
-+	}
 +
-+	for (i = 0; i < msi->num_vectors; i++) {
-+		struct irq_fwspec fwspec = {};
-+
-+		fwspec.fwnode = of_fwnode_handle(gic_np);
-+		fwspec.param_count = 3;
-+		fwspec.param[0] = 0; /* GIC_SPI */
-+		fwspec.param[1] = msi->spi_num[i];
-+		fwspec.param[2] = IRQ_TYPE_LEVEL_HIGH;
-+
-+		msi->virq[i] = irq_create_fwspec_mapping(&fwspec);
-+		if (msi->virq[i] <= 0) {
-+			dev_err(dev, "failed to map MSI SPI %u\n",
-+				msi->spi_num[i]);
-+			ret = -EINVAL;
-+			goto err_cleanup;
-+		}
-+
-+		msi->slots[i].msi = msi;
-+		msi->slots[i].vec = i;
-+		irq_set_chained_handler_and_data(msi->virq[i], zx279133_msi_isr,
-+						 &msi->slots[i]);
-+	}
-+
-+	of_node_put(gic_np);
 +	platform_set_drvdata(pdev, msi);
 +	return 0;
-+
-+err_cleanup:
-+	while (i > 0) {
-+		i--;
-+		if (msi->virq[i] > 0) {
-+			irq_set_chained_handler_and_data(msi->virq[i], NULL, NULL);
-+			irq_dispose_mapping(msi->virq[i]);
-+		}
-+	}
-+	irq_domain_remove(msi->domain);
-+	of_node_put(gic_np);
-+	return ret;
 +}
 +
 +static const struct of_device_id zx279133_msi_of_match[] = {
@@ -607,6 +583,7 @@ Wi-Fi-populated board device trees.
 +		return;
 +
 +	reset_control_assert(pcie->phy_rst);
++	clk_disable_unprepare(pcie->ref_clk);
 +	clk_disable_unprepare(pcie->cci_aclk);
 +	clk_disable_unprepare(pcie->pclk);
 +	pcie->hw_powered = false;
@@ -626,12 +603,18 @@ Wi-Fi-populated board device trees.
 +	if (pcie->hw_powered)
 +		return 0;
 +
-+	if (pcie->pclk || pcie->cci_aclk) {
++	if (pcie->pclk || pcie->cci_aclk || pcie->ref_clk) {
 +		ret = clk_prepare_enable(pcie->pclk);
 +		if (ret)
 +			return ret;
 +		ret = clk_prepare_enable(pcie->cci_aclk);
 +		if (ret) {
++			clk_disable_unprepare(pcie->pclk);
++			return ret;
++		}
++		ret = clk_prepare_enable(pcie->ref_clk);
++		if (ret) {
++			clk_disable_unprepare(pcie->cci_aclk);
 +			clk_disable_unprepare(pcie->pclk);
 +			return ret;
 +		}
@@ -649,6 +632,7 @@ Wi-Fi-populated board device trees.
 +	if (pcie->phy_rst) {
 +		ret = reset_control_deassert(pcie->phy_rst);
 +		if (ret) {
++			clk_disable_unprepare(pcie->ref_clk);
 +			clk_disable_unprepare(pcie->cci_aclk);
 +			clk_disable_unprepare(pcie->pclk);
 +			return ret;
@@ -833,7 +817,12 @@ Wi-Fi-populated board device trees.
 +		return;
 +	}
 +
-+	/* Hold both ZX279133 PCIe PERST# lines low before resetting shared SerDes */
++	/*
++	 * Assert both ZX279133 SYSCTRL controller/PHY enable bits low before
++	 * pulsing shared PHY reset, then release BOTH (0x40 and 0x48 BIT(0))
++	 * before SerDes lock and DBI access so single-RC (pcie0-only) boards
++	 * never leave the shared PHY enable bit at 0x48 stuck at 0.
++	 */
 +	val = readl(pcie->sys_base + ZX_SYS_PCIE0_PERST);
 +	writel(val & ~ZX_SYS_PERST_RELEASE, pcie->sys_base + ZX_SYS_PCIE0_PERST);
 +	val = readl(pcie->sys_base + ZX_SYS_PCIE_2000_PERST);
@@ -841,6 +830,16 @@ Wi-Fi-populated board device trees.
 +
 +	/* Pulse TOPCRM + 0x60 BIT(6) low 500 us -> high 500 us */
 +	zx279133_pcie_phy_reset_pulse(pcie, 0, 0);
++
++	val = readl(pcie->sys_base + ZX_SYS_PCIE0_PERST);
++	writel(val | ZX_SYS_PERST_RELEASE, pcie->sys_base + ZX_SYS_PCIE0_PERST);
++	val = readl(pcie->sys_base + ZX_SYS_PCIE_2000_PERST);
++	writel(val | ZX_SYS_PERST_RELEASE, pcie->sys_base + ZX_SYS_PCIE_2000_PERST);
++
++	/* Keep LTSSM disabled on this RC until start_link() */
++	val = readl(pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
++	writel(val & ~ZX_PCIE_CSR_LTSSM_EN,
++	       pcie->csr_base + ZX_PCIE_CSR_APP_CTRL);
 +
 +	if (pcie->pci.num_lanes == 2) {
 +		tbl = zx279133_serdes_1x2_tbl;
@@ -857,15 +856,15 @@ Wi-Fi-populated board device trees.
 +
 +	val = readl(pcie->phy_base + 0x000);
 +	writel(val | 0x00000808, pcie->phy_base + 0x000);
-+	usleep_range(100, 150);
++	msleep(10);
 +
 +	val = readl(pcie->phy_base + 0x000);
 +	writel(val | 0x00000707, pcie->phy_base + 0x000);
-+	usleep_range(5000, 6000);
++	msleep(100);
 +
 +	/* Bounded poll for PHY ready bits clearing in CSR + 0x10cc */
 +	ret = readl_poll_timeout(pcie->csr_base + ZX_PCIE_CSR_PHY_STATUS,
-+				 val, (val & lock_mask) == 0, 100, 20000);
++				 val, (val & lock_mask) == 0, 1000, 100000);
 +	if (ret)
 +		dev_warn(pcie->pci.dev,
 +			 "PCIe SerDes status 0x%08x did not clear 0x%x\n",
@@ -880,7 +879,7 @@ Wi-Fi-populated board device trees.
 +	struct dw_pcie *pci = &pcie->pci;
 +	struct zx279133_msi *msi = pcie->msi;
 +	u64 target;
-+	u32 mask;
++	u32 mask, vec_en;
 +	unsigned long flags;
 +
 +	if (!msi)
@@ -890,20 +889,28 @@ Wi-Fi-populated board device trees.
 +	writel(0xffffffff, pcie->sys_base + (target & 0xffff));
 +
 +	raw_spin_lock_irqsave(&msi->lock, flags);
++	msi->is_zx279132 = pcie->is_zx279132;
 +	WRITE_ONCE(msi->pci, pci);
 +	mask = msi->irq_mask;
++	vec_en = msi->vec_enable;
 +	raw_spin_unlock_irqrestore(&msi->lock, flags);
 +
 +	dw_pcie_dbi_ro_wr_en(pci);
++	if (!pcie->is_zx279132) {
++		dw_pcie_writel_dbi(pci, ZX_PCIE_DBI_MSI_ADDR_LO,
++				   lower_32_bits(target));
++		dw_pcie_writel_dbi(pci, ZX_PCIE_DBI_MSI_ADDR_HI,
++				   upper_32_bits(target));
++		dw_pcie_writel_dbi(pci, ZX_PCIE_DBI_MSI_CTRL, 1);
++		dw_pcie_writel_dbi(pci, ZX_PCIE_DBI_MSI_ENABLE, vec_en);
++	}
 +	dw_pcie_writel_dbi(pci, PCIE_MSI_ADDR_LO, lower_32_bits(target));
 +	dw_pcie_writel_dbi(pci, PCIE_MSI_ADDR_HI, upper_32_bits(target));
-+	dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_ENABLE, 0xffffffff);
++	dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_STATUS, U32_MAX);
++	(void)dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS);
++	dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_ENABLE, U32_MAX);
 +	dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK, mask);
 +	dw_pcie_dbi_ro_wr_dis(pci);
-+
-+	/* Root Port itself uses GIC INTx/linkdown SPIs; keep MSI vectors for EP */
-+	dw_pcie_remove_capability(pci, PCI_CAP_ID_MSI);
-+	dw_pcie_remove_capability(pci, PCI_CAP_ID_MSIX);
 +}
 +
 +static bool zx279133_pcie_link_up(struct dw_pcie *pci)
@@ -1009,7 +1016,7 @@ Wi-Fi-populated board device trees.
 +		writel(val | ZX_SYS_PERST_RELEASE,
 +		       pcie->sys_base + pcie->perst_off);
 +
-+		if (pcie->is_zx279132)
++		if (pcie->is_zx279132 || zx279133_phy_cold_boot)
 +			msleep(100);
 +		else
 +			usleep_range(10000, 12000);
@@ -1058,7 +1065,7 @@ Wi-Fi-populated board device trees.
 +	    target_speed >= 1 && target_speed <= 3)
 +		pci->max_link_speed = target_speed;
 +
-+	if (pcie->is_zx279132) {
++	if (pcie->is_zx279132 || pci->max_link_speed >= 3) {
 +		dw_pcie_dbi_ro_wr_en(pci);
 +		dw_pcie_writel_dbi(pci, PCIE_PORT_FORCE, ZX132_PORT_FORCE_VAL);
 +		val = dw_pcie_readl_dbi(pci, GEN3_EQ_CONTROL_OFF);
@@ -1069,6 +1076,10 @@ Wi-Fi-populated board device trees.
 +
 +	zx279133_pcie_program_spimode(pcie);
 +	zx279133_pcie_program_msi_hw(pcie);
++
++	/* Root Port itself uses GIC INTx/linkdown SPIs; keep MSI vectors for EP */
++	dw_pcie_remove_capability(pci, PCI_CAP_ID_MSI);
++	dw_pcie_remove_capability(pci, PCI_CAP_ID_MSIX);
 +	return 0;
 +}
 +
@@ -1209,6 +1220,11 @@ Wi-Fi-populated board device trees.
 +		return dev_err_probe(dev, PTR_ERR(pcie->cci_aclk),
 +				     "failed to get cci_aclk\n");
 +
++	pcie->ref_clk = devm_clk_get_optional(dev, "ref");
++	if (IS_ERR(pcie->ref_clk))
++		return dev_err_probe(dev, PTR_ERR(pcie->ref_clk),
++				     "failed to get ref clk\n");
++
 +	pcie->phy_rst = devm_reset_control_get_optional_shared(dev, "phy");
 +	if (IS_ERR(pcie->phy_rst))
 +		return dev_err_probe(dev, PTR_ERR(pcie->phy_rst),
@@ -1247,10 +1263,10 @@ Wi-Fi-populated board device trees.
 +		return ret;
 +
 +	/*
-+	 * On cold boot, slow MT7916 endpoint training (especially PCIe0) may
-+	 * complete just after initial bus scan; rescan once safely under lock.
++	 * On cold boot, slow Wi-Fi endpoint training may complete just after
++	 * initial bus scan; rescan once safely under lock.
 +	 */
-+	if (pcie->is_zx279132 && zx279133_phy_cold_boot &&
++	if (zx279133_phy_cold_boot &&
 +	    pci->pp.bridge && pci->pp.bridge->bus &&
 +	    zx279133_pcie_link_up(pci)) {
 +		pci_lock_rescan_remove();

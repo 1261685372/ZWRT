@@ -258,6 +258,31 @@
 				function = "pon_ben";
 				pins = "p2-2";
 			};
+
+			i2c1_pins: i2c1-pins {
+				function = "i2c1";
+				pins = "p0-8", "p0-9";
+			};
+
+			mdio0_pins: mdio0-pins {
+				function = "mdio0";
+				pins = "p2-10", "p2-11";
+			};
+
+			pcie0_pins: pcie0-pins {
+				function = "pcie0";
+				pins = "p4-2", "p4-3";
+			};
+
+			pcie1_pins: pcie1-pins {
+				function = "pcie1";
+				pins = "p4-4", "p4-5";
+			};
+
+			ssp0_pins: ssp0-pins {
+				function = "ssp0";
+				pins = "p1-0", "p1-1", "p1-2", "p1-3", "p1-4";
+			};
 		};
 
 		gpio0: gpio@10d10000 {
@@ -483,6 +508,20 @@
 			status = "disabled";
 		};
 
+		ssp0: spi@14f05000 {
+			compatible = "zte,zx279133-ssp";
+			reg = <0x0 0x14f05000 0x0 0x1000>;
+			clocks = <&lsp1_clk ZX279133_LSP1_CLK_SSP0_PCLK>,
+				 <&lsp1_clk ZX279133_LSP1_CLK_SSP0_WCLK>;
+			clock-names = "pclk", "wclk";
+			resets = <&lsp1_clk ZX279133_LSP1_RESET_SSP0>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&ssp0_pins>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		pwm: pwm@14f10000 {
 			compatible = "zte,zx279133-pwm";
 			reg = <0x0 0x14f10000 0x0 0x1000>;
@@ -550,7 +589,7 @@
 			reg = <0x0 0x14f0a000 0x0 0x1000>;
 			clocks = <&lsp1_clk ZX279133_LSP1_CLK_WDT1_PCLK>,
 				 <&lsp1_clk ZX279133_LSP1_CLK_WDT1_WCLK>;
-			clock-names = "pclk", "wclk";
+			clock-names = "pclk", "wdtclk";
 			zte,reset-controller = <&topcrm_wdt>;
 			zte,reset-offset = <0x0>;
 			zte,reset-mask = <0x20>;
