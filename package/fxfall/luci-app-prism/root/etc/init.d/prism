@@ -25,11 +25,25 @@ kill_stale_postup() {
 	fi
 }
 
+prism_core_pids() {
+	local p comm
+	for p in $(pgrep -f "[-][d] ${RUNTIME_DIR} [-][f] ${RUNTIME_DIR}/[c]onfig[.]yaml" 2>/dev/null || true); do
+		[ "$p" != "$$" ] && [ "$p" != "${PPID:-0}" ] || continue
+		if [ -r "/proc/$p/comm" ]; then
+			comm="$(cat "/proc/$p/comm" 2>/dev/null || true)"
+			case "$comm" in
+				sh|ash|bash|busybox|pgrep|pkill|prism-ctl|luci-sysupgrade*) continue ;;
+			esac
+		fi
+		printf '%s\n' "$p"
+	done
+}
+
 wait_core_stopped() {
 	local tun_dev pids i=0
 	tun_dev="$(uci -q get prism.config.tun_device || echo 'prism0')"
 	while [ "$i" -lt 6 ]; do
-		pids="$(pgrep -f "$RUNTIME_DIR/config.yaml" 2>/dev/null || true)"
+		pids="$(prism_core_pids)"
 		if [ -z "$pids" ] && [ ! -d "/sys/class/net/$tun_dev" ]; then
 			return 0
 		fi

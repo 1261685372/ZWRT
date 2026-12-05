@@ -27,6 +27,28 @@ TPROXY_FWMARK_HEX="0x163"
 TPROXY_RT_TABLE="2023"
 TPROXY_RT_PREF="2023"
 
+prism_core_pids() {
+	local p comm
+	for p in $(pgrep -f "[-][d] ${RUNTIME_DIR} [-][f] ${RUNTIME_DIR}/[c]onfig[.]yaml" 2>/dev/null || true); do
+		[ "$p" != "$$" ] && [ "$p" != "${PPID:-0}" ] || continue
+		if [ -r "/proc/$p/comm" ]; then
+			comm="$(cat "/proc/$p/comm" 2>/dev/null || true)"
+			case "$comm" in
+				sh|ash|bash|busybox|pgrep|pkill|prism-ctl|luci-sysupgrade*) continue ;;
+			esac
+		fi
+		printf '%s\n' "$p"
+	done
+}
+
+prism_core_pid() {
+	prism_core_pids | head -n 1
+}
+
+prism_core_running() {
+	[ -n "$(prism_core_pid)" ]
+}
+
 log_msg() {
 	logger -t prism "$*"
 	mkdir -p "$RUNTIME_DIR"
@@ -1564,7 +1586,7 @@ build_and_apply_firewall() {
 	if [ "$CFG_DNS_HIJACK" = "1" ]; then
 		check_flowproxy_conflict || return 1
 	fi
-	if ! pgrep -f "$RUNTIME_DIR/config.yaml" >/dev/null 2>&1; then
+	if ! prism_core_running; then
 		return 1
 	fi
 	[ -d "/sys/class/net/$CFG_TUN_DEV" ] || return 1
@@ -1911,7 +1933,7 @@ cmd_post_up() {
 	local ticks=0 lwait=0 pid="" idx="" seen_pid=0 fw_tries=0
 	log_msg "post-up: waiting for TUN interface $CFG_TUN_DEV"
 	while [ "$ticks" -lt 600 ]; do
-		pid="$(pgrep -f "$RUNTIME_DIR/config.yaml" 2>/dev/null | head -n 1 || true)"
+		pid="$(prism_core_pid)"
 		[ -n "$pid" ] && seen_pid=1
 		if [ -n "$pid" ] && [ -r "/sys/class/net/$CFG_TUN_DEV/ifindex" ]; then
 			if is_tun_dataplane_ready "$pid" "$lwait"; then
@@ -1961,7 +1983,7 @@ do_fw_heal_once() {
 	with_fw4_lock write_fw4_include_files "$eff_mode" || true
 
 	local pid=""
-	pid="$(pgrep -f "$RUNTIME_DIR/config.yaml" 2>/dev/null | head -n 1 || true)"
+	pid="$(prism_core_pid)"
 	if [ -z "$pid" ] || [ ! -d "/sys/class/net/$CFG_TUN_DEV" ]; then
 		return 0
 	fi
@@ -2021,7 +2043,7 @@ cmd_update_sub() {
 	mv -f "$tmp" "$CFG_PROFILE"
 	flush_reserved_mem
 	local reloaded=0
-	if pgrep -f "$RUNTIME_DIR/config.yaml" >/dev/null 2>&1; then
+	if prism_core_running; then
 		if /etc/init.d/prism reload >/dev/null 2>&1; then
 			reloaded=1
 		fi
@@ -2079,7 +2101,7 @@ cmd_apply_profile() {
 	rm -f "$stage_file"
 	flush_reserved_mem >/dev/null 2>&1 || true
 
-	if [ "$reload_flag" = "1" ] && pgrep -f "$RUNTIME_DIR/config.yaml" >/dev/null 2>&1; then
+	if [ "$reload_flag" = "1" ] && prism_core_running; then
 		if /etc/init.d/prism reload >/dev/null 2>&1; then
 			reloaded=1
 		fi
@@ -2645,7 +2667,7 @@ cmd_install_core() {
 	clear_last_error
 	log_msg "installed uploaded core${orig_name:+ ($orig_name)} -> $target_bin [$STAGE_CORE_VER]"
 
-	if [ "$restart_flag" = "1" ] && pgrep -f "$RUNTIME_DIR/config.yaml" >/dev/null 2>&1; then
+	if [ "$restart_flag" = "1" ] && prism_core_running; then
 		if /etc/init.d/prism restart >/dev/null 2>&1; then
 			restarted=1
 		fi
@@ -3016,7 +3038,7 @@ run_core_download_pipeline() {
 	clear_last_error
 	log_msg "downloaded core (${EFF_GH_REPO}@${GH_REL_TAG} via ${GH_REL_SOURCE}) -> $target_bin [$STAGE_CORE_VER]"
 
-	if [ "$restart_flag" = "1" ] && pgrep -f "$RUNTIME_DIR/config.yaml" >/dev/null 2>&1; then
+	if [ "$restart_flag" = "1" ] && prism_core_running; then
 		[ "$async_mode" = "1" ] && write_core_dl_status "running" "restarting" 1 "" "" "$STAGE_CORE_VER" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO"
 		if /etc/init.d/prism restart >/dev/null 2>&1; then
 			restarted=1
@@ -3256,7 +3278,7 @@ cmd_diag() {
 	printf 'UCI enabled=%s mode=%s tun=%s stack=%s ctrl_port=%s override=%s\n' \
 		"$CFG_ENABLED" "$CFG_MODE" "$CFG_TUN_DEV" "$CFG_TUN_STACK" "$CFG_CTRL_PORT" "$CFG_OVERRIDE"
 	printf 'Core bin: %s\n' "$(resolve_core_bin || echo 'NOT FOUND')"
-	printf 'Core PID: %s\n' "$(pgrep -f "$RUNTIME_DIR/config.yaml" 2>/dev/null | tr '\n' ' ' || echo 'NONE')"
+	printf 'Core PID: %s\n' "$(prism_core_pids | tr '\n' ' ' || echo 'NONE')"
 	printf 'Port %s listening: %s\n' "$CFG_CTRL_PORT" "$(is_tcp_port_listening "$CFG_CTRL_PORT" && echo 'YES' || echo 'NO')"
 	printf 'Local UI index.html: %s\n' "$( [ -f "$CFG_STORAGE/ui/index.html" ] && echo 'PRESENT' || echo 'MISSING' )"
 	printf '/dev/net/tun: %s\n' "$(ls -l /dev/net/tun 2>&1 || true)"
@@ -3305,7 +3327,7 @@ cmd_diag() {
 cmd_status() {
 	load_uci_cfg
 	local running=0 pid="" core_bin="" core_ver="" core_bytes=0 npu_raw="" mem_json="{}" ctrl_up=0 ui_ok=0 last_err=""
-	pid="$(pgrep -f "$RUNTIME_DIR/config.yaml" 2>/dev/null | head -n 1 || true)"
+	pid="$(prism_core_pid)"
 	[ -n "$pid" ] && running=1
 
 	if core_bin="$(resolve_core_bin)"; then
