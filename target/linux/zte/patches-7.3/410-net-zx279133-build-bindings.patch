@@ -3,7 +3,7 @@ Subject: [PATCH] net: zte: wire up ZX279133 Kconfig, Makefile and DT bindings
 ---
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/net/zte,zx279133-nppt.yaml
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,293 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -131,6 +131,18 @@ Subject: [PATCH] net: zte: wire up ZX279133 Kconfig, Makefile and DT bindings
 +    $ref: /schemas/types.yaml#/definitions/phandle
 +    description: Syscon containing the two IDM CCI access-control words
 +
++  zte,woe-ext-desc-32b:
++    type: boolean
++    description: Configure QMG early partition for 32-byte extended WOE descriptors
++
++  zte,companion-port:
++    type: boolean
++    description: Primary XMAC0 connects to a 4-byte tagged companion switch (UNI57)
++
++  zte,companion-miniolt:
++    type: boolean
++    description: Expose companion 0x0701 OMCI management netdev (mini-olt)
++
 +  ethernet-lan-cpu:
 +    type: object
 +    description: Dedicated DSA conduit netdev for the XMAC0 LAN path
@@ -172,6 +184,15 @@ Subject: [PATCH] net: zte: wire up ZX279133 Kconfig, Makefile and DT bindings
 +      opsd-gpios:
 +        maxItems: 1
 +        description: Optical module signal-detect input
++      zte,keep-txp-gpio-mux:
++        type: boolean
++        description: Preserve TX power pin as GPIO instead of switching to pon_ben mux
++      zte,defer-tx-until-configured:
++        type: boolean
++        description: Keep optical TX disabled until PON credentials are applied and link is up
++      zte,gpon-serdes-a0:
++        $ref: /schemas/types.yaml#/definitions/uint32
++        description: Optional override value for GPON SerDes profile register +0xa0
 +    required:
 +      - compatible
 +      - txp-gpios

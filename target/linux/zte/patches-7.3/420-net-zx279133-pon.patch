@@ -296,7 +296,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +#endif /* _UAPI_LINUX_ZTE_PON_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-pon.c
-@@ -0,0 +1,8098 @@
+@@ -0,0 +1,8169 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 Native Optical PON Driver (npu-pon.ko, ABI v2.0)
@@ -426,6 +426,10 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	u8 pon_mode;
 +	bool pon_initialized;
 +	bool disabled;
++	bool keep_txp_gpio_mux;
++	bool defer_tx_until_configured;
++	bool has_gpon_serdes_a0;
++	u32 gpon_serdes_a0;
 +	bool tx_enabled;
 +	bool tx_power_configured;
 +	bool emergency_stop;
@@ -1175,12 +1179,22 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	wake_up_interruptible_all(&g_zte_pon_waitq);
 +}
 +
++static bool zx279133_pon_activation_allowed(const struct zx279133_pon *pon)
++{
++	if (!pon)
++		return false;
++	if (!pon->defer_tx_until_configured)
++		return true;
++	return (pon->eth->datapath_users & ZX279133_DATAPATH_USER_PON) &&
++	       pon->pon_sn[0];
++}
++
 +static u32 zx279133_pon_target_irq_mask(const struct zx279133_pon *pon)
 +{
 +	bool use_lp_rx = READ_ONCE(omci_rx_mode) != 0;
 +
 +	if (!pon || pon->irq <= 0 || pon->stopping || pon->disabled ||
-+	    !pon->pon_initialized)
++	    !pon->pon_initialized || !zx279133_pon_activation_allowed(pon))
 +		return 0;
 +
 +	switch (pon->pon_mode) {
@@ -1254,6 +1268,11 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +
 +static void zx279133_pon_set_tx_power(struct zx279133_pon *pon, bool enable)
 +{
++	if (pon->defer_tx_until_configured && enable)
++		enable = pon->pon_initialized && !pon->disabled &&
++			 !pon->emergency_stop &&
++			 zx279133_pon_activation_allowed(pon);
++
 +	if (pon->tx_power_configured && pon->tx_enabled == enable)
 +		return;
 +
@@ -1294,7 +1313,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +		return;
 +	}
 +
-+	if (pon->pinctrl_base) {
++	if (pon->pinctrl_base && !pon->keep_txp_gpio_mux) {
 +		u32 val;
 +
 +		/* p2-2 (bank 2 @ +0x08, bit 4): mux 0 = pon_ben */
@@ -1308,12 +1327,12 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	pon->tx_power_configured = true;
 +}
 +
-+static void zx279133_pon_clk_enable(struct zx279133_pon *pon)
++static void zx279133_pon_clk_enable(struct zx279133_pon *pon, bool enable_tx)
 +{
 +	u32 val, mux_mask;
 +	bool changed = false;
 +
-+	if (!pon->disabled && !pon->emergency_stop && !pon->tx_enabled)
++	if (enable_tx && !pon->disabled && !pon->emergency_stop && !pon->tx_enabled)
 +		zx279133_pon_set_tx_power(pon, true);
 +
 +	if (pon->is_zx279132) {
@@ -1793,7 +1812,8 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +		      pon->pon_mode == ZTE_PON_MODE_XGSPON);
 +	unsigned int idx;
 +
-+	zx279133_pon_set_tx_power(pon, !pon->disabled && !pon->emergency_stop);
++	if (!pon->defer_tx_until_configured || pon->tx_enabled)
++		zx279133_pon_set_tx_power(pon, !pon->disabled && !pon->emergency_stop);
 +	if (xgmac) {
 +		zx279133_pon_set_upstream(pon, false);
 +		zx279133_pon_set_sn_alloc_en(pon, !pon->emergency_stop &&
@@ -1952,7 +1972,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	    pon->pon_mode != ZTE_PON_MODE_XGSPON)
 +		return;
 +
-+	zx279133_pon_clk_enable(pon);
++	zx279133_pon_clk_enable(pon, true);
 +	rx_stat = readl(pon->pon_serdes_base + 0xe4);
 +	ds_synced = zx279133_pon_ds_synced(pon, &sync_reg, rx_stat);
 +
@@ -3137,11 +3157,27 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	}
 +}
 +
++static void zx279133_pon_write_serdes_profile(struct zx279133_pon *pon,
++					      const u32 *profile,
++					      bool override_a0)
++{
++	unsigned int i;
++
++	for (i = 0; i < 49; i++) {
++		u32 reg_val = profile[i];
++
++		if (override_a0 && i == 40)
++			reg_val = pon->gpon_serdes_a0;
++		writel(reg_val, pon->pon_serdes_base + i * 4);
++	}
++}
++
 +static int zx279133_pon_hw_init(struct zx279133_pon *pon, u8 mode, bool force)
 +{
 +	const u32 *profile;
 +	u32 cfg0, cfg1, val, mac_mode, saved_mux, saved_cfg0;
 +	bool keep_profile;
++	bool factory_gpon = pon->has_gpon_serdes_a0 && mode == ZTE_PON_MODE_GPON;
 +	unsigned int attempt, i;
 +	int ret = 0;
 +
@@ -3149,12 +3185,14 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	pon->init_stage = "pll";
 +	pon->init_errno = 0;
 +	pon->first_pll_status = 0;
++	if (pon->defer_tx_until_configured)
++		zx279133_pon_set_tx_power(pon, false);
 +	if (pon->pon_initialized)
 +		zx279133_pon_reset_activation(pon);
 +	zx279133_pon_epon_usch_quiesce(pon, false);
 +	WRITE_ONCE(pon->pon_initialized, false);
 +	zx279133_pon_apply_irq_mask(pon);
-+	zx279133_pon_clk_enable(pon);
++	zx279133_pon_clk_enable(pon, !pon->defer_tx_until_configured);
 +	saved_mux = readl(pon->topcrm_base + 0x0c);
 +	saved_cfg0 = readl(pon->topcrm_base + 0xc0);
 +
@@ -3268,7 +3306,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +		pon->serdes_sequence = keep_profile ? "retained" : "primary";
 +		for (attempt = 0; !keep_profile &&
 +		     attempt < (mode == ZTE_PON_MODE_XGPON ? 2U : 1U); attempt++) {
-+			bool legacy = (attempt == 0);
++			bool legacy = !factory_gpon && (attempt == 0);
 +
 +			val = readl(pon->topcrm_base + 0x10);
 +			writel((val & ~GENMASK(5, 4)) | BIT(5), pon->topcrm_base + 0x10);
@@ -3288,7 +3326,8 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +				writel(val | GENMASK(1, 0), pon->topcrm_base + 0x70);
 +				usleep_range(4300, 4800);
 +			} else {
-+				pon->serdes_sequence = "cputype8-retry";
++				pon->serdes_sequence = factory_gpon ?
++					"dt-gpon-a0" : "cputype8-retry";
 +				val = readl(pon->topcrm_base + 0xc4);
 +				writel(val | BIT(28), pon->topcrm_base + 0xc4);
 +				writel(cfg0, pon->topcrm_base + 0xc0);
@@ -3311,8 +3350,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +				usleep_range(10000, 11000);
 +			}
 +
-+			for (i = 0; i < 49; i++)
-+				writel(profile[i], pon->pon_serdes_base + i * 4);
++			zx279133_pon_write_serdes_profile(pon, profile, factory_gpon);
 +
 +			val = readl(pon->pon_serdes_base + 0x90);
 +			writel((val & ~GENMASK(14, 13)) | BIT(14), pon->pon_serdes_base + 0x90);
@@ -3322,7 +3360,8 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +			writel(val | BIT(0), pon->pon_serdes_base + 0x54);
 +
 +			ret = readl_poll_timeout(pon->pon_serdes_base + 0xd0, val,
-+						 val & BIT(0), 1000, 80000);
++						 val & BIT(0), 1000,
++						 factory_gpon ? 2000000 : 80000);
 +			if (!attempt)
 +				pon->first_pll_status = val;
 +			if (!ret)
@@ -3337,8 +3376,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +			val = readl(pon->topcrm_base + 0x70);
 +			writel(val | GENMASK(1, 0), pon->topcrm_base + 0x70);
 +			usleep_range(4300, 4800);
-+			for (i = 0; i < 49; i++)
-+				writel(profile[i], pon->pon_serdes_base + i * 4);
++			zx279133_pon_write_serdes_profile(pon, profile, factory_gpon);
 +			val = readl(pon->pon_serdes_base + 0x90);
 +			writel((val & ~GENMASK(14, 13)) | BIT(14), pon->pon_serdes_base + 0x90);
 +			val = readl(pon->pon_serdes_base + 0x40);
@@ -3477,17 +3515,18 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +
 +	zx279133_pon_reset_activation(pon);
 +	zx279133_pon_apply_credentials(pon);
++	pon->sf_cnt_primed = false;
++	pon->init_stage = "ready";
++	WRITE_ONCE(pon->pon_initialized, true);
 +	if (!pon->emergency_stop && !pon->disabled) {
 +		zx279133_pon_set_tx_power(pon, true);
 +		if (zx279133_pon_mode_is_epon(mode))
 +			zx279133_pon_epon_set_connect(pon, true);
 +	}
-+	pon->sf_cnt_primed = false;
-+	pon->init_stage = "ready";
-+	WRITE_ONCE(pon->pon_initialized, true);
 +	zx279133_pon_apply_irq_mask(pon);
 +	zx279133_pon_bump_state_seq(pon);
-+	if (!pon->disabled && !pon->stopping && pon->wq)
++	if (!pon->disabled && !pon->stopping && pon->wq &&
++	    zx279133_pon_activation_allowed(pon))
 +		mod_delayed_work(pon->wq, &pon->pon_work, 0);
 +
 +	dev_info(pon->dev,
@@ -5372,7 +5411,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	    pon->pon_mode == ZTE_PON_MODE_XGSPON)
 +		return;
 +
-+	zx279133_pon_clk_enable(pon);
++	zx279133_pon_clk_enable(pon, true);
 +	rx_stat = readl(pon->pon_serdes_base + 0xe4);
 +	opt_ok = (rx_stat & (BIT(1) | BIT(0))) == BIT(1);
 +
@@ -5739,6 +5778,8 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +
 +	mutex_lock(&eth->datapath_lock);
 +	if (!eth->hardware_prepared && pon->pon_initialized) {
++		if (pon->defer_tx_until_configured)
++			zx279133_pon_set_tx_power(pon, false);
 +		WRITE_ONCE(pon->pon_initialized, false);
 +		pon->init_stage = "parent";
 +		pon->init_errno = -EIO;
@@ -5746,7 +5787,8 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +		zx279133_pon_sync_carriers(pon);
 +		zx279133_pon_bump_state_seq(pon);
 +	}
-+	if (!pon->stopping && !pon->disabled && pon->pon_initialized) {
++	if (!pon->stopping && !pon->disabled && pon->pon_initialized &&
++	    zx279133_pon_activation_allowed(pon)) {
 +		unsigned long flags;
 +		u32 target_mask, still_asserted = 0;
 +
@@ -5897,6 +5939,10 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +		ret = -EACCES;
 +		goto unlock;
 +	}
++	if (pon->defer_tx_until_configured && !pon->pon_sn[0]) {
++		ret = -ENODATA;
++		goto unlock;
++	}
 +	if (!eth->hardware_prepared)
 +		WRITE_ONCE(pon->pon_initialized, false);
 +	ret = zx279133_pon_prepare(eth, false);
@@ -5916,14 +5962,14 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +		pon->init_errno = ret;
 +		goto unlock;
 +	}
-+	if (!pon->emergency_stop)
-+		zx279133_pon_set_tx_power(pon, true);
 +	pon->init_stage = "ready";
 +	pon->init_errno = 0;
 +
 +	eth->datapath_users |= ZX279133_DATAPATH_USER_PON;
 +	if (eth->hardware_prepared)
 +		zx279133_program_spa_uc_macs(eth);
++	if (!pon->emergency_stop)
++		zx279133_pon_set_tx_power(pon, true);
 +	netif_tx_start_all_queues(ndev);
 +	zx279133_pon_apply_irq_mask(pon);
 +	zx279133_pon_sync_carriers(pon);
@@ -5948,6 +5994,15 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	netdev_info(ndev, "SG351 PON: interface DOWN\n");
 +	mutex_lock(&eth->datapath_lock);
 +	eth->datapath_users &= ~ZX279133_DATAPATH_USER_PON;
++	if (pon->defer_tx_until_configured) {
++		zx279133_pon_set_tx_power(pon, false);
++		if (pon->pon_initialized && eth->hardware_prepared)
++			zx279133_pon_reset_activation(pon);
++		WRITE_ONCE(pon->pon_initialized, false);
++		zx279133_pon_apply_irq_mask(pon);
++		cancel_delayed_work(&pon->pon_work);
++		zx279133_pon_bump_state_seq(pon);
++	}
 +	mutex_unlock(&eth->datapath_lock);
 +	return 0;
 +}
@@ -6676,6 +6731,9 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +		strscpy(pon->pon_regid, clean_regid, sizeof(pon->pon_regid));
 +	}
 +
++	if (pon->defer_tx_until_configured &&
++	    (cred_changed || rereg || !eth->hardware_prepared))
++		zx279133_pon_set_tx_power(pon, false);
 +	if (!eth->hardware_prepared)
 +		WRITE_ONCE(pon->pon_initialized, false);
 +
@@ -6698,7 +6756,8 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	} else if (cred_changed || rereg) {
 +		if (pon->ndev)
 +			netif_carrier_off(pon->ndev);
-+		if (target_mode == ZTE_PON_MODE_GPON ||
++		if (pon->defer_tx_until_configured ||
++		    target_mode == ZTE_PON_MODE_GPON ||
 +		    target_mode == ZTE_PON_MODE_XGPON ||
 +		    target_mode == ZTE_PON_MODE_XGSPON) {
 +			zx279133_pon_reset_activation(pon);
@@ -6720,7 +6779,10 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +			zx279133_pon_epon_set_connect(pon, true);
 +	}
 +
-+	if (!ret && !pon->disabled && !pon->stopping && pon->wq)
++	if (pon->defer_tx_until_configured)
++		zx279133_pon_apply_irq_mask(pon);
++	if (!ret && !pon->disabled && !pon->stopping && pon->wq &&
++	    zx279133_pon_activation_allowed(pon))
 +		mod_delayed_work(pon->wq, &pon->pon_work, 0);
 +
 +unlock:
@@ -8110,7 +8172,16 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	if (!pon->rx_ring)
 +		return -ENOMEM;
 +
-+	pon->txp = devm_gpiod_get_optional(dev, "txp", GPIOD_OUT_HIGH);
++	pon->keep_txp_gpio_mux =
++		of_property_read_bool(dev->of_node, "zte,keep-txp-gpio-mux");
++	pon->defer_tx_until_configured =
++		of_property_read_bool(dev->of_node, "zte,defer-tx-until-configured");
++	if (!of_property_read_u32(dev->of_node, "zte,gpon-serdes-a0",
++				  &pon->gpon_serdes_a0))
++		pon->has_gpon_serdes_a0 = true;
++
++	pon->txp = devm_gpiod_get_optional(dev, "txp",
++		pon->defer_tx_until_configured ? GPIOD_OUT_LOW : GPIOD_OUT_HIGH);
 +	if (IS_ERR(pon->txp))
 +		return dev_err_probe(dev, PTR_ERR(pon->txp),
 +				     "cannot request TX power GPIO\n");
@@ -8168,7 +8239,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	INIT_DELAYED_WORK(&pon->pon_work, zx279133_pon_work_fn);
 +
 +	/* Keep laser & upstream SN silent until real board SN is configured */
-+	zx279133_pon_set_tx_power(pon, true);
++	zx279133_pon_set_tx_power(pon, !pon->defer_tx_until_configured);
 +
 +	ndev = alloc_etherdev_mqs(sizeof(struct zx279133_pon *),
 +				  ZX279133_CPU_TX_QUEUES,
@@ -8245,7 +8316,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +
 +	pon->irq = platform_get_irq_optional(pdev, 0);
 +	mutex_lock(&pon->eth->datapath_lock);
-+	zx279133_pon_clk_enable(pon);
++	zx279133_pon_clk_enable(pon, !pon->defer_tx_until_configured);
 +	writel(0xffffffffU, pon->pon_base + 0x44);
 +	if (pon->irq > 0) {
 +		int irq_ret = request_irq(pon->irq, zx279133_pon_irq,
@@ -8259,7 +8330,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +			pon->irq_requested = true;
 +		}
 +	}
-+	if (!zx279133_pon_prepare(pon->eth, false))
++	if (!pon->defer_tx_until_configured && !zx279133_pon_prepare(pon->eth, false))
 +		zx279133_pon_hw_init(pon, pon->pon_mode, false);
 +	mutex_unlock(&pon->eth->datapath_lock);
 +

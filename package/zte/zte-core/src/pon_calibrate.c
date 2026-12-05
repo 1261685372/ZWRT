@@ -135,8 +135,8 @@ static void ensure_pon_netdev_up(void)
 #ifdef __linux__
 	if (zc_root_prefix()[0])
 		return;
-	if (access("/sys/firmware/devicetree/base/soc/pon-port/zte,defer-tx-until-configured", F_OK) == 0 ||
-	    access("/proc/device-tree/soc/pon-port/zte,defer-tx-until-configured", F_OK) == 0)
+	if (access("/sys/firmware/devicetree/base/soc/ethernet@19000000/pon/zte,defer-tx-until-configured", F_OK) == 0 ||
+	    access("/proc/device-tree/soc/ethernet@19000000/pon/zte,defer-tx-until-configured", F_OK) == 0)
 		return;
 	int s = socket(AF_INET, SOCK_DGRAM, 0);
 	if (s < 0)

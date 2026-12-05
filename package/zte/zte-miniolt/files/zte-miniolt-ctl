@@ -1,0 +1,52 @@
+#!/bin/sh
+
+find_miniolt_sysfs() {
+	local d
+	for d in /sys/bus/spi/drivers/zx279201/*; do
+		[ -r "$d/miniolt_serdes" ] && {
+			printf '%s' "$d"
+			return 0
+		}
+	done
+	return 1
+}
+
+read_attr() {
+	[ -r "$1" ] && tr -d '\r\n' < "$1" 2>/dev/null
+}
+
+DIR="$(find_miniolt_sysfs)"
+if [ -z "$DIR" ]; then
+	echo "zte-miniolt-ctl: no zx279201 companion mini-OLT hardware found" >&2
+	exit 1
+fi
+
+CMD="${1:-status}"
+case "$CMD" in
+	status)
+		SERDES="$(read_attr "$DIR/miniolt_serdes")"
+		GPON="$(read_attr "$DIR/miniolt_gpon")"
+		SPI="$(read_attr "$DIR/miniolt_spi_stats")"
+		RX="$(read_attr /sys/class/net/mini-olt/statistics/rx_packets)"
+		TX="$(read_attr /sys/class/net/mini-olt/statistics/tx_packets)"
+		if [ "$2" = "--json" ] || [ "$2" = "-j" ]; then
+			printf '{"sysfs":"%s","serdes":"%s","gpon":"%s","spi":"%s","netdev":{"rx_packets":%s,"tx_packets":%s}}\n' \
+				"$DIR" "$SERDES" "$GPON" "$SPI" "${RX:-0}" "${TX:-0}"
+		else
+			printf 'sysfs:  %s\nserdes: %s\ngpon:   %s\nspi:    %s\nmini-olt: rx=%s tx=%s\n' \
+				"$DIR" "$SERDES" "$GPON" "$SPI" "${RX:-0}" "${TX:-0}"
+		fi
+		;;
+	counters)
+		if [ -r "$DIR/miniolt_gpon_counters" ]; then
+			cat "$DIR/miniolt_gpon_counters"
+		else
+			echo "zte-miniolt-ctl: miniolt_gpon_counters not available" >&2
+			exit 1
+		fi
+		;;
+	*)
+		echo "Usage: $0 {status [--json]|counters}" >&2
+		exit 2
+		;;
+esac

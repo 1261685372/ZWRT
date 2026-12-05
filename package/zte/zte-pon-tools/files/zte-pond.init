@@ -200,14 +200,28 @@ start_service() {
 		return 0
 	fi
 
-	if [ -d "/sys/class/net/$pon_dev" ]; then
-		ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
-	fi
+	if [ -e /sys/firmware/devicetree/base/soc/ethernet@19000000/pon/zte,defer-tx-until-configured ] || \
+	   [ -e /proc/device-tree/soc/ethernet@19000000/pon/zte,defer-tx-until-configured ]; then
+		ensure_bosa_calibration
+		if [ -x /usr/sbin/zte-ponctl ]; then
+			if ! /usr/sbin/zte-ponctl apply --require-sn >/dev/null 2>&1; then
+				logger -t zte-pond "deferred PON TX: valid PON SN not configured yet"
+				return 0
+			fi
+		fi
+		if [ -d "/sys/class/net/$pon_dev" ]; then
+			ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
+		fi
+	else
+		if [ -d "/sys/class/net/$pon_dev" ]; then
+			ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
+		fi
 
-	ensure_bosa_calibration
+		ensure_bosa_calibration
 
-	if [ -x /usr/sbin/zte-ponctl ]; then
-		/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
+		if [ -x /usr/sbin/zte-ponctl ]; then
+			/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
+		fi
 	fi
 
 	mkdir -p /var/run
@@ -232,7 +246,17 @@ reload_service() {
 		return 0
 	fi
 	ensure_bosa_calibration
-	if [ -x /usr/sbin/zte-ponctl ]; then
+	if [ -e /sys/firmware/devicetree/base/soc/ethernet@19000000/pon/zte,defer-tx-until-configured ] || \
+	   [ -e /proc/device-tree/soc/ethernet@19000000/pon/zte,defer-tx-until-configured ]; then
+		if [ -x /usr/sbin/zte-ponctl ]; then
+			if ! /usr/sbin/zte-ponctl apply --require-sn >/dev/null 2>&1; then
+				stop
+				[ -d "/sys/class/net/$pon_dev" ] && ip link set dev "$pon_dev" down >/dev/null 2>&1 || true
+				return 0
+			fi
+		fi
+		[ -d "/sys/class/net/$pon_dev" ] && ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
+	elif [ -x /usr/sbin/zte-ponctl ]; then
 		/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
 	fi
 	if pgrep -f '/usr/sbin/zte-pond' >/dev/null 2>&1; then

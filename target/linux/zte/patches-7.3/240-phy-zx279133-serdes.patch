@@ -702,7 +702,7 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +MODULE_LICENSE("GPL");
 --- /dev/null
 +++ b/drivers/phy/zte/phy-zx279133-uni-serdes.c
-@@ -0,0 +1,562 @@
+@@ -0,0 +1,565 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 internal Uni SerDes PHY.
@@ -986,6 +986,9 @@ Subject: [PATCH] phy: zte: add ZX279133 PON and UNI SerDes (10G / 2500Base-X / S
 +		 */
 +		if (priv->is_zx279132 && priv->lane == 1 && i == 22)
 +			val = ZX279132_UNI_SERDES_LANE1_REG58_VAL;
++		else if (!priv->is_zx279132 && i == 6 &&
++			 priv->interface == PHY_INTERFACE_MODE_10GBASER)
++			val = 0x0b016000;
 +		writel(val, priv->serdes + base_off + i * 4);
 +	}
 +}
