@@ -146,6 +146,25 @@ short_sleep() {
 	sleep 0.2 2>/dev/null || sleep 1
 }
 
+# Bounded policy-rule cleanup: avoids infinite spin if `ip rule del` keeps
+# returning 0 (e.g. non-deletable/occupied rule, wrapper quirk, or race).
+del_ip_rules_by_pref() {
+	local fam="$1" pref="$2" n=0
+	[ -n "$pref" ] || return 0
+	while [ "$n" -lt 64 ]; do
+		if [ "$fam" = "6" ]; then
+			ip -6 rule del pref "$pref" 2>/dev/null || break
+		else
+			ip rule del pref "$pref" 2>/dev/null || break
+		fi
+		n=$((n + 1))
+	done
+	if [ "$n" -ge 64 ]; then
+		log_msg "warn: ip${fam:+ -$fam} rule del pref $pref hit retry cap (64)"
+	fi
+	return 0
+}
+
 # Global DAG lock order invariant: prism.lock (FD 8) -> fw4.lock (FD 7).
 # Never acquire prism.lock while holding fw4.lock.
 with_lock() {
@@ -1723,11 +1742,11 @@ build_and_apply_firewall() {
 		sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
 	fi
 	ip route replace "${CFG_FAKE4:-198.18.0.0/15}" dev "$CFG_TUN_DEV" 2>/dev/null || true
-	while ip rule del pref "$RT_PREF" 2>/dev/null; do :; done
+	del_ip_rules_by_pref "" "$RT_PREF"
 	ip rule add fwmark "${FWMARK_HEX}/${FWMARK_MASK}" lookup "$RT_TABLE" pref "$RT_PREF"
 	ip route replace default dev "$CFG_TUN_DEV" table "$RT_TABLE"
 
-	while ip -6 rule del pref "$RT_PREF" 2>/dev/null; do :; done
+	del_ip_rules_by_pref "6" "$RT_PREF"
 	if [ "$CFG_IPV6" = "1" ] && [ -n "$CFG_FAKE6" ]; then
 		ip -6 route replace "$CFG_FAKE6" dev "$CFG_TUN_DEV" 2>/dev/null || true
 		ip -6 rule add fwmark "${FWMARK_HEX}/${FWMARK_MASK}" lookup "$RT_TABLE" pref "$RT_PREF"
@@ -1736,8 +1755,8 @@ build_and_apply_firewall() {
 		ip -6 route flush table "$RT_TABLE" 2>/dev/null || true
 	fi
 
-	while ip rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
-	while ip -6 rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
+	del_ip_rules_by_pref "" "$TPROXY_RT_PREF"
+	del_ip_rules_by_pref "6" "$TPROXY_RT_PREF"
 	if [ "$eff_mode" = "hybrid" ]; then
 		ip rule add fwmark "${TPROXY_FWMARK_HEX}/${FWMARK_MASK}" lookup "$TPROXY_RT_TABLE" pref "$TPROXY_RT_PREF"
 		ip route replace local 0.0.0.0/0 dev lo table "$TPROXY_RT_TABLE"
@@ -1820,6 +1839,7 @@ build_and_apply_firewall() {
 
 teardown_dataplane() {
 	load_uci_cfg
+	npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
 	with_fw4_lock teardown_fw4_rules || remove_fw4_include_files
 	nft delete table inet prism 2>/dev/null || true
 
@@ -1834,20 +1854,19 @@ teardown_dataplane() {
 	fi
 
 	ip route del "${CFG_FAKE4:-198.18.0.0/15}" dev "$CFG_TUN_DEV" 2>/dev/null || true
-	while ip rule del pref "$RT_PREF" 2>/dev/null; do :; done
+	del_ip_rules_by_pref "" "$RT_PREF"
 	ip route flush table "$RT_TABLE" 2>/dev/null || true
-	while ip rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
+	del_ip_rules_by_pref "" "$TPROXY_RT_PREF"
 	ip route flush table "$TPROXY_RT_TABLE" 2>/dev/null || true
 
 	if [ -n "$CFG_FAKE6" ]; then
 		ip -6 route del "$CFG_FAKE6" dev "$CFG_TUN_DEV" 2>/dev/null || true
 	fi
-	while ip -6 rule del pref "$RT_PREF" 2>/dev/null; do :; done
+	del_ip_rules_by_pref "6" "$RT_PREF"
 	ip -6 route flush table "$RT_TABLE" 2>/dev/null || true
-	while ip -6 rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
+	del_ip_rules_by_pref "6" "$TPROXY_RT_PREF"
 	ip -6 route flush table "$TPROXY_RT_TABLE" 2>/dev/null || true
 
-	npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
 	sync_sub_cron disable
 	return 0
 }

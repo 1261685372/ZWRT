@@ -9,9 +9,8 @@
 [ "$(uci -q get prism.config.enabled 2>/dev/null || echo 0)" = "1" ] || exit 0
 
 (
-	_has_multifd="$(printf ok 10>&- 2>/dev/null || true)"
 	exec 5>&- 6>&- 7>&- 8>&- 9>&- </dev/null >/dev/null 2>&1
-	if [ -n "$_has_multifd" ]; then
+	if ( exec 1000>&- ); then
 		exec 1000>&-
 		exec /usr/libexec/prism/prism-ctl fw-heal
 	elif [ -x /bin/busybox ]; then
