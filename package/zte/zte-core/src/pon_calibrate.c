@@ -649,7 +649,15 @@ static int program_gn28l97_ascii(int fd, int bus, const char *base_dir,
 			(void)bosa_read(fd, bus, 0x51U, 0xc0U, chk_apd, 4U);
 		(void)bosa_select_page(fd, bus, 0x00U, 5000U);
 		(void)bosa_read(fd, bus, 0x51U, 0x60U, chk_a2, 10U);
-		if (!bytes_all_zero(chk_apd, 4U) && !bytes_all_zero(chk_a2, 4U)) {
+		/*
+		 * Require non-zero TX power (A2h 0x66..0x67) in addition to
+		 * Temp/Vcc (0x60..0x63) and APD LUT head: on units whose
+		 * volatile GN28L97 RAM boots with marker 0x6a intact yet dark
+		 * TX (-40.00 dBm / 0x0000, e.g. blank mtd6 + mtd4 backup),
+		 * skipping calibration leaves the laser dark permanently.
+		 */
+		if (!bytes_all_zero(chk_apd, 4U) && !bytes_all_zero(chk_a2, 4U) &&
+		    !bytes_all_zero(&chk_a2[6], 2U)) {
 			memcpy(apd_head, chk_apd, 4U);
 			memcpy(a2_60, chk_a2, 10U);
 			return 1; /* already_calibrated */

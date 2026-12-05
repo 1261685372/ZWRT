@@ -497,7 +497,11 @@ struct zte_pond_ctx {
 	uint8_t oam_churning_key_idx;
 	uint8_t oam_churning_key[9];
 	uint32_t oam_churning_cnt;
+	uint64_t oam_disc_done_ms;
 	uint64_t next_oam_keepalive_ms;
+	bool last_epon_cnt_valid;
+	uint32_t last_epon_reg_ack;
+	uint32_t last_epon_dereg_cnt;
 
 	/* Optional board-agnostic optical status LEDs (sysfs :pon / :los / :net) */
 	char led_pon_dir[160];

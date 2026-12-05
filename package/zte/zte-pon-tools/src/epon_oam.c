@@ -115,6 +115,7 @@ void zte_oam_reset_state(struct zte_pond_ctx *ctx)
 	ctx->oam_churning_last_req_idx = 0xffU;
 	ctx->oam_churning_key_idx = 0;
 	memset(ctx->oam_churning_key, 0, sizeof(ctx->oam_churning_key));
+	ctx->oam_disc_done_ms = 0;
 	ctx->next_oam_keepalive_ms = 0;
 }
 
@@ -454,6 +455,21 @@ static void oam_add_flow(struct zte_pond_ctx *ctx, uint16_t u_vid,
 	ctx->vlan_rule_count++;
 }
 
+static void epon_maybe_mark_service_ready(struct zte_pond_ctx *ctx,
+					  const char *reason)
+{
+	if (!ctx || ctx->service_ready || !ctx->oam_discovery_complete ||
+	    ctx->auth_status == 0)
+		return;
+	ctx->service_ready = true;
+	ctx->datapath_dirty = true;
+	ctx->datapath_due_ms = zte_mono_ms();
+	snprintf(ctx->backend_state, sizeof(ctx->backend_state), "ready");
+	zte_pond_log_event_prio(ctx, LOG_NOTICE, "oam",
+				"EPON service ready (%s)",
+				reason ? reason : "oam");
+}
+
 static void handle_ctc_churning(struct zte_pond_ctx *ctx,
 				const uint8_t *p, size_t len)
 {
@@ -513,6 +529,7 @@ static void handle_ctc_churning(struct zte_pond_ctx *ctx,
 			   "CTC Triple Churning key_idx=%u (%uB, total=%u)",
 			   (unsigned int)out_idx, (unsigned int)key_len,
 			   (unsigned int)ctx->oam_churning_cnt);
+	epon_maybe_mark_service_ready(ctx, "ctc_churning");
 }
 
 static void handle_ctc_auth(struct zte_pond_ctx *ctx,
@@ -889,6 +906,8 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 					p_off += 4U;
 				}
 			}
+			if (!ctx->cfg.loid[0] || ctx->auth_status == -1)
+				epon_maybe_mark_service_ready(ctx, "ctc_vlan");
 			ctx->datapath_dirty = true;
 			ctx->datapath_due_ms = zte_mono_ms() + 100ULL;
 		}
@@ -1006,6 +1025,7 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 				ctx->oam_churning_last_req_idx = 0xffU;
 				ctx->auth_status = -1;
 				ctx->auth_status_dirty = false;
+				ctx->oam_disc_done_ms = 0;
 				snprintf(ctx->backend_state,
 					 sizeof(ctx->backend_state),
 					 "oam_discovery");
@@ -1052,6 +1072,7 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 				ctx->oam_ctc_version = ext_ver;
 				ctx->oam_discovery_complete = true;
 				if (first) {
+					ctx->oam_disc_done_ms = zte_mono_ms();
 					ctx->oam_local_rev++;
 					if (ctx->auth_status == 1)
 						snprintf(ctx->backend_state,
@@ -1127,6 +1148,10 @@ void zte_oam_periodic(struct zte_pond_ctx *ctx, uint64_t now_ms)
 	 */
 	if (!ctx || !ctx->channel_available || !ctx->oam_discovery_complete)
 		return;
+	if (!ctx->service_ready && ctx->auth_status == -1 &&
+	    !ctx->cfg.loid[0] && ctx->oam_disc_done_ms &&
+	    now_ms >= ctx->oam_disc_done_ms + 3000ULL)
+		epon_maybe_mark_service_ready(ctx, "mac_auth");
 	if (ctx->next_oam_keepalive_ms && now_ms >= ctx->next_oam_keepalive_ms + 1500ULL) {
 		oam_send_info_pdu(ctx, 0x0050U,
 				  ctx->oam_peer_local_valid ? ctx->oam_peer_local : NULL,

@@ -758,6 +758,22 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 		}
 
 		if (mpcp_up) {
+			struct zte_pon_epon_info ei;
+			bool fast_rereg = false;
+			uint32_t prev_ack = ctx->last_epon_reg_ack;
+			uint32_t prev_dereg = ctx->last_epon_dereg_cnt;
+
+			memset(&ei, 0, sizeof(ei));
+			if (ioctl(ctx->pon_fd, ZTE_PON_IOC_GET_EPON_INFO, &ei) == 0) {
+				if (ctx->last_onu_state >= 5U &&
+				    ctx->last_epon_cnt_valid &&
+				    (ei.mpcp_tx_reg_ack != ctx->last_epon_reg_ack ||
+				     ei.mpcp_dereg_cnt != ctx->last_epon_dereg_cnt))
+					fast_rereg = true;
+				ctx->last_epon_reg_ack = ei.mpcp_tx_reg_ack;
+				ctx->last_epon_dereg_cnt = ei.mpcp_dereg_cnt;
+				ctx->last_epon_cnt_valid = true;
+			}
 			if (ctx->last_onu_state < 5U) {
 				load_local_mac(ctx);
 				memcpy(ctx->epon_reg_mac, ctx->local_mac, 6U);
@@ -776,6 +792,23 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 					ctx, LOG_NOTICE, "state",
 					"EPON MPCP link up (llid_idx=%u), awaiting OAM discovery",
 					(unsigned int)info.onu_id);
+			} else if (fast_rereg) {
+				ctx->channel_available = false;
+				ctx->service_ready = false;
+				ctx->flow_count = 0;
+				ctx->auth_status = -1;
+				ctx->auth_status_dirty = false;
+				zte_oam_reset_state(ctx);
+				snprintf(ctx->backend_state,
+					 sizeof(ctx->backend_state),
+					 "oam_discovery");
+				zte_pond_log_event_prio(
+					ctx, LOG_NOTICE, "state",
+					"EPON fast MPCP re-registration (reg_ack=%u->%u, dereg=%u->%u), resetting OAM",
+					(unsigned int)prev_ack,
+					(unsigned int)ctx->last_epon_reg_ack,
+					(unsigned int)prev_dereg,
+					(unsigned int)ctx->last_epon_dereg_cnt);
 			} else if (!ctx->backend_state[0] ||
 				   strcmp(ctx->backend_state, "starting") == 0 ||
 				   strcmp(ctx->backend_state, "waiting_link") == 0) {
@@ -785,6 +818,7 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 			}
 		} else {
 			ctx->epon_reg_mac_valid = false;
+			ctx->last_epon_cnt_valid = false;
 			if (ctx->channel_available || ctx->last_onu_state >= 5U ||
 			    ctx->oam_remote_seen) {
 				ctx->channel_available = false;
