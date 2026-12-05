@@ -1,27 +1,30 @@
 From: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
-Subject: [PATCH] net: core: add static-key WiFi NPU direct offload ingress hook
+Subject: [PATCH] net: core: add static-key WiFi ingress and USB egress NPU hooks
 
 Provide a zero-overhead static-key hook in __netif_receive_skb_core() and a
 1-bit sk_buff punt marker (zte_wifi_punted) inside the existing bitfield byte
-so NPU drivers can steer unicast data frames from third-party WLAN netdevs
-(such as mtkfeeds mtwifi) directly into hardware offload while returning slow
-missed frames to the Linux bridge/conntrack path without loops.
+so NPU drivers can steer unicast data frames from third-party WLAN/USB netdevs
+directly into hardware offload while returning slow missed frames to the Linux
+bridge/conntrack path without loops. Add a matching static-key RCU/BH USB TX
+shaping hook in __dev_queue_xmit() (after egress priority classification) and
+a 1-bit shaped marker (zte_usb_shaped) in the same sk_buff bitfield byte.
 
 Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 ---
 --- a/include/linux/skbuff.h
 +++ b/include/linux/skbuff.h
-@@ -1032,6 +1032,7 @@
+@@ -1032,6 +1032,8 @@
  #endif
  	__u8			unreadable:1;
  	__u8			tc_depth:2;
 +	__u8			zte_wifi_punted:1;
++	__u8			zte_usb_shaped:1;
  #if defined(CONFIG_NET_SCHED) || defined(CONFIG_NET_XGRESS)
  	__u16			tc_index;	/* traffic control index */
  #endif
 --- a/include/linux/netdevice.h
 +++ b/include/linux/netdevice.h
-@@ -5804,4 +5804,9 @@
+@@ -5804,4 +5804,14 @@
  		atomic_long_add((VAL), &(DEV)->stats.__##FIELD)
  #define DEV_STATS_READ(DEV, FIELD) atomic_long_read(&(DEV)->stats.__##FIELD)
  
@@ -30,10 +33,73 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +int zte_wifi_offload_set_rx_hook(zte_wifi_offload_rx_hook_t hook);
 +void zte_wifi_offload_clear_rx_hook(zte_wifi_offload_rx_hook_t hook);
 +
++DECLARE_STATIC_KEY_FALSE(zte_usb_offload_needed_key);
++typedef bool (*zte_usb_offload_tx_hook_t)(struct sk_buff *skb);
++int zte_usb_offload_set_tx_hook(zte_usb_offload_tx_hook_t hook);
++void zte_usb_offload_clear_tx_hook(zte_usb_offload_tx_hook_t hook);
++
  #endif	/* _LINUX_NETDEVICE_H */
 --- a/net/core/dev.c
 +++ b/net/core/dev.c
-@@ -6100,6 +6100,39 @@
+@@ -4859,6 +4859,39 @@
+ 	return netdev_get_tx_queue(dev, queue_index);
+ }
+ 
++DEFINE_STATIC_KEY_FALSE(zte_usb_offload_needed_key);
++EXPORT_SYMBOL_GPL(zte_usb_offload_needed_key);
++
++static zte_usb_offload_tx_hook_t __rcu zte_usb_offload_tx_hook __read_mostly;
++static DEFINE_MUTEX(zte_usb_offload_hook_lock);
++
++int zte_usb_offload_set_tx_hook(zte_usb_offload_tx_hook_t hook)
++{
++	int ret = 0;
++
++	if (!hook)
++		return -EINVAL;
++	mutex_lock(&zte_usb_offload_hook_lock);
++	if (rcu_access_pointer(zte_usb_offload_tx_hook) &&
++	    rcu_access_pointer(zte_usb_offload_tx_hook) != hook)
++		ret = -EBUSY;
++	else
++		rcu_assign_pointer(zte_usb_offload_tx_hook, hook);
++	mutex_unlock(&zte_usb_offload_hook_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zte_usb_offload_set_tx_hook);
++
++void zte_usb_offload_clear_tx_hook(zte_usb_offload_tx_hook_t hook)
++{
++	mutex_lock(&zte_usb_offload_hook_lock);
++	if (rcu_access_pointer(zte_usb_offload_tx_hook) == hook)
++		RCU_INIT_POINTER(zte_usb_offload_tx_hook, NULL);
++	mutex_unlock(&zte_usb_offload_hook_lock);
++	synchronize_rcu();
++}
++EXPORT_SYMBOL_GPL(zte_usb_offload_clear_tx_hook);
++
+ /**
+  * __dev_queue_xmit() - transmit a buffer
+  * @skb:	buffer to transmit
+@@ -4934,6 +4967,17 @@
+ 			txq = netdev_tx_queue_mapping(dev, skb);
+ 	}
+ #endif
++	if (static_branch_unlikely(&zte_usb_offload_needed_key) &&
++	    !skb->zte_usb_shaped) {
++		zte_usb_offload_tx_hook_t usb_hook =
++			rcu_dereference_bh(zte_usb_offload_tx_hook);
++
++		if (usb_hook && usb_hook(skb)) {
++			rc = NET_XMIT_SUCCESS;
++			goto out;
++		}
++	}
++
+ 	/* If device/qdisc don't need skb->dst, release it right now while
+ 	 * its hot in this cpu cache.
+ 	 */
+@@ -6100,6 +6144,39 @@
  	return 0;
  }
  
@@ -73,7 +139,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  static int __netif_receive_skb_core(struct sk_buff **pskb, bool pfmemalloc,
  				    struct packet_type **ppt_prev)
  {
-@@ -6128,6 +6161,17 @@
+@@ -6128,6 +6205,17 @@
  		skb_reset_transport_header(skb);
  #endif
  	skb_reset_mac_len(skb);
