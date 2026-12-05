@@ -101,12 +101,13 @@ static int cmd_status(void)
 	}
 
 	printf("version=%u enabled=%u queue_split=%u seddr_mb=%u plcr_buckets=%u "
-	       "rate_unit=kbps cap_unit=raw full_sqm=1 nat66=%u 4in6_pppoe=%u\n",
+	       "rate_unit=kbps cap_unit=raw full_sqm=%u nat66=%u 4in6_pppoe=%u\n",
 	       (unsigned int)st->version,
 	       (st->flags & ZTE_NPU_QOS_F_SQM_ENABLED) ? 1U : 0U,
 	       (st->flags & ZTE_NPU_QOS_F_QUEUE_SPLIT) ? 1U : 0U,
 	       (unsigned int)st->seddr_mb,
 	       (unsigned int)st->plcr_buckets,
+	       st->plcr_buckets > 32U ? 1U : 0U,
 	       (st->flags & ZTE_NPU_QOS_F_NAT66_ENABLED) ? 1U : 0U,
 	       (st->flags & ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED) ? 1U : 0U);
 

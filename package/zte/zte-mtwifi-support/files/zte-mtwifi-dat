@@ -491,22 +491,34 @@ apply_band_vifs() {
 		return 0
 	fi
 
-	local idx=0
+	local idx=0 sta_idx=0
 	bring_vif() {
-		local sec="$1" d m dis net iso mc2uc ifn br
-		[ "$idx" -ge 4 ] && return
+		local sec="$1" d m dis net iso hp mc2uc ifn br
 		config_get d "$sec" device
 		[ "$d" = "$dev_sec" ] || return
 		config_get m "$sec" mode "ap"
-		[ "$m" = "ap" ] || return
 		config_get_bool dis "$sec" disabled 0
 		[ "$dis" = "1" ] && return
 
-		ifn="${prefix}${idx}"
-		idx=$((idx + 1))
+		if [ "$m" = "ap" ]; then
+			[ "$idx" -ge 4 ] && return
+			ifn="${prefix}${idx}"
+			idx=$((idx + 1))
+		elif [ "$m" = "sta" ]; then
+			[ "$sta_idx" -ge 1 ] && return
+			if [ "$target_band" = "5g" ]; then
+				ifn="apclix0"
+			else
+				ifn="apcli0"
+			fi
+			sta_idx=$((sta_idx + 1))
+		else
+			return
+		fi
 
 		config_get net        "$sec" network  "lan"
 		config_get_bool iso   "$sec" isolate  0
+		config_get_bool hp    "$sec" hairpin  0
 		config_get_bool mc2uc "$sec" multicast_to_unicast 0
 
 		[ -d "/sys/class/net/${ifn}" ] || return
@@ -523,12 +535,17 @@ apply_band_vifs() {
 				[ -n "$cur_br" ] && ip link set dev "$ifn" nomaster 2>/dev/null || true
 				ip link set dev "$ifn" master "$br" 2>/dev/null || brctl addif "$br" "$ifn" 2>/dev/null || true
 			fi
-			# Sync switchdev flags -> ZTE NPU D-17a (isolation) & D-17c (MC2UC)
+			# Sync switchdev flags -> ZTE NPU D-17a (isolation/hairpin) & D-17c (MC2UC)
 			if command -v bridge >/dev/null 2>&1; then
 				if [ "$iso" = "1" ]; then
 					bridge link set dev "$ifn" isolated on 2>/dev/null || true
 				else
 					bridge link set dev "$ifn" isolated off 2>/dev/null || true
+				fi
+				if [ "$hp" = "1" ]; then
+					bridge link set dev "$ifn" hairpin on 2>/dev/null || true
+				else
+					bridge link set dev "$ifn" hairpin off 2>/dev/null || true
 				fi
 				if [ "$mc2uc" = "1" ]; then
 					bridge link set dev "$ifn" mcast_to_unicast on 2>/dev/null || true
@@ -587,7 +604,11 @@ cmd_apply() {
 		fi
 
 		if [ -x /sbin/fw4 ] && [ "$(uci -q get firewall.@defaults[0].flow_offloading || echo 0)" = "1" ]; then
-			/etc/init.d/firewall enabled 2>/dev/null && fw4 reload >/dev/null 2>&1 &
+			(
+				mkdir /tmp/zte-mtwifi-fw4.lock 2>/dev/null || exit 0
+				trap 'rmdir /tmp/zte-mtwifi-fw4.lock 2>/dev/null' EXIT INT TERM
+				/etc/init.d/firewall enabled 2>/dev/null && fw4 reload >/dev/null 2>&1
+			) >/dev/null 2>&1 &
 		fi
 	) 9>"$LOCK_FILE"
 }

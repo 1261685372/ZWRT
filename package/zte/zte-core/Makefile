@@ -4,7 +4,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=zte-core
 PKG_VERSION:=1.3
-PKG_RELEASE:=27
+PKG_RELEASE:=28
 PKG_LICENSE:=GPL-2.0-only
 
 PKG_CONFIG_DEPENDS := \

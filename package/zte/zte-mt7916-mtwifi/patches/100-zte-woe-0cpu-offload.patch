@@ -309,7 +309,7 @@ Phase B (Issue #49 Pillars 1-3 + P0 fixes):
  			MTWF_DBG(ad, DBG_CAT_CFG, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "Enqueue failed!! wdev_idx=%d\n",
 --- /dev/null
 +++ b/mt_wifi/embedded/common/zte_woe_mtwifi.c
-@@ -0,0 +1,1215 @@
+@@ -0,0 +1,1219 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279132 / ZX279133 0-CPU Hardware WOE Adapter for mt_wifi 7.6.7.3 (MT7916)
@@ -737,6 +737,7 @@ Phase B (Issue #49 Pillars 1-3 + P0 fixes):
 +	if (likely(rx_skb)) {
 +		skb_reserve(rx_skb, SKB_BUF_HEADROOM_RSV);
 +		memcpy(skb_put(rx_skb, frame_len), va, frame_len);
++		rx_skb->zte_wifi_punted = 1;
 +	}
 +
 +	/* Coherent slab slot is now completely copied; return immediately to SPSC */
@@ -1479,6 +1480,9 @@ Phase B (Issue #49 Pillars 1-3 + P0 fixes):
 +				break;
 +			udelay(100);
 +		}
++		if (loop == ZTE_WOE_SER_READY_LOOPS)
++			pr_warn("zte-woe-mtwifi: SER idle timeout on WOE%u (tx=%u rx=%u)\n",
++				i, woe_get_ser_tx_ready(i), woe_get_ser_rx_ready(i));
 +	}
 +}
 +
@@ -1549,11 +1553,11 @@ Phase B (Issue #49 Pillars 1-3 + P0 fixes):
  			qm_init(pAd);
 @@ -1312,6 +1318,9 @@
  
- 			/* send BAR to all STAs */
- 			ba_refresh_bar_all(pAd);
 +#ifdef CONFIG_ZTE_WOE_OFFLOAD
 +			zte_woe_mtwifi_ser_exit(pAd);
 +#endif
+ 			/* send BAR to all STAs */
+ 			ba_refresh_bar_all(pAd);
  
  			/* update Beacon frame if operating in AP mode. */
  			for (i = 0; i < WDEV_NUM_MAX; i++) {

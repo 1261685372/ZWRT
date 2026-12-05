@@ -338,11 +338,23 @@ static void read_woe_debugfs(int *active, int *offloaded_stas)
 		return;
 
 	while (fgets(line, sizeof(line), fp)) {
-		if (strstr(line, "woe_hw_active=1") || strstr(line, "hw_active=1") ||
-		    strstr(line, "woe_active=1") || strstr(line, "state=ACTIVE"))
+		const char *p;
+
+		if (strstr(line, "woe_enabled=1") ||
+		    strstr(line, "mode=woe-hw-") ||
+		    strstr(line, "woe_hw_active=1") ||
+		    strstr(line, "hw_active=1") ||
+		    strstr(line, "woe_active=1") ||
+		    strstr(line, "state=ACTIVE"))
 			*active = 1;
-		if (strstr(line, "wcid=") && strstr(line, "mac="))
+		p = strstr(line, "stas=");
+		if (p) {
+			int n = atoi(p + 5);
+			if (n > *offloaded_stas)
+				*offloaded_stas = n;
+		} else if (strstr(line, "wcid=") && strstr(line, "mac=")) {
 			(*offloaded_stas)++;
+		}
 	}
 	fclose(fp);
 }

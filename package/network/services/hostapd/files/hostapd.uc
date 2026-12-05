@@ -486,7 +486,6 @@ function bss_find_existing(config, prev_config, prev_hash)
 		if (!prev_hash[i] || hash != prev_hash[i])
 			continue;
 
-		prev_hash[i] = null;
 		return i;
 	}
 
@@ -568,7 +567,6 @@ function iface_reload_config(name, phydev, config, old_config)
 		// since it's treated as the master
 		if (!i && phy_is_fullmac(phy)) {
 			prev = 0;
-			prev_bss_hash[0] = null;
 		} else {
 			prev = bss_find_existing(config.bss[i], old_config, prev_bss_hash);
 		}
@@ -577,6 +575,20 @@ function iface_reload_config(name, phydev, config, old_config)
 
 		let cur_config = config.bss[i];
 		let prev_config = old_config.bss[prev];
+		// A guest may now explicitly reserve the old BSSID of a reused AP.
+		let owner = macaddr_list[prev_config.bssid];
+		let keep_bssid = cur_config.bssid == prev_config.bssid ||
+			((cur_config.default_macaddr || cur_config.random_macaddr) &&
+			 cur_config.random_macaddr == prev_config.random_macaddr &&
+			 cur_config.default_macaddr == prev_config.default_macaddr);
+
+		if (!keep_bssid || (owner != null && owner != i)) {
+			if (!prev || config.mbssid)
+				return false;
+			continue;
+		}
+
+		prev_bss_hash[prev] = null;
 		if (prev_config.force_reload) {
 			delete prev_config.force_reload;
 			continue;
@@ -586,12 +598,7 @@ function iface_reload_config(name, phydev, config, old_config)
 		if (!prev_bss)
 			return false;
 
-		// try to preserve MAC address of this BSS by reassigning another
-		// BSS if necessary
-		if ((cur_config.default_macaddr || cur_config.random_macaddr) &&
-		    cur_config.random_macaddr == prev_config.random_macaddr &&
-		    cur_config.default_macaddr == prev_config.default_macaddr &&
-		    !macaddr_list[prev_config.bssid]) {
+		if (cur_config.bssid != prev_config.bssid) {
 			macaddr_list[prev_config.bssid] = i;
 			cur_config.bssid = prev_config.bssid;
 		}
@@ -607,6 +614,10 @@ function iface_reload_config(name, phydev, config, old_config)
 
 	// Step 2: if none were found, rename and preserve the first one
 	if (length(bss_list) == 0) {
+		let owner = macaddr_list[old_config.bss[0].bssid];
+		if (owner != null && owner != 0)
+			return false;
+
 		// can't change the bssid of the first bss
 		if (config.bss[0].bssid != old_config.bss[0].bssid) {
 			if (!config.bss[0].default_macaddr) {
@@ -686,20 +697,11 @@ function iface_reload_config(name, phydev, config, old_config)
 		let bsscfg = config.bss[i];
 
 		let mac_idx = macaddr_list[bsscfg.bssid];
-		if (mac_idx < 0)
-			macaddr_list[bsscfg.bssid] = i;
 		if (mac_idx == i)
 			continue;
 
-		// statically assigned bssid of the new interface is in conflict
-		// with the bssid of a reused interface. reassign the reused interface
-		if (!bsscfg.default_macaddr) {
-			// can't update bssid of the first BSS, need to restart
-			if (!mac_idx < 0)
-				return false;
-
-			bsscfg = config.bss[mac_idx];
-		}
+		if (!bsscfg.default_macaddr)
+			return false;
 
 		let addr = phydev.macaddr_next(i);
 		if (!addr) {

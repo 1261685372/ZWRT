@@ -9,11 +9,14 @@
 [ "$ACTION" = "add" ] || exit 0
 
 need_fw4_reload=0
+need_mtwifi_dat=0
 case "$INTERFACE" in
 ra[0-9]*|rax[0-9]*|rai[0-9]*|rae[0-9]*|apcli[0-9]*|apclix[0-9]*|apclii[0-9]*)
 	need_fw4_reload=1
+	need_mtwifi_dat=1
 	;;
-phy[0-9]*-ap[0-9]*|wlan[0-9]*)
+phy[0-9]*-ap[0-9]*|phy[0-9]*-sta[0-9]*|wlan[0-9]*)
+	need_fw4_reload=1
 	;;
 *)
 	exit 0
@@ -36,7 +39,7 @@ fi
 		. /lib/preinit/81_zte_mtwifi_caldata
 		zte_mtwifi_tune_irq_affinity
 	fi
-	if [ "$need_fw4_reload" = "1" ] && [ -x /usr/sbin/zte-mtwifi-dat ]; then
+	if [ "$need_mtwifi_dat" = "1" ] && [ -x /usr/sbin/zte-mtwifi-dat ]; then
 		if ! uci -q get wireless.@wifi-device[0] >/dev/null 2>&1; then
 			/usr/sbin/zte-mtwifi-dat detect >/dev/null 2>&1
 			ubus call network reload >/dev/null 2>&1 || /usr/sbin/zte-mtwifi-dat apply >/dev/null 2>&1

@@ -334,8 +334,8 @@ Phase B (Issue #49 Pillars 1-3 + P0 fixes):
 @@ -643,6 +666,7 @@
  			 MT_WFDMA0_EXT0_RXWB_KEEP);
  
- 	mt7915_dma_enable(dev, !force);
 +	mt7915_zte_woe_ser_exit(dev);
+ 	mt7915_dma_enable(dev, !force);
  
  	return 0;
  }
@@ -532,7 +532,7 @@ Phase B (Issue #49 Pillars 1-3 + P0 fixes):
  #endif
 --- /dev/null
 +++ b/mt7915/zte_woe.c
-@@ -0,0 +1,1005 @@
+@@ -0,0 +1,1046 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279132 / ZX279133 0-CPU Hardware WOE Adapter for mt76 / mt7915e (MT7916)
@@ -599,6 +599,7 @@ Phase B (Issue #49 Pillars 1-3 + P0 fixes):
 +struct mt7915_zte_woe_ctx {
 +	struct mt7915_dev *dev;
 +	bool active;
++	bool ser_in_progress;
 +	bool reorder_ready;
 +	bool red_relaxed;
 +	bool trap_cb_registered;
@@ -771,6 +772,7 @@ Phase B (Issue #49 Pillars 1-3 + P0 fixes):
 +	if (likely(skb)) {
 +		skb_reserve(skb, 64U);
 +		memcpy(skb_put(skb, frame_len), va, frame_len);
++		skb->zte_wifi_punted = 1;
 +	}
 +
 +	/* Return coherent slab slot immediately to SPSC (zero leak / double-free) */
@@ -924,8 +926,7 @@ Phase B (Issue #49 Pillars 1-3 + P0 fixes):
 +
 +	if (!b || !q->regs)
 +		return;
-+	if (!flush)
-+		zte_woe_sync_tx_done(b->woe_id);
++	zte_woe_sync_tx_done(b->woe_id);
 +}
 +
 +/*
@@ -972,7 +973,8 @@ Phase B (Issue #49 Pillars 1-3 + P0 fixes):
 +		dma_wmb();
 +		writel(q->head, &q->regs->cpu_idx);
 +	}
-+	woe_update_rx_rd_index(b->woe_id, b->woe_id ? 2U : 0U, q->tail);
++	if (!READ_ONCE(ctx->ser_in_progress))
++		woe_update_rx_rd_index(b->woe_id, b->woe_id ? 2U : 0U, q->tail);
 +	return frames;
 +}
 +
@@ -1482,6 +1484,7 @@ Phase B (Issue #49 Pillars 1-3 + P0 fixes):
 +
 +	if (!ctx || !READ_ONCE(ctx->active))
 +		return;
++	WRITE_ONCE(ctx->ser_in_progress, true);
 +	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
 +		u32 loop;
 +
@@ -1494,6 +1497,10 @@ Phase B (Issue #49 Pillars 1-3 + P0 fixes):
 +				break;
 +			udelay(100);
 +		}
++		if (loop == MT7915_ZTE_WOE_SER_READY_LOOPS)
++			dev_warn(dev->mt76.dev,
++				 "mt7915-woe: SER idle timeout on WOE%u (tx=%u rx=%u)\n",
++				 i, woe_get_ser_tx_ready(i), woe_get_ser_rx_ready(i));
 +	}
 +}
 +
@@ -1527,16 +1534,50 @@ Phase B (Issue #49 Pillars 1-3 + P0 fixes):
 +void mt7915_zte_woe_ser_exit(struct mt7915_dev *dev)
 +{
 +	struct mt7915_zte_woe_ctx *ctx = dev->mt76.woe;
++	struct mt76_dev *mdev = &dev->mt76;
 +	u32 i;
 +
 +	if (!ctx || !READ_ONCE(ctx->active))
 +		return;
 +	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
-+		if (!ctx->bands[i].configured)
++		struct mt7915_woe_band *b = &ctx->bands[i];
++
++		if (!b->configured)
 +			continue;
++		if (ctx->bar0_pa && !upper_32_bits(ctx->bar0_pa)) {
++			if (b->rx_q && b->rx_q->regs) {
++				u32 reg_off = (u32)((u8 __iomem *)b->rx_q->regs -
++						    (u8 __iomem *)mdev->mmio.regs);
++				u32 cidx_pa = lower_32_bits(ctx->bar0_pa) + reg_off +
++					      offsetof(struct mt76_queue_regs, cpu_idx);
++
++				woe_set_phyaddr_of_wifi_rx_ring_wr(b->woe_id, cidx_pa);
++			}
++			if (b->tx_q && b->tx_q->regs) {
++				u32 reg_off = (u32)((u8 __iomem *)b->tx_q->regs -
++						    (u8 __iomem *)mdev->mmio.regs);
++				u32 cidx_pa = lower_32_bits(ctx->bar0_pa) + reg_off +
++					      offsetof(struct mt76_queue_regs, cpu_idx);
++				u32 didx_pa = lower_32_bits(ctx->bar0_pa) + reg_off +
++					      offsetof(struct mt76_queue_regs, dma_idx);
++
++				zte_woe_set_tx_wr_ptr_addr(b->woe_id, cidx_pa);
++				woe_set_phyaddr_of_wifi_tx_ring_rd(b->woe_id, didx_pa);
++			}
++		}
++		if (b->tx_q)
++			mt7915_woe_op_tx_sync_idx(mdev, b->tx_q);
 +		woe_set_ser_mode(i, 0U);
 +	}
++	WRITE_ONCE(ctx->ser_in_progress, false);
 +	mt7915_zte_woe_enable(dev);
++	for (i = 0; i < ZTE_WOE_MAX_PORTS; i++) {
++		struct mt7915_woe_band *b = &ctx->bands[i];
++
++		if (b->configured && b->rx_q)
++			woe_update_rx_rd_index(b->woe_id, b->woe_id ? 2U : 0U,
++					       b->rx_q->tail);
++	}
 +}
 --- /dev/null
 +++ b/mt7915/zte_woe.h

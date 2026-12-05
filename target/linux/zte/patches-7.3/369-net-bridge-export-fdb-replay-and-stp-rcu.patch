@@ -1,0 +1,85 @@
+From: ZWRT Maintainers <zwrt@local>
+Subject: [PATCH] net: bridge: export br_fdb_replay and br_port_get_stp_state_rcu
+
+Export RCU-safe STP port state lookup and RTNL-guarded switchdev FDB replay
+so hardware offload hosts can resynchronize bridge unicast entries safely.
+
+--- a/include/linux/if_bridge.h
++++ b/include/linux/if_bridge.h
+@@ -202,14 +202,31 @@
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_BRIDGE)
++struct notifier_block;
++#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
++int br_fdb_replay(const struct net_device *br_dev, struct notifier_block *nb);
++#else
++static inline int br_fdb_replay(const struct net_device *br_dev,
++				struct notifier_block *nb)
++{
++	return 0;
++}
++#endif
+ struct net_device *br_fdb_find_port(const struct net_device *br_dev,
+ 				    const unsigned char *addr,
+ 				    __u16 vid);
+ void br_fdb_clear_offload(const struct net_device *dev, u16 vid);
+ bool br_port_flag_is_set(const struct net_device *dev, unsigned long flag);
+ u8 br_port_get_stp_state(const struct net_device *dev);
++u8 br_port_get_stp_state_rcu(const struct net_device *dev);
+ clock_t br_get_ageing_time(const struct net_device *br_dev);
+ #else
++struct notifier_block;
++static inline int br_fdb_replay(const struct net_device *br_dev,
++				struct notifier_block *nb)
++{
++	return 0;
++}
+ static inline struct net_device *
+ br_fdb_find_port(const struct net_device *br_dev,
+ 		 const unsigned char *addr,
+@@ -233,6 +250,11 @@
+ 	return BR_STATE_DISABLED;
+ }
+ 
++static inline u8 br_port_get_stp_state_rcu(const struct net_device *dev)
++{
++	return BR_STATE_DISABLED;
++}
++
+ static inline clock_t br_get_ageing_time(const struct net_device *br_dev)
+ {
+ 	return 0;
+--- a/net/bridge/br_stp.c
++++ b/net/bridge/br_stp.c
+@@ -83,6 +83,14 @@
+ 	return p->state;
+ }
+ EXPORT_SYMBOL_GPL(br_port_get_stp_state);
++
++u8 br_port_get_stp_state_rcu(const struct net_device *dev)
++{
++	const struct net_bridge_port *port = br_port_get_rcu(dev);
++
++	return port ? READ_ONCE(port->state) : BR_STATE_DISABLED;
++}
++EXPORT_SYMBOL_GPL(br_port_get_stp_state_rcu);
+ 
+ /* called under bridge lock */
+ struct net_bridge_port *br_get_port(struct net_bridge *br, u16 port_no)
+--- a/net/bridge/br_switchdev.c
++++ b/net/bridge/br_switchdev.c
+@@ -361,6 +361,13 @@
+ 
+ 	return err;
+ }
++
++int br_fdb_replay(const struct net_device *br_dev, struct notifier_block *nb)
++{
++	ASSERT_RTNL();
++	return br_switchdev_fdb_replay(br_dev, nb, true, nb);
++}
++EXPORT_SYMBOL_GPL(br_fdb_replay);
+ 
+ static int br_switchdev_vlan_attr_replay(struct net_device *br_dev,
+ 					 const void *ctx,
