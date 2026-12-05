@@ -286,6 +286,33 @@ static int acme_signed_post(acme_sess_t *s, const char *url, const char *payload
 	return -1;
 }
 
+/*
+ * 退避重试包装：LE 在短时间内多次 newOrder/finalize 时常返回 429 或 5xx，
+ * 且 order 的证书异步生成也可能短暂未就绪。badNonce 已由 acme_signed_post 内部处理。
+ * 返回 0 表示拿到了"值得解读"的响应（含 4xx），-1 表示重试耗尽。
+ */
+static int acme_post_retry(acme_sess_t *s, const char *url, const char *payload_or_null,
+                           bool use_jwk, lumen_http_resp_t *resp, int tries)
+{
+	if (tries < 1) tries = 1;
+	for (int i = 0; i < tries; i++) {
+		long st = 0;
+		memset(resp, 0, sizeof(*resp));
+		if (acme_signed_post(s, url, payload_or_null, use_jwk, resp) == 0) {
+			st = resp->status;
+			if ((st >= 200 && st < 300) || (st != 429 && st < 500))
+				return 0;
+			lumen_log("WARN", "ACME HTTP %ld from %.80s (try %d/%d), retrying", st, url, i + 1, tries);
+		} else {
+			lumen_log("WARN", "ACME request failed for %.80s (try %d/%d), retrying", url, i + 1, tries);
+		}
+		lumen_http_resp_free(resp);
+		if (i + 1 < tries)
+			sleep(3 + 5 * i);
+	}
+	return -1;
+}
+
 typedef struct {
 	bool active;
 	char fqdn[256];
@@ -309,8 +336,8 @@ static void cleanup_one_challenge(acme_cleanup_t *cl, const char *prov, const ch
 	cl->active = false;
 }
 
-static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, struct uci_section *s,
-                          bool force, bool track_job, bool *did_renew, char *err, size_t err_sz)
+static int issue_one_cert_once(struct uci_context *ctx, struct uci_package *pkg, struct uci_section *s,
+                               bool force, bool track_job, bool *did_renew, char *err, size_t err_sz)
 {
 	const char *cid = s->e.name;
 	if (did_renew) *did_renew = false;
@@ -362,7 +389,7 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 	const char *aid = uci_str(ctx, s, "api_id", "");
 	const char *asec = uci_str(ctx, s, "api_secret", "");
 	const char *ext = uci_str(ctx, s, "ext_param", "");
-	int dns_wait = atoi(uci_str(ctx, s, "dns_wait", "20"));
+	int dns_wait = atoi(uci_str(ctx, s, "dns_wait", "120"));
 	if (dns_wait < 5) dns_wait = 5;
 	if (dns_wait > 120) dns_wait = 120;
 
@@ -402,7 +429,18 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 	/* 1. Discover ACME directory */
 	lumen_http_req_t dreq = { .method = "GET", .url = sess.dir_url, .timeout_sec = 20 };
 	lumen_http_resp_t dresp;
-	lumen_http_perform(&dreq, &dresp);
+	memset(&dresp, 0, sizeof(dresp));
+	for (int dt = 0; dt < 3; dt++) {
+		if (dt > 0) {
+			lumen_log("WARN", "ACME directory retry %d/3: %s", dt + 1, dresp.err[0] ? dresp.err : "HTTP error");
+			lumen_http_resp_free(&dresp);
+			memset(&dresp, 0, sizeof(dresp));
+			sleep(5 + 10 * dt);
+		}
+		lumen_http_perform(&dreq, &dresp);
+		if (dresp.ok && dresp.json)
+			break;
+	}
 	if (!dresp.ok || !dresp.json) {
 		snprintf(err, err_sz, "ACME directory unreachable: %s", dresp.err[0] ? dresp.err : "HTTP error");
 		lumen_http_resp_free(&dresp);
@@ -464,7 +502,7 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 	json_object_object_add(ord_req, "identifiers", idents);
 
 	lumen_http_resp_t oresp;
-	acme_signed_post(&sess, sess.new_order, json_object_to_json_string_ext(ord_req, JSON_C_TO_STRING_PLAIN), false, &oresp);
+	acme_post_retry(&sess, sess.new_order, json_object_to_json_string_ext(ord_req, JSON_C_TO_STRING_PLAIN), false, &oresp, 3);
 	json_object_put(ord_req);
 	if (!oresp.ok || !oresp.json) {
 		snprintf(err, err_sz, "ACME newOrder failed (HTTP %ld): %.150s", oresp.status, oresp.body ? oresp.body : oresp.err);
@@ -497,7 +535,7 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 
 	for (int i = 0; i < n_authz; i++) {
 		lumen_http_resp_t zresp;
-		acme_signed_post(&sess, authz_urls[i], NULL, false, &zresp);
+		acme_post_retry(&sess, authz_urls[i], NULL, false, &zresp, 3);
 		if (!zresp.ok || !zresp.json) {
 			snprintf(err, err_sz, "ACME authz fetch failed");
 			lumen_http_resp_free(&zresp);
@@ -586,7 +624,7 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 		}
 
 		lumen_http_resp_t tresp;
-		acme_signed_post(&sess, chal_url, "{}", false, &tresp);
+		acme_post_retry(&sess, chal_url, "{}", false, &tresp, 3);
 		lumen_http_resp_free(&tresp);
 
 		bool valid = false;
@@ -638,34 +676,42 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 	free(csr_b64);
 
 	lumen_http_resp_t fresp;
-	acme_signed_post(&sess, finalize_url, fpay, false, &fresp);
+	int fret = acme_post_retry(&sess, finalize_url, fpay, false, &fresp, 3);
 	free(fpay);
 	char cert_dl_url[384] = {0};
-	if (fresp.json && jget_str(fresp.json, "certificate")[0])
+	if (fret == 0 && fresp.json && jget_str(fresp.json, "certificate")[0])
 		snprintf(cert_dl_url, sizeof(cert_dl_url), "%s", jget_str(fresp.json, "certificate"));
 	lumen_http_resp_free(&fresp);
 
-	for (int poll = 0; !cert_dl_url[0] && poll < 15 && order_url[0]; poll++) {
+	char last_order_status[64] = {0};
+	for (int poll = 0; !cert_dl_url[0] && poll < 30 && order_url[0]; poll++) {
 		sleep(2);
 		lumen_http_resp_t presp;
-		acme_signed_post(&sess, order_url, NULL, false, &presp);
-		if (presp.json && jget_str(presp.json, "certificate")[0])
-			snprintf(cert_dl_url, sizeof(cert_dl_url), "%s", jget_str(presp.json, "certificate"));
-		else if (presp.json && strcmp(jget_str(presp.json, "status"), "invalid") == 0) {
+		if (acme_post_retry(&sess, order_url, NULL, false, &presp, 2) != 0) {
 			lumen_http_resp_free(&presp);
-			break;
+			continue;
+		}
+		if (presp.json && jget_str(presp.json, "certificate")[0]) {
+			snprintf(cert_dl_url, sizeof(cert_dl_url), "%s", jget_str(presp.json, "certificate"));
+		} else if (presp.json) {
+			snprintf(last_order_status, sizeof(last_order_status), "%s", jget_str(presp.json, "status"));
+			if (strcmp(last_order_status, "invalid") == 0) {
+				lumen_http_resp_free(&presp);
+				break;
+			}
 		}
 		lumen_http_resp_free(&presp);
 	}
 	if (!cert_dl_url[0]) {
 		unlink(next_key);
-		snprintf(err, err_sz, "ACME order finalize did not yield certificate URL");
+		snprintf(err, err_sz, "ACME order finalize did not yield certificate URL (order status: %s)",
+		         last_order_status[0] ? last_order_status : "unknown");
 		goto cleanup;
 	}
 
 	/* 7. Download PEM fullchain & atomically install */
 	lumen_http_resp_t cresp;
-	acme_signed_post(&sess, cert_dl_url, NULL, false, &cresp);
+	acme_post_retry(&sess, cert_dl_url, NULL, false, &cresp, 3);
 	if (!cresp.ok || !cresp.body || !strstr(cresp.body, "BEGIN CERTIFICATE")) {
 		unlink(next_key);
 		snprintf(err, err_sz, "ACME certificate download failed (HTTP %ld)", cresp.status);
@@ -693,6 +739,35 @@ static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, stru
 
 cleanup:
 	cleanup_one_challenge(&cur_cl, prov, aid, asec, ext);
+	return rc;
+}
+
+/*
+ * 整流程重试：实测首个订单经常在 finalize 阶段失败、第二次即成（见 issue #87）。
+ * 这里对瞬时失败再试一次（间隔 5s），配置类错误不重试。
+ */
+static int issue_one_cert(struct uci_context *ctx, struct uci_package *pkg, struct uci_section *s,
+                          bool force, bool track_job, bool *did_renew, char *err, size_t err_sz)
+{
+	int rc = -1;
+	const int max_attempts = 3;
+	for (int attempt = 0; attempt < max_attempts; attempt++) {
+		if (attempt > 0) {
+			lumen_log("WARN", "ACME [%s] retrying issuance (%d/%d) after: %s",
+			          s->e.name, attempt + 1, max_attempts, err);
+			/* 首次失败多为 LE/Cloudflare 侧短时限流，第二次重试前多等一会儿 */
+			sleep(attempt == 1 ? 10 : 60);
+		}
+		err[0] = '\0';
+		if (did_renew) *did_renew = false;
+		rc = issue_one_cert_once(ctx, pkg, s, force, track_job, did_renew, err, err_sz);
+		if (rc == 0)
+			return 0;
+		if (strstr(err, "domain list is empty") || strstr(err, "requires DNS-01") ||
+		    strstr(err, "failed to generate") || strstr(err, "not offered") ||
+		    strstr(err, "Wildcard domain"))
+			return rc;
+	}
 	return rc;
 }
 
