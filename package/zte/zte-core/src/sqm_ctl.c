@@ -2387,20 +2387,21 @@ static int cmd_status_json(void)
 			*dot = '\0';
 	}
 	if (!wan_phys[0]) {
+		struct zte_npu_wan_ports_req wreq;
+		zc_collect_wan_phys_ports(&wreq);
+		if (wreq.count > 0 && zc_valid_ifname(wreq.ifnames[0]))
+			snprintf(wan_phys, sizeof(wan_phys), "%.15s", wreq.ifnames[0]);
+	}
+	if (!wan_phys[0]) {
 		for (uint32_t i = 0; i < qst->shaper_count && i < ZTE_NPU_QOS_MAX_SHAPERS; i++) {
 			if (qst->shapers[i].queue >= 8U &&
 			    strncmp(qst->shapers[i].ifname, "lan", 3) != 0 &&
+			    strcmp(qst->shapers[i].ifname, "detached") != 0 &&
 			    qst->shapers[i].ifname[0]) {
 				snprintf(wan_phys, sizeof(wan_phys), "%.15s", qst->shapers[i].ifname);
 				break;
 			}
 		}
-	}
-	if (!wan_phys[0]) {
-		struct zte_npu_wan_ports_req wreq;
-		zc_collect_wan_phys_ports(&wreq);
-		if (wreq.count > 0 && zc_valid_ifname(wreq.ifnames[0]))
-			snprintf(wan_phys, sizeof(wan_phys), "%.15s", wreq.ifnames[0]);
 	}
 
 	if (!queue_split) {
@@ -2520,6 +2521,8 @@ static int cmd_status_json(void)
 	zc_buf_json_str(&jb, snap->wan_dev[0] ? snap->wan_dev : "auto");
 	zc_buf_puts(&jb, ",\"wan_phys\":");
 	zc_buf_json_str(&jb, wan_phys);
+	zc_buf_printf(&jb, ",\"wan_is_usb\":%s",
+		      zc_is_usb_wan_ifname(wan_phys) ? "true" : "false");
 	zc_buf_printf(&jb,
 		      ",\"active_probes\":%d,\"probes_max\":%u,"
 		      "\"whitelist_count\":%u,\"learned_ports\":%u,"
@@ -4793,7 +4796,7 @@ static int cmd_stop_policy(void)
 	if (qst) {
 		qst->version = ZTE_NPU_CTL_VERSION;
 		if (zc_npu_ctl_call(ZTE_NPU_CTL_IOC_GET_QOS_STATUS, qst, false) == 0 &&
-	    (qst->flags & ZTE_NPU_QOS_F_QUEUE_SPLIT)) {
+		    (qst->flags & (ZTE_NPU_QOS_F_SQM_ENABLED | ZTE_NPU_QOS_F_QUEUE_SPLIT))) {
 			for (uint32_t i = 0; i < qst->shaper_count && i < ZTE_NPU_QOS_MAX_SHAPERS; i++) {
 				struct zte_npu_qos_op_req op = {
 					.version = ZTE_NPU_CTL_VERSION,
@@ -4925,18 +4928,68 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 
 	int rc = 0;
 
-	/* When queue-splitting is inactive, clear any previously staged port schedulers */
-	if (!is_smart) {
+	char lan_ports[8][16];
+	size_t n_lan = 0;
+	collect_lan_shaper_ports(wan_phys, &wreq, lan_ports, &n_lan);
+
+	/*
+	 * Reconcile stale SQM shapers & schedulers on ports no longer serving as
+	 * primary WAN or LAN (e.g. across PON <-> USB WAN failover/failback),
+	 * and clear all schedulers when queue-splitting is inactive.
+	 */
+	{
 		struct zte_npu_qos_status *qst_prev = calloc(1, sizeof(*qst_prev));
 		if (qst_prev) {
 			qst_prev->version = ZTE_NPU_CTL_VERSION;
 			if (zc_npu_ctl_call(ZTE_NPU_CTL_IOC_GET_QOS_STATUS, qst_prev, false) == 0) {
+				bool prev_sqm = (qst_prev->flags &
+					(ZTE_NPU_QOS_F_SQM_ENABLED | ZTE_NPU_QOS_F_QUEUE_SPLIT)) != 0U;
+				if (prev_sqm) {
+					for (uint32_t i = 0; i < qst_prev->shaper_count && i < ZTE_NPU_QOS_MAX_SHAPERS; i++) {
+						const char *ifn = qst_prev->shapers[i].ifname;
+						bool is_wan = wan_phys[0] && strcmp(ifn, wan_phys) == 0;
+						bool is_lan = false;
+
+						if (!ifn[0] || strcmp(ifn, "detached") == 0)
+							continue;
+						for (size_t j = 0; j < n_lan; j++) {
+							if (strcmp(ifn, lan_ports[j]) == 0) {
+								is_lan = true;
+								break;
+							}
+						}
+						if (is_wan || (is_lan && qst_prev->shapers[i].queue == 8U))
+							continue;
+						struct zte_npu_qos_op_req cop;
+						memset(&cop, 0, sizeof(cop));
+						cop.version = ZTE_NPU_CTL_VERSION;
+						cop.op = ZTE_NPU_QOS_OP_CLEAR_SHAPER;
+						cop.queue = qst_prev->shapers[i].queue;
+						snprintf(cop.ifname, sizeof(cop.ifname), "%s", ifn);
+						(void)zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &cop, true);
+					}
+				}
 				for (uint32_t i = 0; i < qst_prev->sched_count && i < ZTE_NPU_QOS_MAX_SCHEDS; i++) {
+					const char *ifn = qst_prev->scheds[i].ifname;
+					bool keep = false;
+
+					if (!ifn[0] || strcmp(ifn, "detached") == 0)
+						continue;
+					if (is_smart) {
+						if (wan_phys[0] && strcmp(ifn, wan_phys) == 0)
+							keep = true;
+						for (size_t j = 0; !keep && j < n_lan; j++) {
+							if (strcmp(ifn, lan_ports[j]) == 0)
+								keep = true;
+						}
+					}
+					if (keep || (!prev_sqm && is_smart))
+						continue;
 					struct zte_npu_qos_op_req cop;
 					memset(&cop, 0, sizeof(cop));
 					cop.version = ZTE_NPU_CTL_VERSION;
 					cop.op = ZTE_NPU_QOS_OP_CLEAR_SCHED;
-					snprintf(cop.ifname, sizeof(cop.ifname), "%s", qst_prev->scheds[i].ifname);
+					snprintf(cop.ifname, sizeof(cop.ifname), "%s", ifn);
 					(void)zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &cop, true);
 				}
 			}
@@ -5009,9 +5062,6 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 	}
 
 	/* 2. Stage/configure LAN downstream shapers & Q0..Q7 schedulers */
-	char lan_ports[8][16];
-	size_t n_lan = 0;
-	collect_lan_shaper_ports(wan_phys, &wreq, lan_ports, &n_lan);
 	for (size_t i = 0; err == 0 && i < n_lan; i++) {
 		struct zte_npu_qos_op_req op;
 		memset(&op, 0, sizeof(op));
@@ -5299,7 +5349,7 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 		if (min_pct > max_pct)
 			min_pct = max_pct;
 
-		const char *safe_wan_phys = (upload > 0 && wan_phys[0] &&
+		const char *safe_wan_phys = (wan_phys[0] &&
 					     zc_valid_ifname(wan_phys)) ?
 					    wan_phys : "none";
 		uint32_t ar_q0_pct = is_smart ? zc_uci_get_u32(wan, "q0_cap_percent", 25U) : 0U;
@@ -6092,7 +6142,7 @@ int sqm_npu_ctl_main(int argc, char **argv)
 		rc = cmd_apply_policy(true, false);
 		need_procd_notify = (rc == 0);
 	} else if (!strcmp(sub, "start")) {
-		rc = cmd_apply_policy(false, true);
+		rc = cmd_apply_policy(true, true);
 	} else if (!strcmp(sub, "reload")) {
 		rc = cmd_apply_policy(false, false);
 	} else if (!strcmp(sub, "stop")) {

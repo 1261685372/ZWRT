@@ -363,13 +363,19 @@ static void init_port_set(struct port_set *ps, const char *csv)
 	for (tok = strtok_r(buf, ", ", &save);
 	     tok && ps->count < MAX_PORTS;
 	     tok = strtok_r(NULL, ", ", &save)) {
-		char sys_path[128];
+		char sys_path[128], rel[384];
 		int idx = ps->count;
 
 		snprintf(ps->names[idx], sizeof(ps->names[idx]), "%s", tok);
 		snprintf(sys_path, sizeof(sys_path),
 			 "/sys/class/net/%s/statistics/tx_bytes", tok);
+#ifdef ZTE_CORE_MULTICALL
+		ps->tx_fds[idx] = open(zc_rel_path(sys_path, rel, sizeof(rel)),
+				       O_RDONLY | O_CLOEXEC);
+#else
+		(void)rel;
 		ps->tx_fds[idx] = open(sys_path, O_RDONLY | O_CLOEXEC);
+#endif
 		ps->count++;
 	}
 }

@@ -595,6 +595,7 @@ void sqm_hist_lock_release(int tok);
 int npu_qos_main(int argc, char **argv);
 int zte_client_limits_main(int argc, char **argv);
 int zx279133_wan_ports_main(int argc, char **argv);
+bool zc_is_usb_wan_ifname(const char *ifname);
 void zc_sqm_append_mac_apps_cat_json(const struct zc_oaf_catalog *app_cat,
 				     const struct sqm_hist_mac *mr,
 				     struct zc_buf *jb);

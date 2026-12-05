@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=sqm-npu-policy
-PKG_RELEASE:=29
+PKG_RELEASE:=30
 PKG_FILE_DEPENDS:=$(CURDIR)/files $(CURDIR)/src
 PKG_LICENSE:=GPL-2.0-only
 
@@ -41,10 +41,12 @@ endef
 
 define Package/sqm-npu-policy/install
 	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d $(1)/etc/sqm-npu \
-		$(1)/usr/sbin
+		$(1)/etc/hotplug.d/iface $(1)/etc/hotplug.d/net $(1)/usr/sbin
 	$(INSTALL_CONF) ./files/sqm-npu.config $(1)/etc/config/sqm-npu
 	$(INSTALL_CONF) ./files/custom_oaf.cfg $(1)/etc/sqm-npu/custom_oaf.cfg
 	$(INSTALL_BIN) ./files/sqm-npu.init $(1)/etc/init.d/sqm-npu
+	$(INSTALL_DATA) ./files/95-sqm-npu.iface $(1)/etc/hotplug.d/iface/95-sqm-npu
+	$(INSTALL_DATA) ./files/95-sqm-npu.net $(1)/etc/hotplug.d/net/95-sqm-npu
 	$(LN) zte-core $(1)/usr/sbin/sqm-npu-ctl
 	$(LN) zte-core $(1)/usr/sbin/sqm-npu-autorate
 endef

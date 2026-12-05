@@ -126,6 +126,257 @@ static void strip_vlan_or_link(const char *in, char *out, size_t out_sz)
 		*dot = '\0';
 }
 
+static bool read_u32_be_rel(const char *abs_path, uint32_t *out)
+{
+	char rel[384];
+	uint8_t b[4];
+	FILE *fp = fopen(zc_rel_path(abs_path, rel, sizeof(rel)), "rb");
+
+	if (!fp)
+		return false;
+	if (fread(b, 1, 4, fp) != 4) {
+		fclose(fp);
+		return false;
+	}
+	fclose(fp);
+	*out = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+	       ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+	return true;
+}
+
+static bool dt_node_available_rel(const char *dir_abs)
+{
+	char st_p[320], rel[384], buf[32];
+	FILE *fp;
+	size_t n;
+
+	if (!path_exists_rel(dir_abs))
+		return false;
+	snprintf(st_p, sizeof(st_p), "%s/status", dir_abs);
+	if (!path_exists_rel(st_p))
+		return true;
+	fp = fopen(zc_rel_path(st_p, rel, sizeof(rel)), "rb");
+	if (!fp)
+		return true;
+	n = fread(buf, 1, sizeof(buf) - 1U, fp);
+	fclose(fp);
+	buf[n] = '\0';
+	while (n > 0 && (buf[n - 1U] == '\0' || buf[n - 1U] == '\n' ||
+			 buf[n - 1U] == '\r'))
+		buf[--n] = '\0';
+	return strcmp(buf, "okay") == 0 || strcmp(buf, "ok") == 0;
+}
+
+static bool soc_is_zx279132(void)
+{
+	char rel[384], buf[256];
+	FILE *fp = fopen(zc_rel_path("/proc/device-tree/compatible",
+				     rel, sizeof(rel)), "rb");
+	size_t n, off = 0;
+
+	if (!fp)
+		return false;
+	n = fread(buf, 1, sizeof(buf) - 1U, fp);
+	fclose(fp);
+	buf[n] = '\0';
+	while (off < n) {
+		const char *tok = buf + off;
+		size_t tlen = strlen(tok);
+
+		if (strcmp(tok, "zte,zx279132") == 0 ||
+		    strncmp(tok, "zte,zx279132-", 13) == 0)
+			return true;
+		off += tlen + 1U;
+	}
+	return false;
+}
+
+static bool dt_uses_smac0(void)
+{
+	static const char * const ge_dirs[] = {
+		"/proc/device-tree/soc/ethernet@19000000/ge-ports",
+		"/proc/device-tree/soc/ethernet@19000000/sg351-ge-ports",
+		"/proc/device-tree/ge-ports",
+	};
+	uint32_t hw = 0;
+
+	if (read_u32_be_rel("/proc/device-tree/soc/ethernet@19000000/zte,primary-hw-port",
+			    &hw) && hw == 1U)
+		return true;
+
+	for (size_t i = 0; i < sizeof(ge_dirs) / sizeof(ge_dirs[0]); i++) {
+		char rel[384];
+		DIR *d;
+		struct dirent *e;
+
+		if (!dt_node_available_rel(ge_dirs[i]))
+			continue;
+		d = opendir(zc_rel_path(ge_dirs[i], rel, sizeof(rel)));
+		if (!d)
+			continue;
+		while ((e = readdir(d)) != NULL) {
+			char cp[320], rp[352];
+			uint32_t reg = UINT32_MAX;
+
+			if (strcmp(e->d_name, "port") != 0 &&
+			    strncmp(e->d_name, "port@", 5) != 0)
+				continue;
+			snprintf(cp, sizeof(cp), "%s/%s", ge_dirs[i], e->d_name);
+			if (!dt_node_available_rel(cp))
+				continue;
+			snprintf(rp, sizeof(rp), "%s/reg", cp);
+			if (read_u32_be_rel(rp, &reg)) {
+				if (reg == 0U) {
+					closedir(d);
+					return true;
+				}
+			} else if (strcmp(e->d_name, "port@0") == 0) {
+				closedir(d);
+				return true;
+			}
+		}
+		closedir(d);
+	}
+
+	{
+		char rel[384];
+		DIR *nd = opendir(zc_rel_path("/sys/class/net", rel, sizeof(rel)));
+		if (nd) {
+			struct dirent *ne;
+			while ((ne = readdir(nd)) != NULL) {
+				char drv[64], ofp[320], ofrel[384], lbuf[256];
+				ssize_t n;
+
+				if (ne->d_name[0] == '.')
+					continue;
+				if (!read_driver_basename(ne->d_name, drv, sizeof(drv)) ||
+				    strcmp(drv, "zx279133-sg351-ge") != 0)
+					continue;
+				snprintf(ofp, sizeof(ofp),
+					 "/sys/class/net/%s/device/of_node", ne->d_name);
+				n = readlink(zc_rel_path(ofp, ofrel, sizeof(ofrel)),
+					     lbuf, sizeof(lbuf) - 1U);
+				if (n > 0) {
+					lbuf[n] = '\0';
+					const char *b = strrchr(lbuf, '/');
+					if (b && strcmp(b + 1, "port@0") == 0) {
+						closedir(nd);
+						return true;
+					}
+				}
+			}
+			closedir(nd);
+		}
+	}
+	return false;
+}
+
+static bool usb_wan_npu_supported(bool is_dsa)
+{
+	return !is_dsa && !soc_is_zx279132() && !dt_uses_smac0();
+}
+
+static bool has_usb_bus_ancestor_rel(const char *ifname)
+{
+	char pbuf[320], rel[384], lbuf[256];
+	ssize_t n;
+
+	snprintf(pbuf, sizeof(pbuf), "/sys/class/net/%s/device/driver", ifname);
+	n = readlink(zc_rel_path(pbuf, rel, sizeof(rel)), lbuf, sizeof(lbuf) - 1U);
+	if (n > 0) {
+		lbuf[n] = '\0';
+		if (strstr(lbuf, "/bus/usb/drivers/") ||
+		    strstr(lbuf, "/usb/drivers/"))
+			return true;
+	}
+
+	for (unsigned int up = 0; up <= 6U; up++) {
+		char up_seg[64] = "";
+		for (unsigned int k = 0; k < up; k++)
+			strncat(up_seg, "/..", sizeof(up_seg) - strlen(up_seg) - 1U);
+		snprintf(pbuf, sizeof(pbuf), "/sys/class/net/%s/device%s/subsystem",
+			 ifname, up_seg);
+		n = readlink(zc_rel_path(pbuf, rel, sizeof(rel)),
+			     lbuf, sizeof(lbuf) - 1U);
+		if (n <= 0)
+			continue;
+		lbuf[n] = '\0';
+		const char *base = strrchr(lbuf, '/');
+		if (strcmp(base ? (base + 1) : lbuf, "usb") == 0)
+			return true;
+	}
+	return false;
+}
+
+static bool is_usb_wan_netdev(const char *ifname, const char *drv)
+{
+	static const char * const usb_drivers[] = {
+		"cdc_ncm", "cdc_mbim", "cdc_ether", "rndis_host",
+		"huawei_cdc_ncm", "cdc_eem", "cdc_subset",
+		"r8152", "ax88179_178a", "asix", "aqc111", "ipheth",
+	};
+	char pbuf[256], rel[384], tbuf[32];
+	bool drv_ok = false;
+	FILE *fp;
+
+	if (!strncmp(ifname, "pon", 3) || !strncmp(ifname, "br-", 3) ||
+	    !strncmp(ifname, "wlan", 4) || !strncmp(ifname, "phy", 3) ||
+	    !strncmp(ifname, "apcli", 5) || !strncmp(ifname, "ra", 2) ||
+	    !strncmp(ifname, "wds", 3))
+		return false;
+
+	for (size_t i = 0; i < sizeof(usb_drivers) / sizeof(usb_drivers[0]); i++) {
+		if (strcmp(drv, usb_drivers[i]) == 0) {
+			drv_ok = true;
+			break;
+		}
+	}
+	if (!drv_ok)
+		return false;
+
+	snprintf(pbuf, sizeof(pbuf), "/sys/class/net/%s/phy80211", ifname);
+	if (path_exists_rel(pbuf))
+		return false;
+	snprintf(pbuf, sizeof(pbuf), "/sys/class/net/%s/wireless", ifname);
+	if (path_exists_rel(pbuf))
+		return false;
+
+	snprintf(pbuf, sizeof(pbuf), "/sys/class/net/%s/type", ifname);
+	fp = fopen(zc_rel_path(pbuf, rel, sizeof(rel)), "r");
+	if (fp) {
+		long arp_type = 0;
+		if (fgets(tbuf, sizeof(tbuf), fp))
+			arp_type = strtol(tbuf, NULL, 0);
+		fclose(fp);
+		if (arp_type != 1L) /* ARPHRD_ETHER */
+			return false;
+	}
+
+	snprintf(pbuf, sizeof(pbuf), "/sys/class/net/%s/flags", ifname);
+	fp = fopen(zc_rel_path(pbuf, rel, sizeof(rel)), "r");
+	if (fp) {
+		unsigned long fl = 0;
+		if (fgets(tbuf, sizeof(tbuf), fp))
+			fl = strtoul(tbuf, NULL, 0);
+		fclose(fp);
+		if ((fl & 0x18UL) != 0UL) /* IFF_LOOPBACK | IFF_POINTOPOINT */
+			return false;
+	}
+
+	return has_usb_bus_ancestor_rel(ifname);
+}
+
+bool zc_is_usb_wan_ifname(const char *ifname)
+{
+	char drv[64];
+
+	if (!ifname || !*ifname)
+		return false;
+	if (!read_driver_basename(ifname, drv, sizeof(drv)))
+		return false;
+	return is_usb_wan_netdev(ifname, drv);
+}
+
 static bool is_eligible_wan_port(const char *ifname, bool is_dsa)
 {
 	char net_p[256], br_p[256], brport_p[256], dsa_p[256], drv[64];
@@ -151,6 +402,9 @@ static bool is_eligible_wan_port(const char *ifname, bool is_dsa)
 	if (strcmp(drv, "zx279133-pon") == 0 ||
 	    strcmp(drv, "zx279133-eth") == 0 ||
 	    strcmp(drv, "zx279133-sg351-ge") == 0)
+		return true;
+
+	if (is_usb_wan_netdev(ifname, drv) && usb_wan_npu_supported(is_dsa))
 		return true;
 
 	if (is_dsa && strchr(ifname, '.') == NULL) {
@@ -560,44 +814,71 @@ void zc_collect_wan_phys_ports(struct zte_npu_wan_ports_req *req_out)
 					     &uci_br_ports, &phys_ports);
 
 	/*
-	 * Early-boot L3 PON ONU fallback: if an enabled UCI WAN exists
-	 * (cand_devs.count > 0, e.g. pppoe-wan or upper dev not yet created
-	 * in sysfs when sqm-npu starts) and no physical WAN resolved yet,
-	 * fall back to `pon` when `pon` exists and is not enslaved to a bridge.
+	 * Early-boot / unzoned L3 PON ONU fallback: keep `pon` registered during
+	 * cold boot (before pppoe-wan or pon.<vid> appears in sysfs, or during
+	 * O1..O4 optical registration) whenever UCI declares an active L3 PON
+	 * WAN or an unresolved PPPoE upper device without any non-PON lower dev.
+	 * Never falsely add `pon` when UCI only configures a non-PON device
+	 * (such as an unplugged USB WAN `usb0`).
 	 */
-	if (phys_ports.count == 0 && cand_devs.count > 0 && !is_dsa &&
+	if (!is_dsa && !set_contains(&phys_ports, "pon") &&
 	    is_pon_port_name("pon") &&
 	    path_exists_rel("/sys/class/net/pon") &&
-	    !path_exists_rel("/sys/class/net/pon/brport"))
-		set_add(&phys_ports, "pon");
+	    !path_exists_rel("/sys/class/net/pon/brport")) {
+		bool want_pon = have_net_doc && has_active_l3_pon_wan(&net_doc);
 
-	/*
-	 * Unzoned L3 PON WAN fallback: if the user deleted `wan` and created a
-	 * manual L3 PON WAN (pppoe/dhcp/static on `pon` or `pon.<vid>`) without
-	 * attaching it to firewall zone `wan`, keep `pon` registered as a WAN
-	 * port so NPU hardware flow offloading is never silently cleared.
-	 */
-	if (have_net_doc && !is_dsa && !set_contains(&phys_ports, "pon") &&
-	    is_pon_port_name("pon") &&
-	    path_exists_rel("/sys/class/net/pon") &&
-	    !path_exists_rel("/sys/class/net/pon/brport") &&
-	    has_active_l3_pon_wan(&net_doc))
-		set_add(&phys_ports, "pon");
+		if (!want_pon && phys_ports.count == 0 && cand_devs.count > 0 &&
+		    !have_net_doc) {
+			bool all_pppoe = true;
+			for (size_t i = 0; i < cand_devs.count; i++) {
+				char cp[256];
+				if (is_pon_l3_dev_name(cand_devs.items[i])) {
+					want_pon = true;
+					break;
+				}
+				snprintf(cp, sizeof(cp), "/sys/class/net/%s",
+					 cand_devs.items[i]);
+				if (strncmp(cand_devs.items[i], "pppoe-", 6) != 0 ||
+				    path_exists_rel(cp))
+					all_pppoe = false;
+			}
+			if (all_pppoe)
+				want_pon = true;
+		}
+		if (want_pon)
+			set_add(&phys_ports, "pon");
+	}
 
 	if (have_net_doc)
 		zc_uci_free(&net_doc);
 
 	/*
-	 * Keep `pon` first when both PON and an Ethernet secondary WAN are
-	 * configured simultaneously so `pon` remains Primary WAN (USCH/PPPoE)
-	 * and `sqm-npu` selects `pon` as the default primary upload shaper.
+	 * Rank online (carrier=1) WAN ports ahead of offline ports while
+	 * retaining `pon` priority among equally ready ports:
+	 *   0: online pon, 1: online USB/Ethernet, 2: offline pon, 3: offline USB/Ethernet.
 	 */
-	for (size_t pass = 0; pass < 2; pass++) {
+	bool online_ports[32] = { false };
+	for (size_t i = 0; i < phys_ports.count && i < 32U; i++) {
+		char cp[256], rel[384];
+		FILE *fp;
+
+		snprintf(cp, sizeof(cp), "/sys/class/net/%s/carrier",
+			 phys_ports.items[i]);
+		fp = fopen(zc_rel_path(cp, rel, sizeof(rel)), "r");
+		if (fp) {
+			int ch = fgetc(fp);
+			fclose(fp);
+			online_ports[i] = (ch == '1');
+		}
+	}
+	for (size_t pass = 0; pass < 4U; pass++) {
 		for (size_t i = 0; i < phys_ports.count &&
 		     req_out->count < ZTE_NPU_WAN_MAX_PORTS; i++) {
 			bool is_pon = strcmp(phys_ports.items[i], "pon") == 0;
+			size_t prio = (online_ports[i] ? 0U : 2U) +
+				      (is_pon ? 0U : 1U);
 
-			if ((pass == 0) != is_pon)
+			if (pass != prio)
 				continue;
 			snprintf(req_out->ifnames[req_out->count],
 				 sizeof(req_out->ifnames[0]),

@@ -561,7 +561,7 @@ return view.extend({
 				ul = rate;
 			} else if (ifn.indexOf('lan') === 0) {
 				dl = rate;
-			} else if (ifn === 'eth0' && (hasPon || (wanPhys && wanPhys !== 'eth0'))) {
+			} else if (ifn !== 'detached' && (hasPon || (wanPhys && wanPhys !== ifn))) {
 				eth0Fallback = rate;
 			} else if (!wanPhys && !ul) {
 				ul = rate;
@@ -911,7 +911,7 @@ return view.extend({
 					E('div', { 'class': 'zsqm-kpi-foot' },
 						ar && ar.running
 							? ('Autorate [' + (ar.state || 'hold') + '] · RTT ' + (Number(ar.rtt_ms) || 0).toFixed(1) + ' ms')
-							: ('接口 ' + (cfg.wan_phys ? (cfg.wan_dev + ' (' + cfg.wan_phys + ')') : (cfg.wan_dev || '自动探测'))))
+							: ('接口 ' + (cfg.wan_phys ? (cfg.wan_dev + ' (' + cfg.wan_phys + ((cfg.wan_is_usb || /^usb/.test(cfg.wan_phys)) ? ' · 1Gbps 硬件环回' : '') + ')') : (cfg.wan_dev || '自动探测'))))
 				]),
 				E('div', { 'class': 'zsqm-card' }, [
 					E('div', { 'class': 'zsqm-kpi-lbl' }, '硬件令牌桶与终端管控'),
@@ -3347,7 +3347,7 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.taboption('basic', widgets.DeviceSelect, 'wan_ifname', _('WAN interface'),
-			'留空自动探测当前活动 WAN（支持电口 eth1、光口业务 pon.<VLAN>、pppoe-wan 或 @wan 逻辑别名；光口自动保护 GPON T-CONT 0 OMCI 通道并同步 EPON LLID 0）。');
+			'留空自动探测当前活动 WAN（支持 USB 有线网卡 / 手机共享 usb0、电口 eth1、光口业务 pon.<VLAN>、pppoe-wan 或 @wan 逻辑别名；USB WAN 经 NPU 1Gbps 硬件环回整形，光口自动保护 GPON T-CONT 0 OMCI 通道并同步 EPON LLID 0）。');
 		o.noaliases = false;
 		o.optional = true;
 		o.rmempty = true;
