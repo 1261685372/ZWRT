@@ -940,6 +940,7 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 	char raw_2180[36] = { 0 };
 	char raw_2181[36] = { 0 };
 	char raw_2182[36] = { 0 };
+	char raw_2183[64] = { 0 };
 	char alt_mac[18] = { 0 };
 	size_t i, cur;
 
@@ -1005,9 +1006,8 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 					sizeof(out->model), true);
 			break;
 		case 2183:
-			if (!out->model[0])
-				tagh_copy_ascii(val, vlen, out->model,
-						sizeof(out->model), true);
+			tagh_copy_ascii(val, vlen, raw_2183,
+					sizeof(raw_2183), true);
 			break;
 		case 2176:
 			tagh_copy_ascii(val, vlen, out->vendor_id,
@@ -1047,10 +1047,11 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 		snprintf(out->mac, sizeof(out->mac), "%s", alt_mac);
 
 	/*
-	 * Reconcile OEM TAGH0201 vendor sub-schemas (verified from sismac):
+	 * Reconcile OEM TAGH0201 vendor sub-schemas (verified from sismac/setmac):
 	 *  - Skyworth ("SKYW"): 2178=GPONPWD, 2180=PONLOID, 2181=PONPASSWD,
 	 *    2182=EPONSN (8-hex VSSN), 2183=MODELID.
-	 *  - ZTE ("ZTEG" / generic): 2180=GPONPWD, 2181=LOID, 2182=LOID_PASSWD.
+	 *  - ZTE ("ZTEG" / generic): 2180=GPONPWD, 2181=LOID, 2182=LOID_PASSWD,
+	 *    2183=FirstUseDate (CMCC) or PSK (CT) — never model.
 	 */
 	if (strncasecmp(out->vendor_id, "SKYW", 4U) == 0 ||
 	    strncasecmp(out->sn, "SKYW", 4U) == 0) {
@@ -1059,6 +1060,8 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 		snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%s", raw_2181);
 		if (!out->vssn[0] && raw_2182[0])
 			snprintf(out->vssn, sizeof(out->vssn), "%s", raw_2182);
+		if (!out->model[0] && raw_2183[0])
+			snprintf(out->model, sizeof(out->model), "%s", raw_2183);
 	} else {
 		snprintf(gpon_pw, sizeof(gpon_pw), "%.*s",
 			 (int)(sizeof(gpon_pw) - 1), raw_2180);
@@ -1071,6 +1074,7 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 	zte_secure_zero(raw_2180, sizeof(raw_2180));
 	zte_secure_zero(raw_2181, sizeof(raw_2181));
 	zte_secure_zero(raw_2182, sizeof(raw_2182));
+	zte_secure_zero(raw_2183, sizeof(raw_2183));
 
 	/*
 	 * On boards like G7615 CU (V1.1), tag 512 holds a 19-char factory/board

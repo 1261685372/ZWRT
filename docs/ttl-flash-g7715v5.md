@@ -1,6 +1,6 @@
-# ZTE ZXHN G7715V5（中国联通 FTTR Wi-Fi 7 主网关）TTL 内存引导与安全红线说明【测试 / 未实机验证】
+# ZTE ZXHN G7715V5（中国移动 FTTR Wi-Fi 7 主网关）TTL 内存引导与安全红线说明【测试 / 实机验证中】
 
-- **适用机型**：ZTE ZXHN G7715V5（中国联通 FTTR Wi-Fi 7 主网关）— **测试 / 未实机验证**
+- **适用机型**：ZTE ZXHN G7715V5（中国移动 FTTR Wi-Fi 7 主网关）— **测试 / 实机验证中**
 - **Target Profile**：`zte_g7715v5`
 - **硬件规格**：`ZX279133`（`133s` 安全启动，双核 Cortex-A53）、`512 MiB` DDR（含 `96 MiB` 可复用 CMA、统一 `32 MiB` PON `se-ddr` @ `0x91000000` + `32 MiB` Wi-Fi `woe-ddr` @ `0x93000000` + `576 KiB` EL3 `secmon` @ `0x9ff70000`）、`256 MiB` SPI-NAND、上行多模自适应 PON 光口（`GN28L97` BOSA @ `I2C0`）+ `ZX279201` 伴随芯片（经 `XMAC0` `10GBASE-R` 承载 1× 2.5G `RTL8221B` `lan1` 及可选下行 FTTR `mini-olt` `UX3326` @ `I2C1`）+ 3× 1G 直连千兆口（丝印倒序 `lan2~lan4`）+ 高通 **`QCN9224` Wi-Fi 7**（PCIe Gen3，`ath12k` + NPU Stock Direct `REO8 + TCL3/WBM4` 硬件加速）
 - **当前状态**：首阶段采用**纯内存引导方案（仅产出 `initramfs.itb`，暂不生成 `squashfs-sysupgrade.bin`）**，设备树将全部 11 个原厂 SPI-NAND 分区标为只读（`read-only;`），待实机核验 U-Boot `bootm` SecBoot 行为与持久化分区布局后再开放闪存刷写。
@@ -12,7 +12,7 @@
 | **内存引导测试包**（FIT `#config-1`） | `immortalwrt-zte-zx279133-zte_g7715v5-initramfs.itb` |
 | **正式持久化包** | *(首阶段暂不生成，全闪存分区只读保护)* |
 
-默认自动选装：`kmod-zte-zx279201`（`SSP0` SPI 伴随桥驱动）、`kmod-ath12k` + `ath12k-firmware-qcn9274` + `wpad-openssl`（Wi-Fi 7 驱动与固件），开机由 `/etc/hotplug.d/firmware/11-ath12k-caldata` 只读挂载原厂 `wlan` JFFS2 分区自动提取 `board.bin` / `caldata.bin` / `regdb.bin`，并由 DT 门控热插拔脚本自动派生双频独立本地管理 MAC 与 5 GHz `EHT160` 频宽；下行 FTTR 从光口实验工具 `zte-miniolt` 可在 `make menuconfig` → `Network` 按需选装。
+默认自动选装：`kmod-zte-zx279201`（`SSP0` SPI 伴随桥驱动）、`kmod-ath12k` + `ath12k-firmware-qcn9274` + `wpad-openssl`（Wi-Fi 7 驱动与固件），开机由 `/etc/hotplug.d/firmware/11-ath12k-caldata` 只读挂载原厂 `wlan` JFFS2 分区自动提取 `caldata`（无后缀，122,880 B）至 `board.bin` / `cal-pci-0000:01:00.0.bin`，并由 DT 门控热插拔脚本自动派生双频独立本地管理 MAC 与 5 GHz `EHT160` 频宽；下行 FTTR 从光口实验工具 `zte-miniolt` 可在 `make menuconfig` → `Network` 按需选装。
 
 ## 二、串口参数与 `512 MiB` 内存防撞硬约束
 
@@ -65,7 +65,8 @@ bootm 0x88000000#config-1
    ```bash
    lspci
    dmesg | grep -iE 'pcie|msi|zx279201|ath12k|woe|nppt|pon'
-   cat /sys/kernel/debug/zx279133/*/wifi_vports
+   cat /sys/kernel/debug/zx279133_wifi   # QCA WOE 状态统一在此导出（无 zx279133_woe）
+   cat /sys/kernel/debug/ath12k/*/woe_peers
    zte-ponctl status
    ```
 
@@ -78,7 +79,7 @@ bootm 0x88000000#config-1
 | `mtd0` | `u-boot` | `0x00000000` | `3 MiB` | **RO，严禁擦写**（`133s` 加密 SPL/U-Boot、EL3 安全监控与环境变量） |
 | `mtd1` | `others` | `0x00300000` | `2 MiB` | **RO，严禁擦写**（原厂双槽启动标志等元数据） |
 | `mtd2` | `parameter tags` | `0x00500000` | `2 MiB` | **RO，严禁擦写**（出厂 MAC/SN 与 `GN28L97` BOSA 光校准数据） |
-| `mtd3` | `wlan` | `0x00700000` | `2 MiB` | **RO，严禁擦写**（原厂 JFFS2 格式，含 QCN9224 `caldata.bin` 射频校准） |
+| `mtd3` | `wlan` | `0x00700000` | `2 MiB` | **RO，严禁擦写**（原厂 JFFS2 格式，含 QCN9224 `caldata` 射频校准与 `paramtag`） |
 | `mtd4` | `usercfg` | `0x00900000` | `8 MiB` | **RO，严禁擦写**（备份光校准与原厂用户配置） |
 | `mtd5` | `middle` | `0x01100000` | `6 MiB` | **RO，只读保留**（原厂中间件分区） |
 | `mtd6` / `mtd7` | `kernel1` / `kernel2` | `0x01700000` / `0x04700000` | 各 `48 MiB` | **RO，只读保留**（原厂主备签名系统槽） |
