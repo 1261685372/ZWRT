@@ -613,7 +613,8 @@ uint8_t zte_mode_from_str(const char *s)
 	if (!strcasecmp(s, "10gepon_sym") || !strcasecmp(s, "10gepon-sym") ||
 	    !strcmp(s, "4"))
 		return ZTE_PON_MODE_10GEPON_SYM;
-	if (!strcasecmp(s, "epon") || !strcasecmp(s, "epon-1g") || !strcmp(s, "0"))
+	if (!strcasecmp(s, "epon") || !strcasecmp(s, "epon-1g") ||
+	    !strcasecmp(s, "1gepon") || !strcmp(s, "0"))
 		return ZTE_PON_MODE_EPON;
 	return ZTE_PON_MODE_XGPON;
 }

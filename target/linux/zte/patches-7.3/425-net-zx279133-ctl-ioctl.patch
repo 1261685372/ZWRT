@@ -1606,10 +1606,21 @@
  	return ret;
  }
  
-@@ -116,11 +224,24 @@
- 	return mode == 0 || mode == 1 || mode == 4;
- }
+@@ -113,7 +221,26 @@
+ {
+ 	u8 mode = READ_ONCE(eth->pon_mode);
  
+-	return mode == 0 || mode == 1 || mode == 4;
++	return eth->has_pon_port && (mode == 0 || mode == 1 || mode == 4);
++}
++
++static int zx279133_qos_plan(struct zx279133_eth *eth, u8 port,
++			     const struct zte_nppt_shaper_request *request,
++			     struct zte_nppt_shaper_status *status,
++			     bool require_shaping);
++static int zx279133_qos_write(struct zx279133_eth *eth, u8 port, u8 queue,
++			      const struct zte_nppt_ssch_shaper *value);
++
 +static u32 zx279133_qos_red_in_max(u8 port)
 +{
 +	/* Match per-queue RAM2 in_max limits from zx279133_red_buffer_prepare()
@@ -1620,10 +1631,10 @@
 +	if (port < 5U)
 +		return 0x0200U;
 +	return 0x0400U;
-+}
-+
+ }
+ 
  static void zx279133_qos_red_apply(struct zx279133_eth *eth,
- 				   struct zx279133_shaper_policy *policy,
+@@ -121,6 +248,7 @@
  				   u8 port, u32 rate_kbps)
  {
  	static const u32 target_ms[8] = { 4, 5, 6, 12, 12, 15, 25, 25 };
@@ -1631,7 +1642,16 @@
  	unsigned int q;
  
  	if (!eth->red_prepared)
-@@ -141,10 +262,13 @@
+@@ -129,7 +257,7 @@
+ 	if (!policy->red_saved) {
+ 		for (q = 0; q < 8; q++) {
+ 			u16 rqid = (port == ZX279133_QOS_PORT_PON) ?
+-				   (8U + q) : (320U + port * 8U + q);
++				   (16U + q) : (320U + port * 8U + q);
+ 
+ 			if (zx279133_native_red_buffer_get(
+ 				    eth, rqid, &policy->red_original[q]))
+@@ -141,22 +269,34 @@
  	for (q = 0; q < 8; q++) {
  		struct zte_nppt_red_buffer cfg = policy->red_original[q];
  		u64 bdp_bytes = div_u64((u64)rate_kbps * target_ms[q], 8U);
@@ -1649,7 +1669,122 @@
  		cfg.green_th1 = blocks;
  		cfg.yellow_th0 = cfg.green_th0;
  		cfg.yellow_th1 = cfg.green_th1;
-@@ -224,7 +348,8 @@
+ 
+ 		if (port == ZX279133_QOS_PORT_PON) {
+-			unsigned int first = zx279133_qos_is_epon(eth) ? 0U : 1U;
++			bool is_epon = zx279133_qos_is_epon(eth);
+ 			unsigned int t;
+ 
+-			policy->red_tcont0 = (first == 0U);
+-			for (t = first; t <= 15; t++)
++			policy->red_tcont0 = is_epon;
++			/*
++			 * Protect control T-CONTs from RED tightening:
++			 *  - EPON/10G-EPON: odd T-CONTs (esp. T-CONT 1 Q0 = OAM Q8)
++			 *  - GPON/XG(S)-PON: T-CONT 0 (OMCI)
++			 */
++			for (t = 0; t <= 15; t++) {
++				bool data = is_epon ? ((t & 1U) == 0U) : (t >= 1U);
++
+ 				(void)zx279133_native_red_buffer_set(
+-					eth, t * 8U + q, &cfg);
++					eth, t * 8U + q,
++					data ? &cfg : &policy->red_original[q]);
++			}
+ 		} else if (port < ZX279133_QOS_SSCH_PORTS) {
+ 			(void)zx279133_native_red_buffer_set(
+ 				eth, 320U + port * 8U + q, &cfg);
+@@ -174,9 +314,7 @@
+ 		return;
+ 	for (q = 0; q < 8; q++) {
+ 		if (port == ZX279133_QOS_PORT_PON) {
+-			unsigned int first = policy->red_tcont0 ? 0U : 1U;
+-
+-			for (t = first; t <= 15; t++)
++			for (t = 0; t <= 15; t++)
+ 				(void)zx279133_native_red_buffer_set(
+ 					eth, t * 8U + q,
+ 					&policy->red_original[q]);
+@@ -189,16 +327,60 @@
+ 	policy->red_tcont0 = false;
+ }
+ 
++static void zx279133_qos_sync_epon_1g_cap(struct zx279133_eth *eth)
++{
++	struct zx279133_shaper_policy *policy;
++	u8 mode;
++	bool want_cap;
++
++	if (!eth || !eth->has_pon_port || !eth->hardware_prepared ||
++	    !eth->usch_prepared)
++		return;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	policy = &eth->qos.policy[ZX279133_QOS_PORT_PON][ZTE_NPPT_SHAPER_PORT];
++	if (policy->status.configured && policy->status.applied) {
++		WRITE_ONCE(eth->epon_1g_cap_applied, false);
++		return;
++	}
++
++	mode = READ_ONCE(eth->pon_mode);
++	/*
++	 * OEM switch.ko:sw_qos_set_overall_bandwidth caps 1G-US EPON modes
++	 * (10G-EPON Asym mode 1 & 1G-EPON mode 0) to 1,000,000 kbps on even
++	 * data T-CONTs while odd OAM T-CONTs (Q8) stay unshaped, preventing
++	 * 2.5G LAN bursts from overrunning the 1G EMAC and causing EOP ERR.
++	 */
++	want_cap = (mode == 0 || mode == 1);
++	if (want_cap) {
++		struct zte_nppt_shaper_request req = { .rate_kbps = 1000000U };
++		struct zte_nppt_shaper_status plan = {};
++
++		if (!zx279133_qos_plan(eth, ZX279133_QOS_PORT_PON, &req,
++				       &plan, true) &&
++		    !zx279133_qos_write(eth, ZX279133_QOS_PORT_PON,
++					ZTE_NPPT_SHAPER_PORT, &plan.hardware))
++			WRITE_ONCE(eth->epon_1g_cap_applied, true);
++	} else if (READ_ONCE(eth->epon_1g_cap_applied)) {
++		zx279133_native_usch_disable(eth, ZTE_NPPT_SHAPER_PORT);
++		WRITE_ONCE(eth->epon_1g_cap_applied, false);
++	}
++}
++
+ void zx279133_qos_sync_pon_mode(struct zx279133_eth *eth)
+ {
+ 	struct zx279133_shaper_policy *policy;
+ 	bool want_tcont0;
+ 
+-	if (!eth || !eth->has_pon_port || !eth->hardware_prepared ||
+-	    !eth->red_prepared || !zx279133_qos_enabled())
++	if (!eth || !eth->has_pon_port || !eth->hardware_prepared)
+ 		return;
+ 
+ 	lockdep_assert_held(&eth->datapath_lock);
++	zx279133_qos_sync_epon_1g_cap(eth);
++
++	if (!eth->red_prepared || !zx279133_qos_enabled())
++		return;
++
+ 	policy = &eth->qos.policy[ZX279133_QOS_PORT_PON][ZTE_NPPT_SHAPER_PORT];
+ 	if (!policy->status.configured || !policy->status.applied ||
+ 	    !policy->status.rate_kbps)
+@@ -208,23 +390,14 @@
+ 	if (policy->red_saved && policy->red_tcont0 == want_tcont0)
+ 		return;
+ 
+-	if (!want_tcont0 && policy->red_saved && policy->red_tcont0) {
+-		unsigned int q;
+-
+-		for (q = 0; q < 8; q++)
+-			(void)zx279133_native_red_buffer_set(
+-				eth, q, &policy->red_original[q]);
+-		policy->red_tcont0 = false;
+-		return;
+-	}
+-
+ 	zx279133_qos_red_apply(eth, policy, ZX279133_QOS_PORT_PON,
+ 			       policy->status.rate_kbps);
+ }
  
  static int zx279133_qos_plan(struct zx279133_eth *eth, u8 port,
  			     const struct zte_nppt_shaper_request *request,
@@ -1659,7 +1794,7 @@
  {
  	struct zte_nppt_ssch_global global;
  	u64 clock = 0, interval, fill;
-@@ -249,20 +374,13 @@
+@@ -249,20 +422,13 @@
  	if (!clock)
  		return -ERANGE;
  
@@ -1683,7 +1818,7 @@
  		return -EOPNOTSUPP;
  
  	interval = 32000ULL * (global.fill_time + 1);
-@@ -337,7 +455,8 @@
+@@ -337,7 +503,8 @@
  		       ZX279133_USCH_SHARP_MAX_MASK : GENMASK(20, 0);
  	int ret;
  
@@ -1693,7 +1828,7 @@
  	if (ret)
  		return ret;
  	ret = zx279133_qos_read(eth, port, queue, &before);
-@@ -347,6 +466,18 @@
+@@ -347,6 +514,18 @@
  	    !zx279133_qos_equal(&before, &policy->status.hardware)) {
  		policy->status.uncertain = true;
  		return -ESTALE;
@@ -1712,7 +1847,16 @@
  	}
  	next.hardware.fill |= before.fill & ~fill_mask;
  	next.hardware.cap |= before.cap & ~cap_mask;
-@@ -601,7 +732,7 @@
+@@ -368,6 +547,8 @@
+ 		policy->original = before;
+ 	policy->request = *request;
+ 	policy->status = next;
++	if (port == ZX279133_QOS_PORT_PON && queue == ZTE_NPPT_SHAPER_PORT)
++		WRITE_ONCE(eth->epon_1g_cap_applied, false);
+ 	if (queue == ZTE_NPPT_SHAPER_PORT)
+ 		zx279133_qos_red_apply(eth, policy, port, request->rate_kbps);
+ 	return 0;
+@@ -601,7 +782,7 @@
  			.applied = false,
  		};
  		int ret = zx279133_qos_plan(eth, zx279133_qos_ports[slot],
@@ -1721,7 +1865,7 @@
  		if (ret)
  			return ret;
  		policy = &eth->qos.policy[slot][queue];
-@@ -609,8 +740,16 @@
+@@ -609,8 +790,16 @@
  		policy->status = staged;
  		return 0;
  	}
@@ -1740,10 +1884,13 @@
  }
  
  int zx279133_qos_clear(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
-@@ -643,6 +782,10 @@
+@@ -643,6 +832,13 @@
  		}
  	}
  	memset(policy, 0, sizeof(*policy));
++	if (zx279133_qos_ports[slot] == ZX279133_QOS_PORT_PON &&
++	    queue == ZTE_NPPT_SHAPER_PORT && eth->hardware_prepared)
++		zx279133_qos_sync_pon_mode(eth);
 +	if (queue < ZTE_NPPT_SHAPER_PORT &&
 +	    zx279133_qos_recalc_qmask_locked(eth) &&
 +	    READ_ONCE(experimental_sqm))
@@ -1751,7 +1898,7 @@
  	return 0;
  }
  
-@@ -697,8 +840,11 @@
+@@ -697,8 +893,11 @@
  					   strict_queue, weight);
  	if (policy->configured && policy->uncertain)
  		policy->owner = owner;
@@ -1764,7 +1911,7 @@
  	return ret;
  }
  
-@@ -732,6 +878,9 @@
+@@ -732,6 +931,9 @@
  		}
  	}
  	memset(policy, 0, sizeof(*policy));
@@ -1774,7 +1921,7 @@
  	return 0;
  }
  
-@@ -774,6 +923,7 @@
+@@ -774,6 +976,7 @@
  	unsigned int p, q;
  
  	lockdep_assert_held(&eth->datapath_lock);
@@ -1782,7 +1929,16 @@
  	for (p = 0; p < ARRAY_SIZE(eth->qos.scheduler); p++) {
  		scheduler = &eth->qos.scheduler[p];
  		if (!scheduler->applied && !scheduler->uncertain)
-@@ -847,7 +997,160 @@
+@@ -809,6 +1012,8 @@
+ 			policy->status.applied = false;
+ 		}
+ 	}
++	if (eth->hardware_prepared)
++		zx279133_qos_sync_pon_mode(eth);
+ }
+ 
+ int zx279133_qos_resume(struct zx279133_eth *eth)
+@@ -847,7 +1052,160 @@
  				return ret;
  			}
  		}
@@ -1943,7 +2099,7 @@
  }
  
  static struct zx279133_eth *zx279133_qos_device(struct device *dev)
-@@ -915,16 +1218,6 @@
+@@ -915,16 +1273,6 @@
  	return len;
  }
  

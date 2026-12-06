@@ -167,7 +167,7 @@ ensure_bosa_calibration() {
 	if grep -q '^calib_format=bin$' "$CALIB_STATE" 2>/dev/null; then
 		cur_mode="$(uci -q get pon.main.mode || echo xgpon)"
 		case "$cur_mode" in
-			epon|epon-1g|10gepon|10gepon_asym|10gepon_sym|xepon|0|1|4)
+			epon|epon-1g|1gepon|10gepon|10gepon_asym|10gepon-asym|10gepon_sym|10gepon-sym|epon-10g|xepon|0|1|4)
 				want_epon=1 ;;
 		esac
 		cal_src="$(sed -n 's/^calib_source=//p' "$CALIB_STATE" 2>/dev/null | head -n 1)"

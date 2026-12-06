@@ -116,7 +116,12 @@ void zte_oam_reset_state(struct zte_pond_ctx *ctx)
 	ctx->oam_churning_key_idx = 0;
 	memset(ctx->oam_churning_key, 0, sizeof(ctx->oam_churning_key));
 	ctx->oam_disc_done_ms = 0;
+	ctx->oam_remote_stable_ms = 0;
+	ctx->oam_last_rx_ms = 0;
 	ctx->next_oam_keepalive_ms = 0;
+	ctx->vlan_rule_count = 0;
+	ctx->unicast_vid_cnt = 0;
+	ctx->mcast_vid_cnt = 0;
 }
 
 #ifdef __linux__
@@ -649,8 +654,7 @@ static void handle_ctc_auth(struct zte_pond_ctx *ctx,
 
 static bool oam_is_obj_context(uint8_t branch)
 {
-	return branch == 0x36U || branch == 0x37U ||
-	       branch == 0xc9U || branch == 0x09U;
+	return branch == 0x36U || branch == 0x37U;
 }
 
 static void handle_ctc_get(struct zte_pond_ctx *ctx,
@@ -963,6 +967,7 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 
 	ctx->rx_messages++;
 	memcpy(ctx->oam_olt_mac, &buf[6], 6);
+	ctx->oam_last_rx_ms = zte_mono_ms();
 	rx_flags = oam_be16(&buf[15]);
 	code = buf[17];
 
@@ -980,7 +985,8 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 				break;
 			if (t == 0x01U && l >= 16U)
 				peer_local = p;
-			else if (t == 0xfeU && l >= 7U) {
+			else if (t == 0xfeU && l >= 7U &&
+				 memcmp(p + 2, ctx->cfg.ctc_oui, 3) == 0) {
 				peer_ext = p;
 				peer_ext_len = l;
 			}
@@ -1012,20 +1018,29 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 		 */
 		if (!(rx_flags & 0x0010U)) {
 			uint16_t remote_bits = (rx_flags & 0x0008U) ? 0x0020U : 0U;
-			uint16_t local_bits = (rx_flags & 0x0020U) ? 0x0010U : 0x0008U;
+			uint16_t local_bits = (rx_flags & 0x0060U) ? 0x0010U : 0x0008U;
 			uint16_t tx_flags = local_bits | remote_bits;
 
-			if (ctx->oam_remote_stable || ctx->oam_discovery_complete) {
+			if (ctx->oam_remote_stable || ctx->oam_discovery_complete ||
+			    ctx->service_ready) {
 				ctx->oam_remote_stable = false;
 				ctx->oam_discovery_complete = false;
 				ctx->oam_ctc_supported = false;
 				ctx->oam_ctc_version = 0;
 				ctx->channel_available = false;
+				ctx->service_ready = false;
+				ctx->flow_count = 0;
+				ctx->vlan_rule_count = 0;
+				ctx->unicast_vid_cnt = 0;
+				ctx->mcast_vid_cnt = 0;
 				ctx->oam_churning_valid = false;
 				ctx->oam_churning_last_req_idx = 0xffU;
 				ctx->auth_status = -1;
 				ctx->auth_status_dirty = false;
 				ctx->oam_disc_done_ms = 0;
+				ctx->oam_remote_stable_ms = 0;
+				ctx->datapath_dirty = true;
+				ctx->datapath_due_ms = zte_mono_ms();
 				snprintf(ctx->backend_state,
 					 sizeof(ctx->backend_state),
 					 "oam_discovery");
@@ -1041,6 +1056,23 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 					 sizeof(ctx->backend_state),
 					 "oam_discovery");
 			}
+#ifdef __linux__
+			/*
+			 * Re-snapshot MPCP reg_ack/dereg baseline immediately so a
+			 * delayed kernel POLLPRI from a fast re-registration cannot
+			 * race ahead and wipe out this newly started OAM session.
+			 */
+			if (ctx->pon_fd >= 0) {
+				struct zte_pon_epon_info ei;
+
+				memset(&ei, 0, sizeof(ei));
+				if (ioctl(ctx->pon_fd, ZTE_PON_IOC_GET_EPON_INFO, &ei) == 0) {
+					ctx->last_epon_reg_ack = ei.mpcp_tx_reg_ack;
+					ctx->last_epon_dereg_cnt = ei.mpcp_dereg_cnt;
+					ctx->last_epon_cnt_valid = true;
+				}
+			}
+#endif
 			ctx->oam_local_rev++;
 			oam_send_info_pdu(ctx, tx_flags, peer_local, 0, 0);
 			ctx->next_oam_keepalive_ms = zte_mono_ms() + 1000ULL;
@@ -1050,6 +1082,7 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 		/* Step 3-4: OLT Local Stable -> IEEE 802.3ah stable */
 		if (!ctx->oam_remote_stable) {
 			ctx->oam_remote_stable = true;
+			ctx->oam_remote_stable_ms = zte_mono_ms();
 			ctx->channel_available = true;
 			ctx->oam_local_rev++;
 		}
@@ -1140,19 +1173,62 @@ int zte_oam_handle_rx(struct zte_pond_ctx *ctx)
 
 void zte_oam_periodic(struct zte_pond_ctx *ctx, uint64_t now_ms)
 {
-	/*
-	 * OEM oamkernel.ko operates in IEEE 802.3ah Passive mode (Config 0x14):
-	 * reply 1:1 immediately on each OLT Info OAMPDU rather than spamming
-	 * unsolicited discovery frames. Only send a safety keepalive if discovery
-	 * already completed and the OLT has been quiet for > 2 seconds.
-	 */
-	if (!ctx || !ctx->channel_available || !ctx->oam_discovery_complete)
+	if (!ctx)
 		return;
+
+	/* IEEE 802.3ah Clause 57.3.2.1 lost_link_timer (5 seconds silence) */
+	if (ctx->oam_remote_seen && ctx->oam_last_rx_ms &&
+	    now_ms >= ctx->oam_last_rx_ms + 5000ULL) {
+		ctx->channel_available = false;
+		ctx->service_ready = false;
+		ctx->flow_count = 0;
+		ctx->auth_status = -1;
+		ctx->auth_status_dirty = false;
+		zte_oam_reset_state(ctx);
+		ctx->datapath_dirty = true;
+		ctx->datapath_due_ms = now_ms;
+		snprintf(ctx->backend_state, sizeof(ctx->backend_state),
+			 "oam_discovery");
+		zte_pond_log_event_prio(ctx, LOG_WARNING, "oam",
+					"IEEE 802.3ah OAM lost_link_timer expired (5s silence), resetting OAM");
+		return;
+	}
+
+	if (!ctx->channel_available)
+		return;
+
+	/*
+	 * Pure IEEE 802.3ah OLT under default "ctc" profile: if OLT stayed in
+	 * 0x0050 steady state for >= 3s without offering CTC 0xfe TLV, complete
+	 * discovery and bring service ready instead of stalling indefinitely.
+	 */
+	if (ctx->oam_remote_stable && !ctx->oam_discovery_complete &&
+	    !ctx->oam_ctc_supported && ctx->oam_remote_stable_ms &&
+	    now_ms >= ctx->oam_remote_stable_ms + 3000ULL) {
+		ctx->oam_discovery_complete = true;
+		ctx->oam_disc_done_ms = now_ms;
+		epon_maybe_mark_service_ready(ctx, "ieee_fallback");
+	}
+
+	if (!ctx->oam_discovery_complete)
+		return;
+
+	/*
+	 * MAC-auth / no-0x05 OLT fallback: allow 3s when LOID is unset or 5s
+	 * when LOID is configured for CTC 0x05 Auth Request to arrive before
+	 * marking service ready so MAC-auth OLTs do not deadlock on stale LOID.
+	 */
 	if (!ctx->service_ready && ctx->auth_status == -1 &&
-	    !ctx->cfg.loid[0] && ctx->oam_disc_done_ms &&
-	    now_ms >= ctx->oam_disc_done_ms + 3000ULL)
-		epon_maybe_mark_service_ready(ctx, "mac_auth");
-	if (ctx->next_oam_keepalive_ms && now_ms >= ctx->next_oam_keepalive_ms + 1500ULL) {
+	    ctx->oam_disc_done_ms) {
+		uint64_t wait_ms = ctx->cfg.loid[0] ? 5000ULL : 3000ULL;
+
+		if (now_ms >= ctx->oam_disc_done_ms + wait_ms)
+			epon_maybe_mark_service_ready(
+				ctx, ctx->cfg.loid[0] ? "mac_auth_fallback" : "mac_auth");
+	}
+
+	/* True 1-second IEEE 802.3ah safety keepalive when OLT is quiet */
+	if (ctx->next_oam_keepalive_ms && now_ms >= ctx->next_oam_keepalive_ms) {
 		oam_send_info_pdu(ctx, 0x0050U,
 				  ctx->oam_peer_local_valid ? ctx->oam_peer_local : NULL,
 				  0, 0);

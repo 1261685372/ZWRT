@@ -1537,9 +1537,11 @@ void zte_pond_format_status_json(const struct zte_pond_ctx *ctx,
 	{
 		size_t used_mibs = 0, mi;
 
-		for (mi = 0; mi < ctx->mib_count; mi++) {
-			if (ctx->mibs[mi].used)
-				used_mibs++;
+		if (!zte_mode_is_epon(ctx->cfg.pon_mode)) {
+			for (mi = 0; mi < ctx->mib_count; mi++) {
+				if (ctx->mibs[mi].used)
+					used_mibs++;
+			}
 		}
 		sb_appendf(sb, ",\"mib_count\":%zu", used_mibs);
 	}

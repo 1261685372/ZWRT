@@ -892,10 +892,18 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 			   (unsigned int)einfo.tx_oam_cnt,
 			   (unsigned int)einfo.mpcp_nack_cnt,
 			   (unsigned int)einfo.mpcp_dereg_cnt);
-		sb_appendf(&sb, ",\"reg_state_reg\":\"0x%08x\",\"dn_sync_reg\":\"0x%08x\",\"los_reg\":\"0x%08x\"}",
+		sb_appendf(&sb, ",\"reg_state_reg\":\"0x%08x\",\"dn_sync_reg\":\"0x%08x\",\"los_reg\":\"0x%08x\"",
 			   (unsigned int)einfo.reg_state_reg,
 			   (unsigned int)einfo.dn_sync_reg,
 			   (unsigned int)einfo.los_reg);
+		sb_appendf(&sb, ",\"eop_err_cnt\":%u,\"l1_recov_cnt\":%u,\"l2_recov_cnt\":%u",
+			   (unsigned int)einfo.eop_err_cnt,
+			   (unsigned int)einfo.l1_recov_cnt,
+			   (unsigned int)einfo.l2_recov_cnt);
+		sb_appendf(&sb, ",\"uopc_pre_gap\":\"0x%08x\",\"uopc_fifo_sel0\":\"0x%08x\",\"red_fec_en\":%u}",
+			   (unsigned int)einfo.uopc_pre_gap,
+			   (unsigned int)einfo.uopc_fifo_sel0,
+			   (unsigned int)einfo.red_fec_en);
 	}
 	sb_puts(&sb, "}");
 
@@ -1081,6 +1089,19 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 		       (unsigned int)einfo.churning_keys_set,
 		       (unsigned int)einfo.mpcp_nack_cnt,
 		       (unsigned int)einfo.mpcp_dereg_cnt);
+		printf("EPON Health / UOPC : eop_err=%u l1_recov=%u l2_recov=%u | pre_gap=0x%08x sel0=0x%08x red_fec=%u\n",
+		       (unsigned int)einfo.eop_err_cnt,
+		       (unsigned int)einfo.l1_recov_cnt,
+		       (unsigned int)einfo.l2_recov_cnt,
+		       (unsigned int)einfo.uopc_pre_gap,
+		       (unsigned int)einfo.uopc_fifo_sel0,
+		       (unsigned int)einfo.red_fec_en);
+		if (!einfo.registered && einfo.mpcp_rx_disgate > 20U &&
+		    einfo.mpcp_tx_reg_req > 10U && einfo.mpcp_tx_reg_ack == 0U) {
+			printf("Diagnostic Hint    : DisGate=%u & RegReq=%u active but 0 RegAck from OLT — check (1) 1270nm XG-PON BOSA vs pure 1310nm narrowband OLT filter wavelength mismatch, (2) cloned PON MAC, and (3) OLT LOID/MAC whitelist.\n",
+			       (unsigned int)einfo.mpcp_rx_disgate,
+			       (unsigned int)einfo.mpcp_tx_reg_req);
+		}
 	} else {
 		printf("ONU-ID / EqD       : %u (%#x) / %u\n",
 		       (unsigned int)info.onu_id, (unsigned int)info.onu_id,
@@ -2587,6 +2608,30 @@ static bool gn28l97_luts_match(int fd, const uint8_t blob[1024])
 	       i2c_reg_read(fd, 0x51U, 0xc0U, apd, sizeof(apd)) == 0 &&
 	       memcmp(apd, blob + 0x3c0, sizeof(apd)) == 0;
 }
+
+static bool gn28l96_blob_matches(int fd, const uint8_t blob[1024])
+{
+	uint8_t p80[32], p81[9], a2_60[10];
+
+	if (!gn28l97_luts_match(fd, blob))
+		return false;
+	if (gn28l96_select_page(fd, 0x80U, 5000U) != 0 ||
+	    i2c_reg_read(fd, 0x51U, 0x80U, p80, sizeof(p80)) != 0 ||
+	    memcmp(p80, blob + 0x200, sizeof(p80)) != 0)
+		return false;
+	if (gn28l96_select_page(fd, 0x81U, 5000U) != 0 ||
+	    i2c_reg_read(fd, 0x51U, 0x8cU, p81, sizeof(p81)) != 0 ||
+	    memcmp(p81, blob + 0x28c, sizeof(p81)) != 0)
+		return false;
+	if (gn28l96_select_page(fd, 0x00U, 5000U) != 0 ||
+	    i2c_reg_read(fd, 0x51U, 0x60U, a2_60, sizeof(a2_60)) != 0)
+		return false;
+	/* Reject dark-TX (-40 dBm / 0x0000) or dead Temp/Vcc even if marker==0x6a */
+	if ((a2_60[0] | a2_60[1] | a2_60[2] | a2_60[3]) == 0U ||
+	    (a2_60[6] | a2_60[7]) == 0U)
+		return false;
+	return true;
+}
 #endif
 
 /*
@@ -2944,11 +2989,15 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 			close(fd);
 			return 1;
 		}
-		/* Idempotency guard (GN28L96.ko Page 0x81 reg 0x88 == 0x6a) */
+		/*
+		 * Mode- & dark-TX-aware idempotency guard for GN28L96 & GN28L97:
+		 * Require Page 0x81 reg 0x88 == 0x6a AND matching Bias/APD/Page80/Page81
+		 * target GPON/EPON parameters AND non-zero TX power (A2h 0x66..0x67).
+		 */
 		if (!force &&
 		    gn28l96_select_page(fd, 0x81U, 5000U) == 0 &&
 		    i2c_reg_read(fd, 0x51U, 0x88U, &marker, 1U) == 0 &&
-		    marker == 0x6aU && (!gn28l97_blob || gn28l97_luts_match(fd, blob)) &&
+		    marker == 0x6aU && gn28l96_blob_matches(fd, blob) &&
 		    gn28l96_select_page(fd, 0x81U, 5000U) == 0 &&
 		    i2c_write_reg_delay(fd, 0x51U, 0x8dU, 0x01U, 10000U) == 0) {
 			if (gn28l96_select_page(fd, 0x83U, 5000U) == 0)

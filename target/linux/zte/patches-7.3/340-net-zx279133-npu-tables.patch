@@ -540,7 +540,7 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +#endif
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-native.c
-@@ -0,0 +1,1118 @@
+@@ -0,0 +1,1189 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* CPU133 NP primitives reconstructed from OEM np.ko. No init-time caller.
 + * Source locations and limitations: docs/NP-NATIVE-API-R1.md in the project.
@@ -1292,7 +1292,27 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +{
 +	u8 mode = READ_ONCE(eth->pon_mode);
 +
-+	return mode == 0 || mode == 1 || mode == 4;
++	return eth->has_pon_port && (mode == 0 || mode == 1 || mode == 4);
++}
++
++static inline bool zx279133_usch_tcont_is_data(bool is_epon, unsigned int tcont)
++{
++	/*
++	 * GPON/XG(S)-PON: T-CONT 0 carries OMCI control, T-CONTs 1..39 data.
++	 * EPON/10G-EPON : Even T-CONTs (2*llid) carry data, odd T-CONTs
++	 *                 (2*llid + 1, esp. T-CONT 1 Q0 = qidx 8) carry OAM.
++	 */
++	return is_epon ? ((tcont & 1U) == 0U) : (tcont >= USCH_SQM_TCONT_FIRST);
++}
++
++static inline unsigned int zx279133_usch_ref_tcont(const struct zx279133_eth *eth,
++						   bool is_epon, bool is_pq)
++{
++	if (!is_epon)
++		return USCH_SQM_TCONT_FIRST;
++	if (is_pq && READ_ONCE(eth->epon_usch_quiesced))
++		return 2U;
++	return 0U;
 +}
 +
 +static int zx279133_native_usch_ind_io(struct zx279133_eth *eth, u8 ram,
@@ -1317,8 +1337,8 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +	/* OEM np.ko:usch_ind_read (0x5efc8) + 0x5e920: BIT(27) = read, 0 = write */
 +	cmd = (readl(eth->base + ZX279133_USCH_IND_CMD) &
 +	       ~ZX279133_USCH_IND_CMD_MASK) |
-+	      (write ? 0U : BIT(27)) |
-+	      ((u32)(ram & 0xfU) << 22) | (index & 0x1ffU);
++	      (write ? 0U : BIT(27)) | ((u32)ram << 24) |
++	      (index & 0x1ffU);
 +	writel(cmd, eth->base + ZX279133_USCH_IND_CMD);
 +
 +	ret = readl_poll_timeout_atomic(eth->base + ZX279133_USCH_IND_DONE,
@@ -1360,13 +1380,15 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +int zx279133_native_usch_mode_get(struct zx279133_eth *eth, u8 queue,
 +				  u8 *mode_bit)
 +{
++	unsigned int ref = zx279133_usch_ref_tcont(eth,
++						   zx279133_usch_is_epon(eth),
++						   false);
 +	u32 mask = 0;
 +	int ret;
 +
 +	if (!mode_bit || queue >= 8)
 +		return -EINVAL;
-+	ret = zx279133_native_usch_ind_io(eth, 0, USCH_SQM_TCONT_FIRST,
-+					  &mask, false);
++	ret = zx279133_native_usch_ind_io(eth, 0, ref, &mask, false);
 +	if (!ret)
 +		*mode_bit = !!(mask & BIT(queue));
 +	return ret;
@@ -1375,15 +1397,15 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +int zx279133_native_usch_mode_set(struct zx279133_eth *eth, u8 queue,
 +				  u8 mode_bit)
 +{
-+	unsigned int first = zx279133_usch_is_epon(eth) ? 0U : USCH_SQM_TCONT_FIRST;
++	bool is_epon = zx279133_usch_is_epon(eth);
++	unsigned int ref = zx279133_usch_ref_tcont(eth, is_epon, false);
 +	unsigned int tcont;
 +	u32 mask = 0;
 +	int ret;
 +
 +	if (queue >= 8 || mode_bit > 1)
 +		return -EINVAL;
-+	ret = zx279133_native_usch_ind_io(eth, 0, USCH_SQM_TCONT_FIRST,
-+					  &mask, false);
++	ret = zx279133_native_usch_ind_io(eth, 0, ref, &mask, false);
 +	if (ret)
 +		return ret;
 +	if (mode_bit)
@@ -1392,8 +1414,8 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +		mask &= ~BIT(queue);
 +	mask &= 0xffU;
 +
-+	for (tcont = first; tcont <= USCH_SQM_TCONT_LAST; tcont++) {
-+		u32 v = mask;
++	for (tcont = 0; tcont <= USCH_SQM_TCONT_LAST; tcont++) {
++		u32 v = zx279133_usch_tcont_is_data(is_epon, tcont) ? mask : 0U;
 +
 +		ret = zx279133_native_usch_ind_io(eth, 0, tcont, &v, true);
 +		if (ret)
@@ -1405,13 +1427,15 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +int zx279133_native_usch_weight_get(struct zx279133_eth *eth, u8 queue,
 +				    u32 *weight)
 +{
++	unsigned int ref = zx279133_usch_ref_tcont(eth,
++						   zx279133_usch_is_epon(eth),
++						   false);
 +	u32 raw = 0;
 +	int ret;
 +
 +	if (!weight || queue >= 8)
 +		return -EINVAL;
-+	ret = zx279133_native_usch_ind_io(eth, 1,
-+					  USCH_SQM_TCONT_FIRST * 8U + queue,
++	ret = zx279133_native_usch_ind_io(eth, 1, ref * 8U + queue,
 +					  &raw, false);
 +	if (!ret)
 +		*weight = raw & GENMASK(17, 0);
@@ -1421,14 +1445,15 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +int zx279133_native_usch_weight_set(struct zx279133_eth *eth, u8 queue,
 +				    u32 weight)
 +{
-+	unsigned int first = zx279133_usch_is_epon(eth) ? 0U : USCH_SQM_TCONT_FIRST;
++	bool is_epon = zx279133_usch_is_epon(eth);
 +	unsigned int tcont;
 +	int ret;
 +
 +	if (queue >= 8 || !weight || weight > GENMASK(17, 0))
 +		return -EINVAL;
-+	for (tcont = first; tcont <= USCH_SQM_TCONT_LAST; tcont++) {
-+		u32 v = weight;
++	for (tcont = 0; tcont <= USCH_SQM_TCONT_LAST; tcont++) {
++		u32 v = zx279133_usch_tcont_is_data(is_epon, tcont) ?
++			weight : 0x100U;
 +
 +		ret = zx279133_native_usch_ind_io(eth, 1, tcont * 8U + queue,
 +						  &v, true);
@@ -1441,6 +1466,7 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +int zx279133_native_usch_shaper_get(struct zx279133_eth *eth, u8 queue,
 +				    struct zte_nppt_ssch_shaper *shaper)
 +{
++	bool is_epon = zx279133_usch_is_epon(eth);
 +	u32 fill = 0, cap = 0, cfg;
 +	int ret;
 +
@@ -1449,17 +1475,18 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +
 +	cfg = readl(eth->base + ZX279133_USCH_CFG);
 +	if (queue == ZTE_NPPT_SHAPER_PORT) {
-+		ret = zx279133_native_usch_ind_io(eth, 5, USCH_SQM_TCONT_FIRST,
-+						  &fill, false);
++		unsigned int ref = zx279133_usch_ref_tcont(eth, is_epon, false);
++
++		ret = zx279133_native_usch_ind_io(eth, 5, ref, &fill, false);
 +		if (ret)
 +			return ret;
-+		ret = zx279133_native_usch_ind_io(eth, 6, USCH_SQM_TCONT_FIRST,
-+						  &cap, false);
++		ret = zx279133_native_usch_ind_io(eth, 6, ref, &cap, false);
 +		if (ret)
 +			return ret;
 +		shaper->enabled = !!(cfg & ZX279133_USCH_TCONT_SHARP_EN);
 +	} else {
-+		u16 qidx = USCH_SQM_TCONT_FIRST * 8U + queue;
++		unsigned int ref = zx279133_usch_ref_tcont(eth, is_epon, true);
++		u16 qidx = ref * 8U + queue;
 +
 +		ret = zx279133_native_usch_ind_io(eth, 2, qidx, &fill, false);
 +		if (ret)
@@ -1480,10 +1507,11 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +				   const struct zte_nppt_ssch_shaper *shaper)
 +{
 +	bool is_epon = zx279133_usch_is_epon(eth);
-+	u32 omci_fill = ZX279133_USCH_SHARP_FILL_MASK;
-+	u32 omci_cap = ZX279133_USCH_SHARP_MAX_MASK;
++	bool quiesced = is_epon && READ_ONCE(eth->epon_usch_quiesced);
++	u32 open_fill = ZX279133_USCH_SHARP_FILL_MASK;
++	u32 open_cap = ZX279133_USCH_SHARP_MAX_MASK;
 +	u32 fill, cap, cfg;
-+	unsigned int first, tcont, q;
++	unsigned int tcont, q;
 +	bool any_pq = false;
 +	int ret;
 +
@@ -1496,22 +1524,12 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +	cap = shaper->enabled ?
 +	      min_t(u32, shaper->cap, ZX279133_USCH_SHARP_MAX_MASK) :
 +	      ZX279133_USCH_SHARP_MAX_MASK;
-+	first = is_epon ? 0U : USCH_SQM_TCONT_FIRST;
 +
 +	if (queue == ZTE_NPPT_SHAPER_PORT) {
-+		if (!is_epon) {
-+			ret = zx279133_native_usch_ind_io(eth, 5, 0, &omci_fill,
-+							  true);
-+			if (ret)
-+				return ret;
-+			ret = zx279133_native_usch_ind_io(eth, 6, 0, &omci_cap,
-+							  true);
-+			if (ret)
-+				return ret;
-+		}
-+
-+		for (tcont = first; tcont <= USCH_SQM_TCONT_LAST; tcont++) {
-+			u32 f = fill, c = cap;
++		for (tcont = 0; tcont <= USCH_SQM_TCONT_LAST; tcont++) {
++			bool data = zx279133_usch_tcont_is_data(is_epon, tcont);
++			u32 f = data ? fill : open_fill;
++			u32 c = data ? cap : open_cap;
 +
 +			ret = zx279133_native_usch_ind_io(eth, 5, tcont, &f, true);
 +			if (ret)
@@ -1532,22 +1550,15 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +		return 0;
 +	}
 +
-+	/* Keep T-CONT 0 (OMCI) queue bucket permanently open on GPON/XG-PON */
-+	if (!is_epon) {
-+		ret = zx279133_native_usch_ind_io(eth, 2, queue, &omci_fill,
-+						  true);
-+		if (ret)
-+			return ret;
-+		ret = zx279133_native_usch_ind_io(eth, 3, queue, &omci_cap,
-+						  true);
-+		if (ret)
-+			return ret;
-+	}
-+
-+	for (tcont = first; tcont <= USCH_SQM_PQ_TCONT_LAST; tcont++) {
-+		u32 f = fill, c = cap;
++	for (tcont = 0; tcont <= USCH_SQM_PQ_TCONT_LAST; tcont++) {
++		bool data = zx279133_usch_tcont_is_data(is_epon, tcont);
++		u32 f = data ? fill : open_fill;
++		u32 c = data ? cap : open_cap;
 +		u16 qidx = tcont * 8U + queue;
 +
++		/* Preserve offline USCH quiesce (0/0) on EPON LLID0 T-CONT 0 */
++		if (quiesced && tcont == 0U)
++			continue;
 +		ret = zx279133_native_usch_ind_io(eth, 2, qidx, &f, true);
 +		if (ret)
 +			return ret;
@@ -1556,16 +1567,21 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +			return ret;
 +	}
 +	if (!shaper->enabled) {
-+		for (q = 0; q < 8; q++) {
-+			u32 qf = ZX279133_USCH_SHARP_FILL_MASK;
++		unsigned int ref = zx279133_usch_ref_tcont(eth, is_epon, true);
 +
-+			if (!zx279133_native_usch_ind_io(
-+				    eth, 2, USCH_SQM_TCONT_FIRST * 8U + q,
-+				    &qf, false) &&
-+			    (qf & ZX279133_USCH_SHARP_FILL_MASK) <
-+				    ZX279133_USCH_SHARP_FILL_MASK) {
-+				any_pq = true;
-+				break;
++		if (quiesced) {
++			any_pq = true;
++		} else {
++			for (q = 0; q < 8; q++) {
++				u32 qf = ZX279133_USCH_SHARP_FILL_MASK;
++
++				if (!zx279133_native_usch_ind_io(
++					    eth, 2, ref * 8U + q, &qf, false) &&
++				    (qf & ZX279133_USCH_SHARP_FILL_MASK) <
++					    ZX279133_USCH_SHARP_FILL_MASK) {
++					any_pq = true;
++					break;
++				}
 +			}
 +		}
 +	}
@@ -1593,70 +1609,125 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +
 +int zx279133_native_usch_sync_tcont0(struct zx279133_eth *eth, bool is_epon)
 +{
-+	u32 mode = 0, fill = ZX279133_USCH_SHARP_FILL_MASK;
-+	u32 cap = ZX279133_USCH_SHARP_MAX_MASK;
-+	unsigned int q;
++	bool quiesced;
++	u32 open_fill = ZX279133_USCH_SHARP_FILL_MASK;
++	u32 open_cap = ZX279133_USCH_SHARP_MAX_MASK;
++	u32 mode = 0, fill = open_fill, cap = open_cap;
++	u32 q_w[8], q_f[8], q_c[8];
++	unsigned int src_tcont, src_pq_tcont, tcont, q;
 +	int ret;
 +
 +	if (!eth || !eth->usch_prepared)
 +		return 0;
 +
-+	if (is_epon) {
-+		ret = zx279133_native_usch_ind_io(eth, 0, USCH_SQM_TCONT_FIRST,
-+						  &mode, false);
-+		if (ret)
-+			return ret;
-+		ret = zx279133_native_usch_ind_io(eth, 5, USCH_SQM_TCONT_FIRST,
-+						  &fill, false);
-+		if (ret)
-+			return ret;
-+		ret = zx279133_native_usch_ind_io(eth, 6, USCH_SQM_TCONT_FIRST,
-+						  &cap, false);
-+		if (ret)
-+			return ret;
-+	}
++	quiesced = is_epon && READ_ONCE(eth->epon_usch_quiesced);
 +
-+	ret = zx279133_native_usch_ind_io(eth, 0, 0, &mode, true);
-+	if (ret)
-+		return ret;
-+	ret = zx279133_native_usch_ind_io(eth, 5, 0, &fill, true);
-+	if (ret)
-+		return ret;
-+	ret = zx279133_native_usch_ind_io(eth, 6, 0, &cap, true);
-+	if (ret)
-+		return ret;
++	/*
++	 * If USCH already uses the requested EPON/GPON control-vs-data layout,
++	 * only re-assert open control T-CONTs (odd T-CONTs / OAM Q8 in EPON;
++	 * T-CONT 0 / OMCI in GPON) without disturbing active data shapers or
++	 * offline T-CONT 0 quiesce.
++	 */
++	if (eth->usch_epon_layout == is_epon) {
++		for (tcont = 0; tcont <= USCH_SQM_TCONT_LAST; tcont++) {
++			u32 f = open_fill, c = open_cap, m = 0U;
 +
-+	for (q = 0; q < 8; q++) {
-+		u32 w = 0x100U;
-+		u32 qf = ZX279133_USCH_SHARP_FILL_MASK;
-+		u32 qc = ZX279133_USCH_SHARP_MAX_MASK;
-+
-+		if (is_epon) {
-+			u16 src_q = USCH_SQM_TCONT_FIRST * 8U + q;
-+
-+			ret = zx279133_native_usch_ind_io(eth, 1, src_q, &w,
-+							  false);
++			if (zx279133_usch_tcont_is_data(is_epon, tcont))
++				continue;
++			ret = zx279133_native_usch_ind_io(eth, 0, tcont, &m, true);
 +			if (ret)
 +				return ret;
-+			ret = zx279133_native_usch_ind_io(eth, 2, src_q, &qf,
-+							  false);
++			ret = zx279133_native_usch_ind_io(eth, 5, tcont, &f, true);
 +			if (ret)
 +				return ret;
-+			ret = zx279133_native_usch_ind_io(eth, 3, src_q, &qc,
-+							  false);
++			ret = zx279133_native_usch_ind_io(eth, 6, tcont, &c, true);
 +			if (ret)
 +				return ret;
++			for (q = 0; q < 8; q++) {
++				u32 w = 0x100U, qf = open_fill, qc = open_cap;
++				u16 qidx = tcont * 8U + q;
++
++				ret = zx279133_native_usch_ind_io(eth, 1, qidx, &w, true);
++				if (ret)
++					return ret;
++				if (tcont <= USCH_SQM_PQ_TCONT_LAST) {
++					ret = zx279133_native_usch_ind_io(eth, 2, qidx, &qf, true);
++					if (ret)
++						return ret;
++					ret = zx279133_native_usch_ind_io(eth, 3, qidx, &qc, true);
++					if (ret)
++						return ret;
++				}
++			}
 +		}
-+		ret = zx279133_native_usch_ind_io(eth, 1, q, &w, true);
++		return 0;
++	}
++
++	/* Switching layout: copy live data profile from old canonical data T-CONT */
++	src_tcont = is_epon ? USCH_SQM_TCONT_FIRST : 0U;
++	src_pq_tcont = (!is_epon && READ_ONCE(eth->epon_usch_quiesced)) ? 2U : src_tcont;
++
++	ret = zx279133_native_usch_ind_io(eth, 0, src_tcont, &mode, false);
++	if (ret)
++		return ret;
++	ret = zx279133_native_usch_ind_io(eth, 5, src_tcont, &fill, false);
++	if (ret)
++		return ret;
++	ret = zx279133_native_usch_ind_io(eth, 6, src_tcont, &cap, false);
++	if (ret)
++		return ret;
++	for (q = 0; q < 8; q++) {
++		u16 src_w = src_tcont * 8U + q;
++		u16 src_pq = src_pq_tcont * 8U + q;
++
++		ret = zx279133_native_usch_ind_io(eth, 1, src_w, &q_w[q], false);
 +		if (ret)
 +			return ret;
-+		ret = zx279133_native_usch_ind_io(eth, 2, q, &qf, true);
++		ret = zx279133_native_usch_ind_io(eth, 2, src_pq, &q_f[q], false);
 +		if (ret)
 +			return ret;
-+		ret = zx279133_native_usch_ind_io(eth, 3, q, &qc, true);
++		ret = zx279133_native_usch_ind_io(eth, 3, src_pq, &q_c[q], false);
 +		if (ret)
 +			return ret;
 +	}
++
++	for (tcont = 0; tcont <= USCH_SQM_TCONT_LAST; tcont++) {
++		bool data = zx279133_usch_tcont_is_data(is_epon, tcont);
++		u32 m = data ? mode : 0U;
++		u32 f = data ? fill : open_fill;
++		u32 c = data ? cap : open_cap;
++
++		ret = zx279133_native_usch_ind_io(eth, 0, tcont, &m, true);
++		if (ret)
++			return ret;
++		ret = zx279133_native_usch_ind_io(eth, 5, tcont, &f, true);
++		if (ret)
++			return ret;
++		ret = zx279133_native_usch_ind_io(eth, 6, tcont, &c, true);
++		if (ret)
++			return ret;
++		for (q = 0; q < 8; q++) {
++			u32 w = data ? q_w[q] : 0x100U;
++			u32 qf = data ? q_f[q] : open_fill;
++			u32 qc = data ? q_c[q] : open_cap;
++			u16 qidx = tcont * 8U + q;
++
++			ret = zx279133_native_usch_ind_io(eth, 1, qidx, &w, true);
++			if (ret)
++				return ret;
++			if (tcont <= USCH_SQM_PQ_TCONT_LAST) {
++				if (quiesced && tcont == 0U)
++					continue;
++				ret = zx279133_native_usch_ind_io(eth, 2, qidx, &qf, true);
++				if (ret)
++					return ret;
++				ret = zx279133_native_usch_ind_io(eth, 3, qidx, &qc, true);
++				if (ret)
++					return ret;
++			}
++		}
++	}
++	eth->usch_epon_layout = is_epon;
 +	return 0;
 +}
 --- /dev/null
