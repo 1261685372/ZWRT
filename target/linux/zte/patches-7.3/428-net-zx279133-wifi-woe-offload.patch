@@ -18,7 +18,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 ---
 --- /dev/null
 +++ b/include/linux/zte_woe.h
-@@ -0,0 +1,506 @@
+@@ -0,0 +1,524 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _LINUX_ZTE_WOE_H
 +#define _LINUX_ZTE_WOE_H
@@ -163,6 +163,9 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +#define ZX133_WOE_TX_DESC_LEN		0x40c0U /* NP-section length (16) */
 +#define ZX133_WOE_TXD_LEN		0x40c4U /* MT7916 TXD len (76 = 0x4c) */
 +#define ZX133_WOE_DMAD_LEN		0x40c8U /* WFDMA DMAD len (16 = 0x10) */
++#define ZX133_WOE_TX_CPUDMAD_PRI_EN	0x40ccU /* CPU DMAD priority enable */
++#define ZX133_WOE_TX_STOP_IN_THD_MIN	0x40d0U /* TX pause in-threshold min */
++#define ZX133_WOE_TX_AGAIN_IN_THD_MIN	0x40d4U /* TX resume in-threshold min */
 +#define ZX133_WOE_DEFAULT_TXD(n)	(0x4100U + 4U * (n))
 +#define ZX133_WOE_DEFAULT_DMAD(n)	(0x4180U + 4U * (n))
 +#define ZX133_WOE_NP_SECTION(n)		(0x41c0U + 4U * (n))
@@ -192,12 +195,21 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +#define ZX133_WOE_TX_DMAD_RING_CPU_WR(r) (0x44bcU + 0x1cU * (r))
 +#define ZX133_WOE_TX_CPU_DMAD_INT_THD(b) (0x45c0U + 0x04U * (b))
 +#define ZX133_WOE_TX_CPU_DMAD_INT_TO(b)	(0x4600U + 0x04U * (b))
++#define ZX133_WOE_TX_TRIG_THD(r)	(0x4644U + 0x04U * (r))
++#define ZX133_WOE_TX_TRIG_TO(r)		(0x4680U + 0x04U * (r))
++#define ZX133_WOE_TX_TOK_AEPT_THD(b)	(0x46c0U + 0x04U * (b))
 +#define ZX133_WOE_TX_INT_EN		0x4740U
 +#define ZX133_WOE_TX_INT_STATUS		0x4748U /* write-0-to-clear */
 +#define ZX133_WOE_TX_SER_MODE		0x474cU
 +#define ZX133_WOE_TX_PTR_CLR_RDY	0x4750U
 +#define ZX133_WOE_TX_RING_EN		0x4754U /* [5:0]=dmad, [11:6]=txd, [14:12]=cpu_dmad */
-+#define ZX133_WOE_CPU_DMAD_MAP		0x4a14U /* 3b/band -> target txdmad ring */
++#define ZX133_WOE_EXT_QUE_MAP0		0x48dcU /* R0..R2 -> TM Q391..393 (9b/ring) */
++#define ZX133_WOE_EXT_QUE_MAP1		0x48e0U /* R3..R5 -> TM Q394..396 (9b/ring) */
++#define ZX133_WOE_EXT_QUE_THD_CFG	0x48e4U /* [3:0] EXT queue base delta */
++#define ZX133_WOE_TXQM_4A0C		0x4a0cU /* TXQM internal arbiter cfg */
++#define ZX133_WOE_CPU_DMAD_MAP		0x4a14U /* 3b/band @ shift (6-3*b) -> txdmad ring */
++#define ZX133_WOE_TX_RING_HIGH_THD(r)	(0x4a1cU + 0x04U * (r))
++#define ZX133_WOE_TX_RING_LOW_THD(r)	(0x4a34U + 0x04U * (r))
 +#define ZX133_WOE_TKPLA_SADDR		0x4c00U
 +#define ZX133_WOE_TKPLA_WRP		0x4c04U
 +#define ZX133_WOE_TKPLA_RDP		0x4c08U
@@ -206,7 +218,8 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +#define ZX133_WOE_TKPLA_INT_TO		0x4c14U
 +#define ZX133_WOE_TKPLA_WRP_UPD		0x4c18U
 +#define ZX133_WOE_TX_RING_BAND_SEL	0x4c20U /* 2b/ring -> band */
-+#define ZX133_WOE_TX_TOK_RING_EN(b)	(0x4c40U + 0x04U * (b))
++#define ZX133_WOE_TX_TOK_DDR_AEPT_GAP(b) (0x4c40U + 0x04U * (b))
++#define ZX133_WOE_TIMEOUT_EN		0x4d80U /* [6:1]tx_trig [9:7]cpu [15:10]rx [22]tkpla */
 +#define ZX133_WOE_RING_STEP_CFG		0x4d8cU
 +#define ZX133_WOE_PTR_SET_EN		0x4d98U
 +#define ZX133_WOE_RX_SER_CTRL		0x4ffcU
@@ -216,6 +229,8 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +#define ZX133_WOE_RX_RING_SER_EN	0x5004U
 +#define ZX133_WOE_RX_MODE_CFG		0x5008U
 +#define ZX133_WOE_RX_INTERCEPT_CFG	0x500cU
++#define ZX133_WOE_RX_BITMAP_EN		0x5010U
++#define ZX133_WOE_RX_SDP0_OFFSET	0x502cU
 +#define ZX133_WOE_RX_RD_UPD_EN		0x5030U
 +#define ZX133_WOE_RX_LS_LOC		0x5044U
 +#define ZX133_WOE_RX_SDP0_LOC		0x5048U
@@ -235,7 +250,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +#define ZX133_WOE_RX_CPU_RD_SOFT(r)	(0x5354U + 0x04U * (r))
 +#define ZX133_WOE_RX_RD_UPD_WOE(r)	(0x5380U + 0x04U * (r))
 +/* Hardware-verified ZX279133 RXQM / PCIe SER drain counters (16-bit wrap) */
-+#define ZX133_WOE_RX_CNT_ENTER(r)	(0x5914U + 0x04U * (r))
++#define ZX133_WOE_RX_CNT_ENTER(r)	(0x5914U + 0x08U * (r))
 +#define ZX133_WOE_RX_CNT_SOP(r)		(0x59c0U + 0x04U * (r))
 +#define ZX133_WOE_RX_CNT_EOP(r)		(0x59d8U + 0x04U * (r))
 +#define ZX133_WOE_RX_CNT_PROD_CMD(r)	(0x5adcU + 0x04U * (r))
@@ -245,9 +260,12 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +
 +/* ZX279133 NPPT / IDM companion offsets (relative to NPPT base 0x19000000) */
 +#define ZX133_NPPT_REORDER_AUTO_GATE	0x0000b8U /* BIT(3): clear around Reorder cfg */
++#define ZX133_NPPT_GLB_EXTEND_MODE	0x00018cU /* BIT(0): WOE EXT queue mode enable */
++#define ZX133_NPPT_GLB_WOE_DESC_MODE	0x000190U /* [2:0]: 0=MT7915/16, 1=QCN9000/9224 */
 +#define ZX133_NPPT_WOE_TX_RING_MAP	0x000194U /* 2b per TX ring at shift 4*r */
 +#define ZX133_NPPT_WOE_TX_BAND_DROP	0x000198U /* BIT(b): drop band TX during SER */
 +#define ZX133_SPA_WOE_RING2BAND_SEL	0x008decU /* 2b per RX ring at shift 2*r */
++#define ZX133_WSCH_SPEND_BYTE		0x02c440U /* [15:8]: woe_spend_byte (0 for EXT) */
 +#define ZX133_IDM_WOE_BP_DEPTH(b)	(0x0440U + 0x04U * (b)) /* [31:21]=(depth>>12)-1 */
 +#define ZX133_IDM_WOE_BP_BASE(b)	(0x044cU + 0x04U * (b))
 +#define ZX133_IDM_WOE_BP_MAX_LEN(b)	(0x0458U + 0x04U * (b))
@@ -745,7 +763,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +#endif /* _ZX279133_WIFI_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -0,0 +1,2306 @@
+@@ -0,0 +1,2312 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 unified WLAN vport & WLTBL hardware offload manager
@@ -800,6 +818,10 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +static DEFINE_MUTEX(zx279133_wifi_reg_lock);
 +static atomic_t zx279133_wifi_static_key_refs = ATOMIC_INIT(0);
 +static bool wifi_wmm_qos = true;
++static bool wifi_d15_en = true;
++module_param(wifi_d15_en, bool, 0644);
++MODULE_PARM_DESC(wifi_d15_en,
++		 "Auto-bind WLAN netdevs for D-15 NPU fastpath when hardware WOE is disabled (default: Y)");
 +
 +static int zx279133_wifi_wmm_qos_set(const char *val,
 +				     const struct kernel_param *kp)
@@ -2747,6 +2769,8 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	case NETDEV_CHANGEADDR:
 +	case NETDEV_CHANGEUPPER:
 +	case NETDEV_CHANGENAME:
++		if (!READ_ONCE(wifi_d15_en) && !zte_woe_any_enabled())
++			break;
 +		if (zx279133_wifi_classify_netdev(dev, &band, &bss) ||
 +		    zx279133_mtk_woe_dev_vport(eth, dev, NULL, NULL) == 0)
 +			(void)zx279133_wifi_bind_dev(eth, dev, bss, band, false);
@@ -3054,7 +3078,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +}
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-woe.c
-@@ -0,0 +1,3181 @@
+@@ -0,0 +1,3240 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279132 / ZX279133 Hardware Wi-Fi Offload Engine (WOE) Backend
@@ -3403,16 +3427,23 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +		0x00000000U, 0x80000000U, 0xc0000000U,
 +		0xa6000000U, 0xa4000000U,
 +	};
++	void __iomem *nppt = zx279133_wifi_get_nppt_base();
++	u32 ext_delta, hi_thd, lo_thd, v;
 +	unsigned int i;
 +
 +	if (w->fmt_133_programmed)
 +		return;
 +
-+	/* BIT(0)=tx_dmad_en, BIT(1)=tx_token_en, BIT(3)=tkpla_report, BIT(16)=0 (8B non-PAO) */
++	/* SW updates TX/RX RD pointers (non-incremental); clear stale boot state */
++	writel(0x00000000U, w->base + ZX133_WOE_TX_RD_PTR_EN);
++	/* BIT(0)=tx_dmad_en, BIT(1)=tx_token_en, BIT(2)=0(EXT), BIT(3)=tkpla_report */
 +	writel(0x0000000bU, w->base + ZX133_WOE_TX_MODE_EN);
 +	writel(0x00000010U, w->base + ZX133_WOE_TX_DESC_LEN);
 +	writel(0x0000004cU, w->base + ZX133_WOE_TXD_LEN);
 +	writel(0x00000010U, w->base + ZX133_WOE_DMAD_LEN);
++	writel(0x00000001U, w->base + ZX133_WOE_TX_CPUDMAD_PRI_EN);
++	writel(100U, w->base + ZX133_WOE_TX_STOP_IN_THD_MIN);
++	writel(200U, w->base + ZX133_WOE_TX_AGAIN_IN_THD_MIN);
 +
 +	for (i = 0; i < 19U; i++) {
 +		u32 val = 0U;
@@ -3441,8 +3472,42 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	writel(0x00002801U, w->base + ZX133_WOE_SDP1_LOC_DMAD);
 +	writel(0x00000000U, w->base + ZX133_WOE_RING_STEP_CFG);
 +
++	/*
++	 * OEM f7005mv3/np.ko woeExtModeQueueInit + woeOtherSetting:
++	 * Map TX rings 0..5 to TM queues 391..396 (0x187..0x18c), configure
++	 * per-ring high/low thresholds and token DDR aept gap, and enable
++	 * NPPT global EXT mode with MT7916 descriptor format (desc_mode=0).
++	 */
++	writel(0x06271187U, w->base + ZX133_WOE_EXT_QUE_MAP0);
++	writel(0x0633198aU, w->base + ZX133_WOE_EXT_QUE_MAP1);
++	ext_delta = readl(w->base + ZX133_WOE_EXT_QUE_THD_CFG) & 0xfU;
++	hi_thd = 0x145U - ext_delta;
++	lo_thd = 0xe1U - ext_delta;
++	for (i = 0; i < ZX133_WOE_MAX_TX_RINGS; i++) {
++		writel(hi_thd, w->base + ZX133_WOE_TX_RING_HIGH_THD(i));
++		writel(lo_thd, w->base + ZX133_WOE_TX_RING_LOW_THD(i));
++	}
++	for (i = 0; i < 3U; i++) {
++		writel(lo_thd, w->base + ZX133_WOE_TX_TOK_DDR_AEPT_GAP(i));
++		writel(0xf0U, w->base + ZX133_WOE_TX_TOK_AEPT_THD(i));
++	}
++	v = readl(w->base + ZX133_WOE_TXQM_4A0C);
++	writel(v & 0xffffffe2U, w->base + ZX133_WOE_TXQM_4A0C);
++
++	if (nppt) {
++		v = readl(nppt + ZX133_NPPT_GLB_EXTEND_MODE);
++		writel(v | BIT(0), nppt + ZX133_NPPT_GLB_EXTEND_MODE);
++		v = readl(nppt + ZX133_NPPT_GLB_WOE_DESC_MODE);
++		writel(v & ~GENMASK(2, 0), nppt + ZX133_NPPT_GLB_WOE_DESC_MODE);
++		v = readl(nppt + ZX133_WSCH_SPEND_BYTE);
++		writel(v & ~GENMASK(15, 8), nppt + ZX133_WSCH_SPEND_BYTE);
++	}
++
 +	writel(0x000040a1U, w->base + ZX133_WOE_RX_MODE_CFG);
 +	writel(0x00005010U, w->base + ZX133_WOE_RX_INTERCEPT_CFG);
++	writel(0x00000000U, w->base + ZX133_WOE_RX_BITMAP_EN);
++	writel(0x00000000U, w->base + ZX133_WOE_RX_SDP0_OFFSET);
++	writel(0x00000000U, w->base + ZX133_WOE_RX_RD_UPD_EN);
 +	writel(0x80001e01U, w->base + ZX133_WOE_RX_LS_LOC);
 +	writel(0x80000000U, w->base + ZX133_WOE_RX_SDP0_LOC);
 +
@@ -3460,6 +3525,8 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +		writel(64U, w->base + ZX133_WOE_TKPLA_INT_THD);
 +		writel(0x00030d40U, w->base + ZX133_WOE_TKPLA_INT_TO);
 +		writel(0U, w->base + ZX133_WOE_TKPLA_WRP_UPD);
++		v = readl(w->base + ZX133_WOE_TIMEOUT_EN);
++		writel(v | BIT(22), w->base + ZX133_WOE_TIMEOUT_EN);
 +		w->tkpla_initialized = true;
 +	}
 +
@@ -3584,9 +3651,12 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +		dma_wmb();
 +
 +		if (idm) {
++			u32 bp_depth_val = readl(idm + ZX133_IDM_WOE_BP_DEPTH(band));
++
 +			depth_field = (p->buf_ring_depth >= 4096U ?
 +				       ((p->buf_ring_depth >> 12) - 1U) : 0U) << 21;
-+			writel(depth_field, idm + ZX133_IDM_WOE_BP_DEPTH(band));
++			writel((bp_depth_val & ~GENMASK(31, 21)) | depth_field,
++			       idm + ZX133_IDM_WOE_BP_DEPTH(band));
 +			writel(lower_32_bits(p->ddr_phys + ZTE_WOE_TX_BUFRING_OFFSET),
 +			       idm + ZX133_IDM_WOE_BP_BASE(band));
 +			writel(ZTE_WOE_TX_BUF_SIZE,
@@ -3603,7 +3673,6 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +		       w->base + ZX133_WOE_TX_TOK_RING_WR(band));
 +		writel(p->tok_ring_depth,
 +		       w->base + ZX133_WOE_TX_TOK_RING_DEPTH(band));
-+		writel(1U, w->base + ZX133_WOE_TX_TOK_RING_EN(band));
 +	}
 +}
 +
@@ -4689,10 +4758,24 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +		writel(0U, w->base + ZX133_WOE_TX_DMAD_RING_CPU_WR(ring));
 +		writel(tx_depth, w->base + ZX133_WOE_TX_DMAD_RING_DEPTH(ring));
 +
-+		/* Route CPU DMAD band -> TX DMAD ring & TX ring -> band */
-+		v = readl(w->base + ZX133_WOE_CPU_DMAD_MAP);
-+		v = (v & ~(0x7U << (3U * band))) | ((ring & 0x7U) << (3U * band));
-+		writel(v, w->base + ZX133_WOE_CPU_DMAD_MAP);
++		/*
++		 * Route CPU DMAD band -> TX DMAD ring & TX ring -> band.
++		 * OEM sg351/f7005mv3 bit order: shift = 6 - 3*band (b0=[8:6], b1=[5:3], b2=[2:0]).
++		 */
++		{
++			u32 cpu_shift = 6U - 3U * band;
++
++			v = readl(w->base + ZX133_WOE_CPU_DMAD_MAP);
++			v = (v & ~(0x7U << cpu_shift)) | ((ring & 0x7U) << cpu_shift);
++			writel(v, w->base + ZX133_WOE_CPU_DMAD_MAP);
++		}
++
++		/* Program HW TX doorbell trigger threshold/timeout & enable TX/RX timeouts */
++		writel(2U, w->base + ZX133_WOE_TX_TRIG_THD(ring));
++		writel(0x32U, w->base + ZX133_WOE_TX_TRIG_TO(ring));
++		v = readl(w->base + ZX133_WOE_TIMEOUT_EN);
++		writel(v | BIT(1U + ring) | BIT(7U + band) | BIT(10U + ring),
++		       w->base + ZX133_WOE_TIMEOUT_EN);
 +
 +		v = readl(w->base + ZX133_WOE_TX_RING_BAND_SEL);
 +		v = (v & ~(0x3U << (2U * ring))) | ((band & 0x3U) << (2U * ring));
@@ -8578,8 +8661,8 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +			val = (eth->wifi_red_saved[1] & ~ZX279133_RED_SHARE15_MASK) |
 +			      0x1000U;
 +			writel(val, eth->base + ZX279133_RED_WOE_IN_SHARE_MAX);
-+			val = (eth->wifi_red_saved[2] & ~ZX279133_RED_LOW16_MASK) |
-+			      0x1000U;
++			/* OEM f7005mv3 woeOtherSetting sets [31:16]=0xffff on 133 */
++			val = 0xffff1000U;
 +			writel(val, eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
 +		}
 +
