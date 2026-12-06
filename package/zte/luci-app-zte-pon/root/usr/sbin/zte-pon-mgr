@@ -2900,6 +2900,9 @@ case "$cmd" in
 	gemport|datapath)
 		exec /usr/sbin/zte-ponctl datapath
 		;;
+	mib|mib-dump)
+		exec /usr/sbin/zte-ponctl mib-dump
+		;;
 	l2br)
 		exec /usr/sbin/zte-ponctl l2br
 		;;
@@ -2922,7 +2925,7 @@ case "$cmd" in
 		cmd_unbind_bridge "$@"
 		;;
 	*)
-		echo "Usage: zte-pon-mgr {boot|apply|reinit|stop|register|calibrate|sync-factory|backup-param|backup-calib|collect-debug|capture-omci|capture-omci-json|hw-regs|events|status-json|l2br|l2br-json|bind-context|bind-wan|bind-iptv|bind-bridge|unbind-bridge|factory|ddm|datapath|status}" >&2
+		echo "Usage: zte-pon-mgr {boot|apply|reinit|stop|register|calibrate|sync-factory|backup-param|backup-calib|collect-debug|capture-omci|capture-omci-json|hw-regs|events|status-json|l2br|l2br-json|bind-context|bind-wan|bind-iptv|bind-bridge|unbind-bridge|factory|ddm|datapath|mib|status}" >&2
 		exit 1
 		;;
 esac

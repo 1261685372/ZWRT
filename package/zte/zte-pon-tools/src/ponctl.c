@@ -3365,6 +3365,17 @@ int main(int argc, char **argv)
 		sb_free(&dp);
 		return 0;
 	}
+	if (!strcmp(sub, "mib") || !strcmp(sub, "mib-dump")) {
+		struct zte_strbuf mb;
+
+		sb_init(&mb, 2048);
+		if (query_pond_ipc(sock_path, "MIB\n", &mb))
+			printf("%s\n", mb.buf);
+		else
+			printf("{\"mib_count\":0,\"error\":\"zte-pond_unreachable\"}\n");
+		sb_free(&mb);
+		return 0;
+	}
 	if (!strcmp(sub, "dump")) {
 		(void)cmd_status_human(dev_path, pon_cfg_path, sock_path);
 		return cmd_omci_dump(dev_path, false);

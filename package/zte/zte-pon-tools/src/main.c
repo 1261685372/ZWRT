@@ -1135,6 +1135,8 @@ static void handle_ipc_accept(struct zte_pond_ctx *ctx, const char *pon_cfg_path
 		zte_pond_format_status_json(ctx, &sb);
 	} else if (!strcasecmp(req, "DATAPATH")) {
 		zte_pond_format_datapath_json(ctx, &sb);
+	} else if (!strcasecmp(req, "MIB")) {
+		zte_pond_format_mib_json(ctx, &sb);
 	} else if (!strncasecmp(req, "EVENTS", 6)) {
 		uint32_t after = 0;
 
@@ -1193,12 +1195,14 @@ static int run_pondctl_client(int argc, char **argv)
 		snprintf(req, sizeof(req), "STATUS\n");
 	else if (!strcasecmp(cmd, "datapath"))
 		snprintf(req, sizeof(req), "DATAPATH\n");
+	else if (!strcasecmp(cmd, "mib") || !strcasecmp(cmd, "mib-dump"))
+		snprintf(req, sizeof(req), "MIB\n");
 	else if (!strcasecmp(cmd, "events"))
 		snprintf(req, sizeof(req), "EVENTS %u\n", (unsigned int)after_seq);
 	else if (!strcasecmp(cmd, "reload"))
 		snprintf(req, sizeof(req), "RELOAD\n");
 	else {
-		fprintf(stderr, "Usage: zte-pondctl <status|datapath|events|reload> [--after N]\n");
+		fprintf(stderr, "Usage: zte-pondctl <status|datapath|mib|events|reload> [--after N]\n");
 		return 1;
 	}
 

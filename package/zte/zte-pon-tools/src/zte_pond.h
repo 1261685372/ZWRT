@@ -565,6 +565,8 @@ void zte_pond_format_status_json(const struct zte_pond_ctx *ctx,
 				 struct zte_strbuf *sb);
 void zte_pond_format_datapath_json(const struct zte_pond_ctx *ctx,
 				   struct zte_strbuf *sb);
+void zte_pond_format_mib_json(const struct zte_pond_ctx *ctx,
+			      struct zte_strbuf *sb);
 void zte_pond_format_events_json(const struct zte_pond_ctx *ctx,
 				 uint32_t after_seq, struct zte_strbuf *sb);
 

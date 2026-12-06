@@ -296,7 +296,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +#endif /* _UAPI_LINUX_ZTE_PON_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-pon.c
-@@ -0,0 +1,8353 @@
+@@ -0,0 +1,8375 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 Native Optical PON Driver (npu-pon.ko, ABI v2.0)
@@ -6219,28 +6219,50 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +
 +	pbit_bit = BIT(pcp & 7U);
 +
-+	spin_lock_bh(&pon->path_lock);
-+	for (i = 0; i < pon->flow_count; i++) {
-+		const struct zx279133_pon_flow_entry *f = &pon->flows[i];
++	{
++		bool has_exact_pass = false;
++		bool matched_rewrite = false;
 +
-+		if (f->multicast || (!is_epon && !f->tcont_idx))
-+			continue;
-+		if (has_tag && f->uni_vid == host_vid &&
-+		    f->vlan_act == ZTE_PON_VLAN_TRANSLATE) {
-+			target_act = ZTE_PON_VLAN_TRANSLATE;
-+			target_ani = f->ani_vid;
-+			if (f->pbit_mask & pbit_bit)
-+				break;
-+		} else if (!has_tag && f->uni_vid == ZTE_PON_VLAN_UNTAGGED &&
-+			   f->vlan_act == ZTE_PON_VLAN_PUSH_ANI) {
-+			target_act = ZTE_PON_VLAN_PUSH_ANI;
-+			target_ani = f->ani_vid;
-+			target_pbit_mask = f->pbit_mask;
-+			if (f->pbit_mask & pbit_bit)
-+				break;
++		spin_lock_bh(&pon->path_lock);
++		for (i = 0; i < pon->flow_count; i++) {
++			const struct zx279133_pon_flow_entry *f = &pon->flows[i];
++
++			if (f->multicast || (!is_epon && !f->tcont_idx))
++				continue;
++			if (has_tag) {
++				if (f->vlan_act == ZTE_PON_VLAN_PASS &&
++				    (f->uni_vid == host_vid ||
++				     f->ani_vid == host_vid)) {
++					has_exact_pass = true;
++				} else if (!matched_rewrite &&
++					   f->uni_vid == host_vid &&
++					   f->vlan_act == ZTE_PON_VLAN_TRANSLATE) {
++					target_act = ZTE_PON_VLAN_TRANSLATE;
++					target_ani = f->ani_vid;
++					if (f->pbit_mask & pbit_bit)
++						matched_rewrite = true;
++				}
++			} else {
++				if (f->vlan_act == ZTE_PON_VLAN_PASS &&
++				    f->uni_vid == ZTE_PON_VLAN_UNTAGGED &&
++				    f->ani_vid == ZTE_PON_VLAN_UNTAGGED) {
++					has_exact_pass = true;
++				} else if (!matched_rewrite &&
++					   f->uni_vid == ZTE_PON_VLAN_UNTAGGED &&
++					   f->vlan_act == ZTE_PON_VLAN_PUSH_ANI) {
++					target_act = ZTE_PON_VLAN_PUSH_ANI;
++					target_ani = f->ani_vid;
++					target_pbit_mask = f->pbit_mask;
++					if (f->pbit_mask & pbit_bit)
++						matched_rewrite = true;
++				}
++			}
 +		}
++		spin_unlock_bh(&pon->path_lock);
++
++		if (has_exact_pass)
++			target_act = ZTE_PON_VLAN_PASS;
 +	}
-+	spin_unlock_bh(&pon->path_lock);
 +
 +	if (target_act == ZTE_PON_VLAN_TRANSLATE && has_tag &&
 +	    target_ani >= 1 && target_ani < VLAN_VID_MASK &&

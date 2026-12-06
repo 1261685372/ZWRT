@@ -84,7 +84,54 @@ struct ext_vlan_map {
 	uint16_t ani_vid;
 	uint8_t vlan_act;
 	uint8_t flt_pbit_mask;
+	uint8_t ani_pbit_mask;
+	uint8_t flt_ethertype;
+	bool wildcard_tagged;
 };
+
+/*
+ * ITU-T G.988 Table 9.3.11-1 (ME 84 VLAN Tagging Filter Data Forward operation):
+ * Determine whether untagged frames are forwarded on this bridge port.
+ */
+static bool me84_allows_untagged(uint8_t fwd_op)
+{
+	if (fwd_op <= 0x0bU)
+		return true;
+	switch (fwd_op) {
+	case 0x10U:
+	case 0x11U:
+	case 0x14U:
+	case 0x15U:
+	case 0x18U:
+	case 0x19U:
+	case 0x1cU:
+	case 0x1dU:
+	case 0x20U:
+	case 0x21U:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool me84_allows_tagged_vid(bool has_vf, uint8_t fwd_op,
+				   const uint16_t *vf_vids, uint8_t vf_cnt,
+				   uint16_t vid)
+{
+	uint8_t vi;
+
+	if (!has_vf)
+		return true;
+	if (vf_cnt > 0U) {
+		for (vi = 0; vi < vf_cnt; vi++) {
+			if (vf_vids[vi] == vid)
+				return true;
+		}
+		return false;
+	}
+	/* ME 84 present with 0 entries: only transparent bridge-all ops allow tagged */
+	return (fwd_op == 0x00U || fwd_op == 0x01U || fwd_op == 0x0fU);
+}
 
 static size_t parse_me171_rules(const struct zte_pond_ctx *ctx,
 				const struct zte_omci_table *tbl,
@@ -99,7 +146,8 @@ static size_t parse_me171_rules(const struct zte_pond_ctx *ctx,
 	for (i = 0; i < tbl->row_count; i++) {
 		const uint8_t *row = tbl->rows[i].data;
 		uint32_t w0, w1, w2, w3;
-		uint8_t flt_out_prio, flt_in_prio, rm_tags, trt_out_prio, trt_in_prio;
+		uint8_t flt_out_prio, flt_in_prio, flt_et, rm_tags;
+		uint8_t trt_out_prio, trt_in_prio;
 		uint16_t flt_in_vid, trt_out_vid, trt_in_vid;
 		struct ext_vlan_map m;
 		size_t k;
@@ -116,28 +164,45 @@ static size_t parse_me171_rules(const struct zte_pond_ctx *ctx,
 		flt_out_prio = (uint8_t)((w0 >> 28) & 0xfU);
 		flt_in_prio  = (uint8_t)((w1 >> 28) & 0xfU);
 		flt_in_vid   = (uint16_t)((w1 >> 15) & 0x1fffU);
+		flt_et       = (uint8_t)(w1 & 0xfU);
 		rm_tags      = (uint8_t)((w2 >> 30) & 0x3U);
 		trt_out_prio = (uint8_t)((w2 >> 16) & 0xfU);
 		trt_out_vid  = (uint16_t)((w2 >> 3) & 0x1fffU);
 		trt_in_prio  = (uint8_t)((w3 >> 16) & 0xfU);
 		trt_in_vid   = (uint16_t)((w3 >> 3) & 0x1fffU);
 
-		/* Skip discard rules and default catch-all no-op rules */
+		/* Skip explicit discard rules (rm_tags == 3) and double-tag default catch-alls */
 		if (rm_tags == 3U)
 			continue;
-		if (flt_out_prio == 14U || flt_in_prio == 14U)
+		if (flt_out_prio != 15U)
 			continue;
 
 		memset(&m, 0, sizeof(m));
 		m.flt_pbit_mask = (flt_in_prio <= 7U) ?
 				  (uint8_t)(1U << flt_in_prio) : 0xffU;
+		m.ani_pbit_mask = m.flt_pbit_mask;
+		m.flt_ethertype = flt_et;
 
-		if (flt_out_prio == 15U && flt_in_prio == 15U) {
-			/* Untagged UNI rule -> Push single tag V */
+		if (flt_in_prio == 15U) {
+			/* Untagged UNI rule */
 			uint16_t target_v = (trt_in_prio != 15U) ? trt_in_vid :
 					    ((trt_out_prio != 15U) ? trt_out_vid : 0U);
 
-			if (rm_tags == 0U && target_v >= 1U && target_v <= 4094U) {
+			if (rm_tags == 0U && trt_in_prio == 15U && trt_out_prio == 15U) {
+				/* Transparent untagged -> untagged pass-through */
+				m.uni_vid = ZTE_PON_VLAN_UNTAGGED;
+				m.ani_vid = ZTE_PON_VLAN_UNTAGGED;
+				m.vlan_act = ZTE_PON_VLAN_PASS;
+				m.flt_pbit_mask = 0xffU;
+				m.ani_pbit_mask = 0xffU;
+			} else if (rm_tags == 0U && target_v >= 1U && target_v <= 4094U) {
+				if (trt_in_prio <= 7U)
+					m.ani_pbit_mask = (uint8_t)(1U << trt_in_prio);
+				else if (trt_out_prio <= 7U)
+					m.ani_pbit_mask = (uint8_t)(1U << trt_out_prio);
+				else
+					m.ani_pbit_mask = 0xffU;
+
 				add_vid_unique(uni_vids, uni_vid_cnt, 16U, target_v);
 				if (zte_pon_vlan_subif_exists(ctx->cfg.netdev, target_v)) {
 					m.uni_vid = target_v;
@@ -151,7 +216,32 @@ static size_t parse_me171_rules(const struct zte_pond_ctx *ctx,
 			} else {
 				continue;
 			}
-		} else if (flt_out_prio == 15U && flt_in_vid >= 1U && flt_in_vid <= 4094U) {
+		} else if (flt_in_prio == 14U || flt_in_vid == 4096U) {
+			/*
+			 * Wildcard single-tagged rule (flt_in_vid == 4096 "do not filter"
+			 * or G.988 non-discard default single-tag rule flt_in_prio == 14).
+			 * Transparent pass-through expands against ANI ME 84 VLAN lists.
+			 */
+			bool is_transparent =
+				(rm_tags == 0U && trt_in_prio == 15U && trt_out_prio == 15U) ||
+				(rm_tags == 1U && trt_in_prio != 15U &&
+				 (trt_in_vid == 4096U || trt_in_vid == 4097U)) ||
+				(rm_tags == 1U && trt_out_prio != 15U &&
+				 (trt_out_vid == 4096U || trt_out_vid == 4097U));
+
+			if (is_transparent) {
+				if (trt_in_prio <= 7U)
+					m.ani_pbit_mask = (uint8_t)(1U << trt_in_prio);
+				else if (trt_out_prio <= 7U)
+					m.ani_pbit_mask = (uint8_t)(1U << trt_out_prio);
+				m.uni_vid = ZTE_PON_VLAN_UNSPEC;
+				m.ani_vid = ZTE_PON_VLAN_UNSPEC;
+				m.vlan_act = ZTE_PON_VLAN_PASS;
+				m.wildcard_tagged = true;
+			} else {
+				continue;
+			}
+		} else if (flt_in_vid >= 1U && flt_in_vid <= 4094U) {
 			/* Single-tagged UNI rule (VID = flt_in_vid) */
 			uint16_t u = flt_in_vid;
 			uint16_t a = u;
@@ -163,9 +253,24 @@ static size_t parse_me171_rules(const struct zte_pond_ctx *ctx,
 					a = u;
 				else
 					continue;
-			} else if (rm_tags == 1U && trt_out_prio != 15U &&
-				   trt_out_vid >= 1U && trt_out_vid <= 4094U) {
-				a = trt_out_vid;
+				if (trt_in_prio <= 7U)
+					m.ani_pbit_mask = (uint8_t)(1U << trt_in_prio);
+			} else if (rm_tags == 1U && trt_out_prio != 15U) {
+				if (trt_out_vid >= 1U && trt_out_vid <= 4094U)
+					a = trt_out_vid;
+				else if (trt_out_vid == 4096U || trt_out_vid == 4097U)
+					a = u;
+				else
+					continue;
+				if (trt_out_prio <= 7U)
+					m.ani_pbit_mask = (uint8_t)(1U << trt_out_prio);
+			} else if (rm_tags == 1U && trt_in_prio == 15U && trt_out_prio == 15U) {
+				/* Strip single tag -> untagged ANI */
+				add_vid_unique(uni_vids, uni_vid_cnt, 16U, u);
+				m.uni_vid = u;
+				m.ani_vid = ZTE_PON_VLAN_UNTAGGED;
+				m.vlan_act = ZTE_PON_VLAN_PASS;
+				goto dedup_rule;
 			} else if (rm_tags == 0U && trt_in_prio == 15U && trt_out_prio == 15U) {
 				a = u;
 			} else {
@@ -181,11 +286,14 @@ static size_t parse_me171_rules(const struct zte_pond_ctx *ctx,
 			continue;
 		}
 
+dedup_rule:
 		for (k = 0; k < n; k++) {
 			if (out[k].uni_vid == m.uni_vid &&
 			    out[k].ani_vid == m.ani_vid &&
-			    out[k].vlan_act == m.vlan_act) {
+			    out[k].vlan_act == m.vlan_act &&
+			    out[k].wildcard_tagged == m.wildcard_tagged) {
 				out[k].flt_pbit_mask |= m.flt_pbit_mask;
+				out[k].ani_pbit_mask |= m.ani_pbit_mask;
 				dup = true;
 				break;
 			}
@@ -452,6 +560,7 @@ void zte_omci_resolve_flows(struct zte_pond_ctx *ctx)
 	struct {
 		uint16_t mapper_eid;
 		uint16_t tp_ptr;
+		uint8_t tp_type;
 		uint16_t gem;
 		uint16_t alloc;
 		uint8_t pbit_mask;
@@ -465,12 +574,14 @@ void zte_omci_resolve_flows(struct zte_pond_ctx *ctx)
 		uint16_t tp_ptr;
 		uint16_t vf_vids[12];
 		uint8_t vf_cnt;
+		bool has_vf;
+		uint8_t vf_fwd_op;
+		bool bound_171;
 	} bps[64];
 	size_t nbp = 0;
 
 	struct zte_pon_flow out_flows[ZTE_PON_MAX_FLOWS];
 	uint32_t nflows = 0;
-	bool bound_from_171 = false;
 	size_t i, j, k;
 
 	ctx->tcont_count = 0;
@@ -605,6 +716,7 @@ void zte_omci_resolve_flows(struct zte_pond_ctx *ctx)
 				if (k == nmapper && nmapper < 64U) {
 					mappers[nmapper].mapper_eid = e->entity_id;
 					mappers[nmapper].tp_ptr = flow_be16(e->attrs[1].val);
+					mappers[nmapper].tp_type = e->attrs[13].val[0];
 					mappers[nmapper].gem = iwtps[j].gem;
 					mappers[nmapper].alloc = iwtps[j].alloc;
 					mappers[nmapper].pbit_mask = (uint8_t)(1U << pbit);
@@ -632,6 +744,8 @@ void zte_omci_resolve_flows(struct zte_pond_ctx *ctx)
 		if (vf) {
 			uint8_t nent = vf->attrs[3].val[0];
 
+			bps[nbp].has_vf = true;
+			bps[nbp].vf_fwd_op = vf->attrs[2].val[0];
 			if (nent > 12U)
 				nent = 12U;
 			for (j = 0; j < nent; j++) {
@@ -717,278 +831,365 @@ void zte_omci_resolve_flows(struct zte_pond_ctx *ctx)
 		}
 	}
 
-	/* 7. ME 171 (Extended VLAN Tagging Operation) 3-mode VLAN solver */
-	for (i = 0; i < ctx->mib_count; i++) {
-		const struct zte_omci_me *e = &ctx->mibs[i];
-		const struct zte_omci_table *tbl;
-		struct ext_vlan_map maps[16];
-		size_t nmap, m;
-		uint8_t assoc_type;
-		uint16_t assoc_ptr;
+	/*
+	 * 7. ME 171 (Extended VLAN Tagging Operation) multi-mode VLAN solver.
+	 * Pass 0 resolves VEIP / BridgePort / Mapper / IWTP / IP-Host / MC-IWTP
+	 * associations first; Pass 1 resolves PPTP Eth UNI (assoc_type=2) so
+	 * VEIP rules take priority over PPTP default native-vlan rules.
+	 */
+	for (uint8_t pass = 0; pass < 2U; pass++) {
+		for (i = 0; i < ctx->mib_count; i++) {
+			const struct zte_omci_me *e = &ctx->mibs[i];
+			const struct zte_omci_table *tbl;
+			struct ext_vlan_map maps[32];
+			size_t nmap, m;
+			uint8_t assoc_type;
+			uint16_t assoc_ptr;
 
-		if (!e->used || e->class_id != 171)
-			continue;
-		tbl = zte_omci_get_table(ctx, e, 6);
-		if (!tbl || tbl->row_count == 0U)
-			continue;
-		ctx->vlan_rule_count = (uint16_t)(ctx->vlan_rule_count + tbl->row_count);
-		nmap = parse_me171_rules(ctx, tbl, maps, 16U,
-					 ctx->unicast_vids, &ctx->unicast_vid_cnt);
-		if (nmap == 0U)
-			continue;
+			if (!e->used || e->class_id != 171)
+				continue;
+			assoc_type = e->attrs[1].val[0];
+			if ((pass == 0U && assoc_type == 2U) ||
+			    (pass == 1U && assoc_type != 2U))
+				continue;
 
-		assoc_type = e->attrs[1].val[0];
-		assoc_ptr = flow_be16(e->attrs[7].val);
+			tbl = zte_omci_get_table(ctx, e, 6);
+			if (!tbl || tbl->row_count == 0U)
+				continue;
+			ctx->vlan_rule_count = (uint16_t)(ctx->vlan_rule_count + tbl->row_count);
+			nmap = parse_me171_rules(ctx, tbl, maps, 32U,
+						 ctx->unicast_vids, &ctx->unicast_vid_cnt);
+			if (nmap == 0U)
+				continue;
 
-		/*
-		 * ITU-T G.988 §9.3.13 ME 171 Association type:
-		 *   0 = MAC bridge port config data (ME 47)
-		 *   1 = IEEE 802.1p mapper service profile (ME 130)
-		 *   2 = PPTP Ethernet UNI (ME 11 -> ME 47 tp_type 1 or direct ME 130 tp_ptr)
-		 *   5 = GEM interworking TP (ME 266)
-		 *  10 = VEIP (ME 329 -> ME 47 tp_type 11 or direct ME 130 tp_ptr)
-		 */
-		if (assoc_type == 1U) {
-			/* Directly bound to 802.1p Mapper */
-			for (j = 0; j < nmapper; j++) {
-				if (mappers[j].mapper_eid != assoc_ptr)
-					continue;
-				for (m = 0; m < nmap; m++) {
-					struct zte_pon_flow f = {
-						.alloc_id = mappers[j].alloc,
-						.gem_id = mappers[j].gem,
-						.uni_vid = maps[m].uni_vid,
-						.ani_vid = maps[m].ani_vid,
-						.pbit_mask = mappers[j].pbit_mask & maps[m].flt_pbit_mask,
-						.vlan_act = maps[m].vlan_act,
-						.multicast = 0,
-						.aes_enable = mappers[j].aes_us ? 1U : 0U,
-					};
-					if (!f.pbit_mask)
-						f.pbit_mask = mappers[j].pbit_mask;
-					add_resolved_flow(out_flows, &nflows, f);
-					bound_from_171 = true;
-				}
-			}
-		} else if (assoc_type == 5U) {
-			/* Directly bound to GEM IWTP */
-			for (j = 0; j < niwtp; j++) {
-				if (iwtps[j].eid != assoc_ptr)
-					continue;
-				for (m = 0; m < nmap; m++) {
-					struct zte_pon_flow f = {
-						.alloc_id = iwtps[j].alloc,
-						.gem_id = iwtps[j].gem,
-						.uni_vid = maps[m].uni_vid,
-						.ani_vid = maps[m].ani_vid,
-						.pbit_mask = maps[m].flt_pbit_mask,
-						.vlan_act = maps[m].vlan_act,
-						.multicast = 0,
-						.aes_enable = iwtps[j].aes_us ? 1U : 0U,
-					};
-					add_resolved_flow(out_flows, &nflows, f);
-					bound_from_171 = true;
-				}
-			}
-		} else {
-			bool is_veip = (assoc_type == 10U || assoc_type == 11U);
-			bool is_pptp = (assoc_type == 2U);
-			bool matched_via_bp = false;
+			assoc_ptr = flow_be16(e->attrs[7].val);
 
-			/* Bound to Bridge Port (0), VEIP (10/11), or PPTP UNI (2): trace via Bridge */
-			for (j = 0; j < nbp; j++) {
-				bool bp_match = false;
-
-				if (assoc_type == 0U && bps[j].bp_eid == assoc_ptr) {
-					bp_match = true;
-				} else if ((is_veip && bps[j].tp_type == 11U) ||
-					   (is_pptp && bps[j].tp_type == 1U)) {
-					if (bps[j].tp_ptr == assoc_ptr ||
-					    (is_veip &&
-					     (assoc_ptr == 0x0101U || assoc_ptr == 0x0001U || assoc_ptr == 0x0a01U) &&
-					     (bps[j].tp_ptr == 0x0101U || bps[j].tp_ptr == 0x0001U || bps[j].tp_ptr == 0x0a01U)))
-						bp_match = true;
-				}
-				if (!bp_match)
-					continue;
-
-				/* Record ME 171 maps on this bridge for Step 9 MC cross-reference */
-				for (m = 0; m < nmap && nb171 < 32U; m++) {
-					size_t r;
-					bool dup171 = false;
-
-					for (r = 0; r < nb171; r++) {
-						if (b171_maps[r].bridge_id == bps[j].bridge_id &&
-						    b171_maps[r].uni_vid == maps[m].uni_vid &&
-						    b171_maps[r].ani_vid == maps[m].ani_vid &&
-						    b171_maps[r].vlan_act == maps[m].vlan_act) {
-							dup171 = true;
-							break;
-						}
-					}
-					if (!dup171) {
-						b171_maps[nb171].bridge_id = bps[j].bridge_id;
-						b171_maps[nb171].uni_vid = maps[m].uni_vid;
-						b171_maps[nb171].ani_vid = maps[m].ani_vid;
-						b171_maps[nb171].vlan_act = maps[m].vlan_act;
-						b171_maps[nb171].flt_pbit_mask = maps[m].flt_pbit_mask;
-						nb171++;
-					}
-				}
-
-				/* Find ANI-side Bridge Ports (3=Mapper, 5=GEM IWTP, 6=MC GEM IWTP) */
-				for (k = 0; k < nbp; k++) {
-					size_t x;
-
-					if (bps[k].bridge_id != bps[j].bridge_id)
-						continue;
-					if (bps[k].tp_type != 3U && bps[k].tp_type != 5U &&
-					    bps[k].tp_type != 6U)
-						continue;
-
-					for (m = 0; m < nmap; m++) {
-						/* If ANI BP has ME 84 filter list, intersect with ani_vid! */
-						if (bps[k].vf_cnt > 0U) {
-							bool allowed = false;
-							uint8_t vi;
-
-							for (vi = 0; vi < bps[k].vf_cnt; vi++) {
-								if (bps[k].vf_vids[vi] == maps[m].ani_vid) {
-									allowed = true;
-									break;
-								}
-							}
-							if (!allowed)
-								continue;
-						}
-
-						if (bps[k].tp_type == 3U) {
-							for (x = 0; x < nmapper; x++) {
-								if (mappers[x].mapper_eid != bps[k].tp_ptr)
-									continue;
-								struct zte_pon_flow f = {
-									.alloc_id = mappers[x].alloc,
-									.gem_id = mappers[x].gem,
-									.uni_vid = maps[m].uni_vid,
-									.ani_vid = maps[m].ani_vid,
-									.pbit_mask = mappers[x].pbit_mask & maps[m].flt_pbit_mask,
-									.vlan_act = maps[m].vlan_act,
-									.multicast = 0,
-									.aes_enable = mappers[x].aes_us ? 1U : 0U,
-								};
-								if (!f.pbit_mask)
-									f.pbit_mask = mappers[x].pbit_mask;
-								add_resolved_flow(out_flows, &nflows, f);
-								bound_from_171 = true;
-								matched_via_bp = true;
-							}
-						} else if (bps[k].tp_type == 5U) {
-							for (x = 0; x < niwtp; x++) {
-								if (iwtps[x].eid != bps[k].tp_ptr)
-									continue;
-								struct zte_pon_flow f = {
-									.alloc_id = iwtps[x].alloc,
-									.gem_id = iwtps[x].gem,
-									.uni_vid = maps[m].uni_vid,
-									.ani_vid = maps[m].ani_vid,
-									.pbit_mask = maps[m].flt_pbit_mask,
-									.vlan_act = maps[m].vlan_act,
-									.multicast = 0,
-									.aes_enable = iwtps[x].aes_us ? 1U : 0U,
-								};
-								add_resolved_flow(out_flows, &nflows, f);
-								bound_from_171 = true;
-								matched_via_bp = true;
-							}
-						} else if (bps[k].tp_type == 6U) {
-							for (x = 0; x < nmc; x++) {
-								if (mc_iwtps[x].eid != bps[k].tp_ptr)
-									continue;
-								struct zte_pon_flow f = {
-									.alloc_id = 0,
-									.gem_id = mc_iwtps[x].gem,
-									.uni_vid = maps[m].uni_vid,
-									.ani_vid = maps[m].ani_vid,
-									.pbit_mask = maps[m].flt_pbit_mask,
-									.vlan_act = maps[m].vlan_act,
-									.multicast = 1U,
-									.aes_enable = 0,
-								};
-								add_resolved_flow(out_flows, &nflows, f);
-								mc_iwtps[x].bound_171 = true;
-								add_vid_unique(ctx->mcast_vids,
-									       &ctx->mcast_vid_cnt,
-									       16U, maps[m].ani_vid);
-								matched_via_bp = true;
-							}
-						}
-					}
-				}
-			}
-
-			/* Direct bridge-less VEIP/PPTP -> ME 130 (802.1p Mapper TP pointer) topology */
-			if (!matched_via_bp && (is_veip || is_pptp)) {
+			/*
+			 * ITU-T G.988 §9.3.13 ME 171 Association type:
+			 *   0 = MAC bridge port config data (ME 47)
+			 *   1 = IEEE 802.1p mapper service profile (ME 130)
+			 *   2 = PPTP Ethernet UNI (ME 11 -> ME 47 tp_type 1 or direct ME 130)
+			 *   3 = IP host config data (ME 134 -> ME 47 tp_type 4)
+			 *   5 = GEM interworking TP (ME 266)
+			 *   6 = Multicast GEM interworking TP (ME 281)
+			 *  10 = VEIP (ME 329 -> ME 47 tp_type 11 or direct ME 130)
+			 */
+			if (assoc_type == 1U) {
 				for (j = 0; j < nmapper; j++) {
-					uint16_t tp = mappers[j].tp_ptr;
-					bool tp_match = (tp == assoc_ptr);
-
-					if (!tp_match && is_veip &&
-					    (assoc_ptr == 0x0101U || assoc_ptr == 0x0001U || assoc_ptr == 0x0a01U) &&
-					    (tp == 0x0101U || tp == 0x0001U || tp == 0x0a01U))
-						tp_match = true;
-					if (!tp_match)
+					if (mappers[j].mapper_eid != assoc_ptr)
 						continue;
 					for (m = 0; m < nmap; m++) {
+						uint8_t pmask = mappers[j].pbit_mask & maps[m].ani_pbit_mask;
 						struct zte_pon_flow f = {
 							.alloc_id = mappers[j].alloc,
 							.gem_id = mappers[j].gem,
 							.uni_vid = maps[m].uni_vid,
 							.ani_vid = maps[m].ani_vid,
-							.pbit_mask = mappers[j].pbit_mask & maps[m].flt_pbit_mask,
+							.pbit_mask = pmask ? pmask : mappers[j].pbit_mask,
 							.vlan_act = maps[m].vlan_act,
 							.multicast = 0,
 							.aes_enable = mappers[j].aes_us ? 1U : 0U,
 						};
-						if (!f.pbit_mask)
-							f.pbit_mask = mappers[j].pbit_mask;
 						add_resolved_flow(out_flows, &nflows, f);
-						bound_from_171 = true;
+					}
+				}
+				for (k = 0; k < nbp; k++) {
+					if (bps[k].tp_type == 3U && bps[k].tp_ptr == assoc_ptr)
+						bps[k].bound_171 = true;
+				}
+			} else if (assoc_type == 5U) {
+				for (j = 0; j < niwtp; j++) {
+					if (iwtps[j].eid != assoc_ptr)
+						continue;
+					for (m = 0; m < nmap; m++) {
+						struct zte_pon_flow f = {
+							.alloc_id = iwtps[j].alloc,
+							.gem_id = iwtps[j].gem,
+							.uni_vid = maps[m].uni_vid,
+							.ani_vid = maps[m].ani_vid,
+							.pbit_mask = maps[m].ani_pbit_mask,
+							.vlan_act = maps[m].vlan_act,
+							.multicast = 0,
+							.aes_enable = iwtps[j].aes_us ? 1U : 0U,
+						};
+						add_resolved_flow(out_flows, &nflows, f);
+					}
+				}
+				for (k = 0; k < nbp; k++) {
+					if (bps[k].tp_type == 5U && bps[k].tp_ptr == assoc_ptr)
+						bps[k].bound_171 = true;
+				}
+			} else if (assoc_type == 6U) {
+				for (j = 0; j < nmc; j++) {
+					if (mc_iwtps[j].eid != assoc_ptr)
+						continue;
+					for (m = 0; m < nmap; m++) {
+						if (maps[m].wildcard_tagged)
+							continue;
+						struct zte_pon_flow f = {
+							.alloc_id = 0,
+							.gem_id = mc_iwtps[j].gem,
+							.uni_vid = maps[m].uni_vid,
+							.ani_vid = maps[m].ani_vid,
+							.pbit_mask = maps[m].ani_pbit_mask,
+							.vlan_act = maps[m].vlan_act,
+							.multicast = 1U,
+							.aes_enable = 0,
+						};
+						add_resolved_flow(out_flows, &nflows, f);
+						mc_iwtps[j].bound_171 = true;
+						if (maps[m].ani_vid >= 1U && maps[m].ani_vid <= 4094U)
+							add_vid_unique(ctx->mcast_vids,
+								       &ctx->mcast_vid_cnt,
+								       16U, maps[m].ani_vid);
+					}
+				}
+			} else {
+				bool is_veip = (assoc_type == 10U || assoc_type == 11U);
+				bool is_pptp = (assoc_type == 2U);
+				bool is_iphost = (assoc_type == 3U);
+				bool matched_via_bp = false;
+
+				/* Bound to Bridge Port (0), VEIP (10/11), PPTP UNI (2), or IP Host (3) */
+				for (j = 0; j < nbp; j++) {
+					bool bp_match = false;
+
+					if (assoc_type == 0U && bps[j].bp_eid == assoc_ptr) {
+						bp_match = true;
+					} else if ((is_veip && bps[j].tp_type == 11U) ||
+						   (is_pptp && bps[j].tp_type == 1U) ||
+						   (is_iphost && bps[j].tp_type == 4U)) {
+						if (bps[j].tp_ptr == assoc_ptr ||
+						    (is_veip &&
+						     (assoc_ptr == 0x0101U || assoc_ptr == 0x0001U || assoc_ptr == 0x0a01U) &&
+						     (bps[j].tp_ptr == 0x0101U || bps[j].tp_ptr == 0x0001U || bps[j].tp_ptr == 0x0a01U)))
+							bp_match = true;
+					}
+					if (!bp_match)
+						continue;
+
+					/* Record concrete ME 171 maps on this bridge for Step 9 MC cross-reference */
+					for (m = 0; m < nmap && nb171 < 32U; m++) {
+						size_t r;
+						bool dup171 = false;
+
+						if (maps[m].wildcard_tagged)
+							continue;
+						for (r = 0; r < nb171; r++) {
+							if (b171_maps[r].bridge_id == bps[j].bridge_id &&
+							    b171_maps[r].uni_vid == maps[m].uni_vid &&
+							    b171_maps[r].ani_vid == maps[m].ani_vid &&
+							    b171_maps[r].vlan_act == maps[m].vlan_act) {
+								dup171 = true;
+								break;
+							}
+						}
+						if (!dup171) {
+							b171_maps[nb171].bridge_id = bps[j].bridge_id;
+							b171_maps[nb171].uni_vid = maps[m].uni_vid;
+							b171_maps[nb171].ani_vid = maps[m].ani_vid;
+							b171_maps[nb171].vlan_act = maps[m].vlan_act;
+							b171_maps[nb171].flt_pbit_mask = maps[m].ani_pbit_mask;
+							nb171++;
+						}
+					}
+
+					/* Find ANI-side Bridge Ports (3=Mapper, 5=GEM IWTP, 6=MC GEM IWTP) */
+					for (k = 0; k < nbp; k++) {
+						size_t x;
+
+						if (bps[k].bridge_id != bps[j].bridge_id)
+							continue;
+						if (bps[k].tp_type != 3U && bps[k].tp_type != 5U &&
+						    bps[k].tp_type != 6U)
+							continue;
+
+						for (m = 0; m < nmap; m++) {
+							uint16_t exp_uni[12], exp_ani[12];
+							uint8_t exp_act[12];
+							uint8_t nexp = 0, ei;
+
+							if (maps[m].wildcard_tagged) {
+								if (bps[k].has_vf && bps[k].vf_cnt > 0U) {
+									for (ei = 0; ei < bps[k].vf_cnt; ei++) {
+										exp_uni[nexp] = bps[k].vf_vids[ei];
+										exp_ani[nexp] = bps[k].vf_vids[ei];
+										exp_act[nexp] = ZTE_PON_VLAN_PASS;
+										nexp++;
+									}
+								} else if (!bps[k].has_vf ||
+									   me84_allows_tagged_vid(bps[k].has_vf,
+												  bps[k].vf_fwd_op,
+												  bps[k].vf_vids,
+												  bps[k].vf_cnt, 1U)) {
+									exp_uni[0] = ZTE_PON_VLAN_UNSPEC;
+									exp_ani[0] = ZTE_PON_VLAN_UNSPEC;
+									exp_act[0] = ZTE_PON_VLAN_PASS;
+									nexp = 1;
+								}
+							} else {
+								if (maps[m].ani_vid == ZTE_PON_VLAN_UNTAGGED) {
+									if (bps[k].has_vf && !me84_allows_untagged(bps[k].vf_fwd_op))
+										continue;
+								} else if (maps[m].ani_vid >= 1U && maps[m].ani_vid <= 4094U) {
+									if (!me84_allows_tagged_vid(bps[k].has_vf,
+												    bps[k].vf_fwd_op,
+												    bps[k].vf_vids,
+												    bps[k].vf_cnt,
+												    maps[m].ani_vid))
+										continue;
+								}
+								exp_uni[0] = maps[m].uni_vid;
+								exp_ani[0] = maps[m].ani_vid;
+								exp_act[0] = maps[m].vlan_act;
+								nexp = 1;
+							}
+
+							for (ei = 0; ei < nexp; ei++) {
+								if (bps[k].tp_type == 3U) {
+									bool any_pbit_hit = false;
+
+									if (maps[m].ani_pbit_mask != 0xffU) {
+										for (x = 0; x < nmapper; x++) {
+											if (mappers[x].mapper_eid == bps[k].tp_ptr &&
+											    (mappers[x].pbit_mask & maps[m].ani_pbit_mask)) {
+												any_pbit_hit = true;
+												break;
+											}
+										}
+									}
+									for (x = 0; x < nmapper; x++) {
+										uint8_t pmask;
+
+										if (mappers[x].mapper_eid != bps[k].tp_ptr)
+											continue;
+										pmask = mappers[x].pbit_mask & maps[m].ani_pbit_mask;
+										if (any_pbit_hit && !pmask)
+											continue;
+										struct zte_pon_flow f = {
+											.alloc_id = mappers[x].alloc,
+											.gem_id = mappers[x].gem,
+											.uni_vid = exp_uni[ei],
+											.ani_vid = exp_ani[ei],
+											.pbit_mask = pmask ? pmask : mappers[x].pbit_mask,
+											.vlan_act = exp_act[ei],
+											.multicast = 0,
+											.aes_enable = mappers[x].aes_us ? 1U : 0U,
+										};
+										add_resolved_flow(out_flows, &nflows, f);
+										bps[k].bound_171 = true;
+										matched_via_bp = true;
+									}
+								} else if (bps[k].tp_type == 5U) {
+									for (x = 0; x < niwtp; x++) {
+										if (iwtps[x].eid != bps[k].tp_ptr)
+											continue;
+										struct zte_pon_flow f = {
+											.alloc_id = iwtps[x].alloc,
+											.gem_id = iwtps[x].gem,
+											.uni_vid = exp_uni[ei],
+											.ani_vid = exp_ani[ei],
+											.pbit_mask = maps[m].ani_pbit_mask,
+											.vlan_act = exp_act[ei],
+											.multicast = 0,
+											.aes_enable = iwtps[x].aes_us ? 1U : 0U,
+										};
+										add_resolved_flow(out_flows, &nflows, f);
+										bps[k].bound_171 = true;
+										matched_via_bp = true;
+									}
+								} else if (bps[k].tp_type == 6U) {
+									for (x = 0; x < nmc; x++) {
+										if (mc_iwtps[x].eid != bps[k].tp_ptr)
+											continue;
+										struct zte_pon_flow f = {
+											.alloc_id = 0,
+											.gem_id = mc_iwtps[x].gem,
+											.uni_vid = exp_uni[ei],
+											.ani_vid = exp_ani[ei],
+											.pbit_mask = maps[m].ani_pbit_mask,
+											.vlan_act = exp_act[ei],
+											.multicast = 1U,
+											.aes_enable = 0,
+										};
+										add_resolved_flow(out_flows, &nflows, f);
+										mc_iwtps[x].bound_171 = true;
+										bps[k].bound_171 = true;
+										if (exp_ani[ei] >= 1U && exp_ani[ei] <= 4094U)
+											add_vid_unique(ctx->mcast_vids,
+												       &ctx->mcast_vid_cnt,
+												       16U, exp_ani[ei]);
+										matched_via_bp = true;
+									}
+								}
+							}
+						}
+					}
+				}
+
+				/* Direct bridge-less VEIP/PPTP -> ME 130 (802.1p Mapper TP pointer) topology */
+				if (!matched_via_bp && (is_veip || is_pptp)) {
+					for (j = 0; j < nmapper; j++) {
+						uint16_t tp = mappers[j].tp_ptr;
+						bool tp_match = (tp == assoc_ptr);
+
+						if (is_veip && mappers[j].tp_type == 1U)
+							continue;
+						if (is_pptp && mappers[j].tp_type == 7U)
+							continue;
+						if (!tp_match && is_veip &&
+						    (assoc_ptr == 0x0101U || assoc_ptr == 0x0001U || assoc_ptr == 0x0a01U) &&
+						    (tp == 0x0101U || tp == 0x0001U || tp == 0x0a01U))
+							tp_match = true;
+						if (!tp_match)
+							continue;
+						for (m = 0; m < nmap; m++) {
+							uint8_t pmask = mappers[j].pbit_mask & maps[m].ani_pbit_mask;
+							struct zte_pon_flow f = {
+								.alloc_id = mappers[j].alloc,
+								.gem_id = mappers[j].gem,
+								.uni_vid = maps[m].uni_vid,
+								.ani_vid = maps[m].ani_vid,
+								.pbit_mask = pmask ? pmask : mappers[j].pbit_mask,
+								.vlan_act = maps[m].vlan_act,
+								.multicast = 0,
+								.aes_enable = mappers[j].aes_us ? 1U : 0U,
+							};
+							add_resolved_flow(out_flows, &nflows, f);
+						}
+						for (k = 0; k < nbp; k++) {
+							if (bps[k].tp_type == 3U &&
+							    bps[k].tp_ptr == mappers[j].mapper_eid)
+								bps[k].bound_171 = true;
+						}
 					}
 				}
 			}
 		}
 	}
 
-	/* 8. Fallback when OLT provisions Bridge + ME 84 or direct Mapper/IWTP without ME 171 */
-	if (!bound_from_171) {
-		for (k = 0; k < nbp; k++) {
-			size_t x;
-			uint8_t vi;
+	/*
+	 * 8. Per-Bridge-Port fallback for ANI BPs not resolved by ME 171
+	 * (e.g. additional Bridges/BPs carrying ME 84 VLAN lists or untagged
+	 * admission alongside another port's ME 171 rule).
+	 */
+	for (k = 0; k < nbp; k++) {
+		size_t x;
+		uint8_t vi;
 
-			if (bps[k].tp_type == 3U) {
-				for (x = 0; x < nmapper; x++) {
-					if (mappers[x].mapper_eid != bps[k].tp_ptr)
-						continue;
-					if (bps[k].vf_cnt > 0U) {
-						for (vi = 0; vi < bps[k].vf_cnt; vi++) {
-							struct zte_pon_flow f = {
-								.alloc_id = mappers[x].alloc,
-								.gem_id = mappers[x].gem,
-								.uni_vid = bps[k].vf_vids[vi],
-								.ani_vid = bps[k].vf_vids[vi],
-								.pbit_mask = mappers[x].pbit_mask,
-								.vlan_act = ZTE_PON_VLAN_PASS,
-								.multicast = 0,
-								.aes_enable = mappers[x].aes_us ? 1U : 0U,
-							};
-							add_resolved_flow(out_flows, &nflows, f);
-						}
-					} else {
+		if (bps[k].bound_171)
+			continue;
+		if (bps[k].tp_type == 3U) {
+			for (x = 0; x < nmapper; x++) {
+				if (mappers[x].mapper_eid != bps[k].tp_ptr)
+					continue;
+				if (bps[k].vf_cnt > 0U) {
+					for (vi = 0; vi < bps[k].vf_cnt; vi++) {
 						struct zte_pon_flow f = {
 							.alloc_id = mappers[x].alloc,
 							.gem_id = mappers[x].gem,
-							.uni_vid = ZTE_PON_VLAN_UNSPEC,
-							.ani_vid = ZTE_PON_VLAN_UNSPEC,
+							.uni_vid = bps[k].vf_vids[vi],
+							.ani_vid = bps[k].vf_vids[vi],
 							.pbit_mask = mappers[x].pbit_mask,
 							.vlan_act = ZTE_PON_VLAN_PASS,
 							.multicast = 0,
@@ -996,31 +1197,56 @@ void zte_omci_resolve_flows(struct zte_pond_ctx *ctx)
 						};
 						add_resolved_flow(out_flows, &nflows, f);
 					}
+					if (bps[k].has_vf && me84_allows_untagged(bps[k].vf_fwd_op)) {
+						struct zte_pon_flow f = {
+							.alloc_id = mappers[x].alloc,
+							.gem_id = mappers[x].gem,
+							.uni_vid = ZTE_PON_VLAN_UNTAGGED,
+							.ani_vid = ZTE_PON_VLAN_UNTAGGED,
+							.pbit_mask = mappers[x].pbit_mask,
+							.vlan_act = ZTE_PON_VLAN_PASS,
+							.multicast = 0,
+							.aes_enable = mappers[x].aes_us ? 1U : 0U,
+						};
+						add_resolved_flow(out_flows, &nflows, f);
+					}
+				} else if (bps[k].has_vf && me84_allows_untagged(bps[k].vf_fwd_op)) {
+					struct zte_pon_flow f = {
+						.alloc_id = mappers[x].alloc,
+						.gem_id = mappers[x].gem,
+						.uni_vid = ZTE_PON_VLAN_UNTAGGED,
+						.ani_vid = ZTE_PON_VLAN_UNTAGGED,
+						.pbit_mask = mappers[x].pbit_mask,
+						.vlan_act = ZTE_PON_VLAN_PASS,
+						.multicast = 0,
+						.aes_enable = mappers[x].aes_us ? 1U : 0U,
+					};
+					add_resolved_flow(out_flows, &nflows, f);
+				} else if (!bps[k].has_vf) {
+					struct zte_pon_flow f = {
+						.alloc_id = mappers[x].alloc,
+						.gem_id = mappers[x].gem,
+						.uni_vid = ZTE_PON_VLAN_UNSPEC,
+						.ani_vid = ZTE_PON_VLAN_UNSPEC,
+						.pbit_mask = mappers[x].pbit_mask,
+						.vlan_act = ZTE_PON_VLAN_PASS,
+						.multicast = 0,
+						.aes_enable = mappers[x].aes_us ? 1U : 0U,
+					};
+					add_resolved_flow(out_flows, &nflows, f);
 				}
-			} else if (bps[k].tp_type == 5U) {
-				for (x = 0; x < niwtp; x++) {
-					if (iwtps[x].eid != bps[k].tp_ptr)
-						continue;
-					if (bps[k].vf_cnt > 0U) {
-						for (vi = 0; vi < bps[k].vf_cnt; vi++) {
-							struct zte_pon_flow f = {
-								.alloc_id = iwtps[x].alloc,
-								.gem_id = iwtps[x].gem,
-								.uni_vid = bps[k].vf_vids[vi],
-								.ani_vid = bps[k].vf_vids[vi],
-								.pbit_mask = 0xffU,
-								.vlan_act = ZTE_PON_VLAN_PASS,
-								.multicast = 0,
-								.aes_enable = iwtps[x].aes_us ? 1U : 0U,
-							};
-							add_resolved_flow(out_flows, &nflows, f);
-						}
-					} else {
+			}
+		} else if (bps[k].tp_type == 5U) {
+			for (x = 0; x < niwtp; x++) {
+				if (iwtps[x].eid != bps[k].tp_ptr)
+					continue;
+				if (bps[k].vf_cnt > 0U) {
+					for (vi = 0; vi < bps[k].vf_cnt; vi++) {
 						struct zte_pon_flow f = {
 							.alloc_id = iwtps[x].alloc,
 							.gem_id = iwtps[x].gem,
-							.uni_vid = ZTE_PON_VLAN_UNSPEC,
-							.ani_vid = ZTE_PON_VLAN_UNSPEC,
+							.uni_vid = bps[k].vf_vids[vi],
+							.ani_vid = bps[k].vf_vids[vi],
 							.pbit_mask = 0xffU,
 							.vlan_act = ZTE_PON_VLAN_PASS,
 							.multicast = 0,
@@ -1028,27 +1254,64 @@ void zte_omci_resolve_flows(struct zte_pond_ctx *ctx)
 						};
 						add_resolved_flow(out_flows, &nflows, f);
 					}
+					if (bps[k].has_vf && me84_allows_untagged(bps[k].vf_fwd_op)) {
+						struct zte_pon_flow f = {
+							.alloc_id = iwtps[x].alloc,
+							.gem_id = iwtps[x].gem,
+							.uni_vid = ZTE_PON_VLAN_UNTAGGED,
+							.ani_vid = ZTE_PON_VLAN_UNTAGGED,
+							.pbit_mask = 0xffU,
+							.vlan_act = ZTE_PON_VLAN_PASS,
+							.multicast = 0,
+							.aes_enable = iwtps[x].aes_us ? 1U : 0U,
+						};
+						add_resolved_flow(out_flows, &nflows, f);
+					}
+				} else if (bps[k].has_vf && me84_allows_untagged(bps[k].vf_fwd_op)) {
+					struct zte_pon_flow f = {
+						.alloc_id = iwtps[x].alloc,
+						.gem_id = iwtps[x].gem,
+						.uni_vid = ZTE_PON_VLAN_UNTAGGED,
+						.ani_vid = ZTE_PON_VLAN_UNTAGGED,
+						.pbit_mask = 0xffU,
+						.vlan_act = ZTE_PON_VLAN_PASS,
+						.multicast = 0,
+						.aes_enable = iwtps[x].aes_us ? 1U : 0U,
+					};
+					add_resolved_flow(out_flows, &nflows, f);
+				} else if (!bps[k].has_vf) {
+					struct zte_pon_flow f = {
+						.alloc_id = iwtps[x].alloc,
+						.gem_id = iwtps[x].gem,
+						.uni_vid = ZTE_PON_VLAN_UNSPEC,
+						.ani_vid = ZTE_PON_VLAN_UNSPEC,
+						.pbit_mask = 0xffU,
+						.vlan_act = ZTE_PON_VLAN_PASS,
+						.multicast = 0,
+						.aes_enable = iwtps[x].aes_us ? 1U : 0U,
+					};
+					add_resolved_flow(out_flows, &nflows, f);
 				}
 			}
 		}
+	}
 
-		/* Pure L3 / VEIP direct GEM IWTP without MAC Bridge */
-		if (nflows == 0U) {
-			size_t x;
+	/* Pure L3 / VEIP direct GEM IWTP without MAC Bridge */
+	if (nflows == 0U) {
+		size_t x;
 
-			for (x = 0; x < niwtp; x++) {
-				struct zte_pon_flow f = {
-					.alloc_id = iwtps[x].alloc,
-					.gem_id = iwtps[x].gem,
-					.uni_vid = ZTE_PON_VLAN_UNSPEC,
-					.ani_vid = ZTE_PON_VLAN_UNSPEC,
-					.pbit_mask = 0xffU,
-					.vlan_act = ZTE_PON_VLAN_PASS,
-					.multicast = 0,
-					.aes_enable = iwtps[x].aes_us ? 1U : 0U,
-				};
-				add_resolved_flow(out_flows, &nflows, f);
-			}
+		for (x = 0; x < niwtp; x++) {
+			struct zte_pon_flow f = {
+				.alloc_id = iwtps[x].alloc,
+				.gem_id = iwtps[x].gem,
+				.uni_vid = ZTE_PON_VLAN_UNSPEC,
+				.ani_vid = ZTE_PON_VLAN_UNSPEC,
+				.pbit_mask = 0xffU,
+				.vlan_act = ZTE_PON_VLAN_PASS,
+				.multicast = 0,
+				.aes_enable = iwtps[x].aes_us ? 1U : 0U,
+			};
+			add_resolved_flow(out_flows, &nflows, f);
 		}
 	}
 
@@ -1340,6 +1603,200 @@ void zte_pond_format_datapath_json(const struct zte_pond_ctx *ctx,
 			   (unsigned int)f->pbit_mask,
 			   f->multicast ? "true" : "false",
 			   f->aes_enable ? "true" : "false");
+	}
+	sb_puts(sb, "]}");
+}
+
+void zte_pond_format_mib_json(const struct zte_pond_ctx *ctx,
+			      struct zte_strbuf *sb)
+{
+	size_t i;
+	bool first;
+
+	sb_appendf(sb, "{\"mib_count\":%u,\"tconts\":[", (unsigned int)ctx->mib_count);
+	first = true;
+	for (i = 0; i < ctx->mib_count; i++) {
+		const struct zte_omci_me *e = &ctx->mibs[i];
+		if (!e->used || e->class_id != 262)
+			continue;
+		if (!first) sb_puts(sb, ",");
+		first = false;
+		sb_appendf(sb, "{\"eid\":%u,\"alloc_id\":%u}",
+			   (unsigned int)e->entity_id,
+			   (unsigned int)flow_be16(e->attrs[1].val));
+	}
+
+	sb_puts(sb, "],\"gem_ctps\":[");
+	first = true;
+	for (i = 0; i < ctx->mib_count; i++) {
+		const struct zte_omci_me *e = &ctx->mibs[i];
+		if (!e->used || e->class_id != 268)
+			continue;
+		if (!first) sb_puts(sb, ",");
+		first = false;
+		sb_appendf(sb, "{\"eid\":%u,\"gem_id\":%u,\"tcont_ptr\":%u,\"dir\":%u,\"enc_ring\":%u}",
+			   (unsigned int)e->entity_id,
+			   (unsigned int)flow_be16(e->attrs[1].val),
+			   (unsigned int)flow_be16(e->attrs[2].val),
+			   (unsigned int)e->attrs[3].val[0],
+			   (unsigned int)e->attrs[10].val[0]);
+	}
+
+	sb_puts(sb, "],\"gem_iwtps\":[");
+	first = true;
+	for (i = 0; i < ctx->mib_count; i++) {
+		const struct zte_omci_me *e = &ctx->mibs[i];
+		if (!e->used || e->class_id != 266)
+			continue;
+		if (!first) sb_puts(sb, ",");
+		first = false;
+		sb_appendf(sb, "{\"eid\":%u,\"ctp_ptr\":%u,\"iw_opt\":%u,\"sp_ptr\":%u}",
+			   (unsigned int)e->entity_id,
+			   (unsigned int)flow_be16(e->attrs[1].val),
+			   (unsigned int)e->attrs[2].val[0],
+			   (unsigned int)flow_be16(e->attrs[3].val));
+	}
+
+	sb_puts(sb, "],\"mc_iwtps\":[");
+	first = true;
+	for (i = 0; i < ctx->mib_count; i++) {
+		const struct zte_omci_me *e = &ctx->mibs[i];
+		if (!e->used || e->class_id != 281)
+			continue;
+		if (!first) sb_puts(sb, ",");
+		first = false;
+		sb_appendf(sb, "{\"eid\":%u,\"ctp_ptr\":%u}",
+			   (unsigned int)e->entity_id,
+			   (unsigned int)flow_be16(e->attrs[1].val));
+	}
+
+	sb_puts(sb, "],\"mappers\":[");
+	first = true;
+	for (i = 0; i < ctx->mib_count; i++) {
+		const struct zte_omci_me *e = &ctx->mibs[i];
+		uint8_t p;
+		if (!e->used || e->class_id != 130)
+			continue;
+		if (!first) sb_puts(sb, ",");
+		first = false;
+		sb_appendf(sb, "{\"eid\":%u,\"tp_type\":%u,\"tp_ptr\":%u,\"iwtp\":[",
+			   (unsigned int)e->entity_id,
+			   (unsigned int)e->attrs[13].val[0],
+			   (unsigned int)flow_be16(e->attrs[1].val));
+		for (p = 0; p < 8U; p++) {
+			if (p > 0U) sb_puts(sb, ",");
+			sb_appendf(sb, "%u", (unsigned int)flow_be16(e->attrs[2U + p].val));
+		}
+		sb_puts(sb, "]}");
+	}
+
+	sb_puts(sb, "],\"bridge_ports\":[");
+	first = true;
+	for (i = 0; i < ctx->mib_count; i++) {
+		const struct zte_omci_me *e = &ctx->mibs[i];
+		const struct zte_omci_me *vf;
+		if (!e->used || e->class_id != 47)
+			continue;
+		if (!first) sb_puts(sb, ",");
+		first = false;
+		sb_appendf(sb, "{\"eid\":%u,\"bridge_id\":%u,\"port_num\":%u,\"tp_type\":%u,\"tp_ptr\":%u",
+			   (unsigned int)e->entity_id,
+			   (unsigned int)flow_be16(e->attrs[1].val),
+			   (unsigned int)e->attrs[2].val[0],
+			   (unsigned int)e->attrs[3].val[0],
+			   (unsigned int)flow_be16(e->attrs[4].val));
+		vf = zte_omci_find_me_const(ctx, 84, e->entity_id);
+		if (vf) {
+			uint8_t nent = vf->attrs[3].val[0];
+			uint8_t vi;
+			if (nent > 12U) nent = 12U;
+			sb_appendf(sb, ",\"me84\":{\"fwd_op\":%u,\"vids\":[",
+				   (unsigned int)vf->attrs[2].val[0]);
+			for (vi = 0; vi < nent; vi++) {
+				if (vi > 0U) sb_puts(sb, ",");
+				sb_appendf(sb, "%u",
+					   (unsigned int)(flow_be16(&vf->attrs[1].val[vi * 2U]) & 0x0fffU));
+			}
+			sb_puts(sb, "]}");
+		}
+		sb_puts(sb, "}");
+	}
+
+	sb_puts(sb, "],\"evtocd\":[");
+	first = true;
+	for (i = 0; i < ctx->mib_count; i++) {
+		const struct zte_omci_me *e = &ctx->mibs[i];
+		const struct zte_omci_table *tbl;
+		size_t r;
+		if (!e->used || e->class_id != 171)
+			continue;
+		if (!first) sb_puts(sb, ",");
+		first = false;
+		sb_appendf(sb, "{\"eid\":%u,\"assoc_type\":%u,\"assoc_ptr\":%u,\"ds_mode\":%u,\"rules\":[",
+			   (unsigned int)e->entity_id,
+			   (unsigned int)e->attrs[1].val[0],
+			   (unsigned int)flow_be16(e->attrs[7].val),
+			   (unsigned int)e->attrs[8].val[0]);
+		tbl = zte_omci_get_table(ctx, e, 6);
+		if (tbl) {
+			for (r = 0; r < tbl->row_count; r++) {
+				const uint8_t *d = tbl->rows[r].data;
+				uint32_t w0, w1, w2, w3;
+				if (tbl->rows[r].data_len != 16U)
+					continue;
+				w0 = flow_be32(&d[0]);
+				w1 = flow_be32(&d[4]);
+				w2 = flow_be32(&d[8]);
+				w3 = flow_be32(&d[12]);
+				if (r > 0U) sb_puts(sb, ",");
+				sb_appendf(sb,
+					   "{\"raw\":\"%08x%08x%08x%08x\","
+					   "\"fo_p\":%u,\"fo_v\":%u,"
+					   "\"fi_p\":%u,\"fi_v\":%u,\"fi_et\":%u,"
+					   "\"rm\":%u,\"to_p\":%u,\"to_v\":%u,"
+					   "\"ti_p\":%u,\"ti_v\":%u}",
+					   (unsigned int)w0, (unsigned int)w1,
+					   (unsigned int)w2, (unsigned int)w3,
+					   (unsigned int)((w0 >> 28) & 0xfU),
+					   (unsigned int)((w0 >> 15) & 0x1fffU),
+					   (unsigned int)((w1 >> 28) & 0xfU),
+					   (unsigned int)((w1 >> 15) & 0x1fffU),
+					   (unsigned int)(w1 & 0xfU),
+					   (unsigned int)((w2 >> 30) & 0x3U),
+					   (unsigned int)((w2 >> 16) & 0xfU),
+					   (unsigned int)((w2 >> 3) & 0x1fffU),
+					   (unsigned int)((w3 >> 16) & 0xfU),
+					   (unsigned int)((w3 >> 3) & 0x1fffU));
+			}
+		}
+		sb_puts(sb, "]}");
+	}
+
+	sb_puts(sb, "],\"veips\":[");
+	first = true;
+	for (i = 0; i < ctx->mib_count; i++) {
+		const struct zte_omci_me *e = &ctx->mibs[i];
+		if (!e->used || e->class_id != 329)
+			continue;
+		if (!first) sb_puts(sb, ",");
+		first = false;
+		sb_appendf(sb, "{\"eid\":%u,\"admin\":%u}",
+			   (unsigned int)e->entity_id,
+			   (unsigned int)e->attrs[1].val[0]);
+	}
+
+	sb_puts(sb, "],\"enh_sec\":[");
+	first = true;
+	for (i = 0; i < ctx->mib_count; i++) {
+		const struct zte_omci_me *e = &ctx->mibs[i];
+		if (!e->used || e->class_id != 332)
+			continue;
+		if (!first) sb_puts(sb, ",");
+		first = false;
+		sb_appendf(sb, "{\"eid\":%u,\"algo\":%u,\"status\":%u}",
+			   (unsigned int)e->entity_id,
+			   (unsigned int)e->attrs[1].val[0],
+			   (unsigned int)e->attrs[12].val[0]);
 	}
 	sb_puts(sb, "]}");
 }
