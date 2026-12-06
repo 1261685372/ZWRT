@@ -121,26 +121,3 @@ define Device/zte_g7615
   SUPPORTED_DEVICES += zte,g7615 zte,g7615-cu zte,g7615-ct
 endef
 TARGET_DEVICES += zte_g7615
-
-# ZTE G7615AV5 - ZX279133 (vid=104), 512 MiB DDR3, 256 MiB SPI-NAND.
-# Vendor backup proves an RTL8226B-class 2.5G PHY at MDIO0 PHY1 and a
-# GN28L95 XG-PON BOSA, i.e. closer to F7005MV3 than to the SG350H design.
-# Upstream optical is a COMBO PON (XG-PON + GPON): vendor boot configures both
-# SerDes profiles then commits XG-PON. ZWRT defaults to xgpon via
-# zte-pon-tools (/etc/config/pon) and supports switching to gpon / 10gepon / epon.
-# This is an FTTR master: a second, downstream optical port lives inside the
-# ASIC as netdev "mini-olt" (PON1). ZWRT has no mini-OLT driver yet, so this
-# profile brings up the upstream ONU side only; do not claim FTTR parity.
-# Use the plain raw-kernel + shared-UBI flash scheme; the FIT is placed at
-# the OEM kernel1 start (0x1700000) so the chainloader reads a bare FIT.
-define Device/zte_g7615av5
-  $(Device/zte-xgpon-onu-nand-ubi)
-  DEVICE_VENDOR := ZTE
-  DEVICE_MODEL := G7615AV5
-  DEVICE_DTS := zx279133-zte-g7615av5
-  KERNEL_SIZE := 16384k
-  # Only the board-level compatible: a SoC-level "zte,zx279133" here would
-  # make this image acceptable on every other ZX279133 board.
-  SUPPORTED_DEVICES += zte,g7615av5
-endef
-TARGET_DEVICES += zte_g7615av5

@@ -2,7 +2,7 @@
 
 - **适用机型**：ZTE ZXHN G7615AV5（`vid=104`，FTTR 主网关）— **测试 / 未实机验证**
 - **Target Profile**：`zte_g7615av5`
-- **硬件规格**：`ZX279133`（`133s` 安全启动，双核 A53）、512 MiB DDR（含 32 MiB WOE 预留）、256 MiB SPI-NAND、上行 Combo PON（`GN28L95`，支持 XG-PON / GPON / 10G-EPON）+ 1× 2.5G (`RTL8226B`/8221B) + 3× 1G + MT7916 Wi-Fi 6（下行 FTTR mini-OLT 暂未适配）
+- **硬件规格**：`ZX279133`（`133s` 安全启动，双核 A53）、512 MiB DDR（含 32 MiB WOE 预留）、256 MiB SPI-NAND、上行 Combo PON（`GN28L95` @ I2C0，支持 XG-PON / GPON / 10G-EPON）+ `ZX279201A` 伴随桥 10GBASE-R `UNI57` 硬件卸载 1× 2.5G (`RTL8226B`) + 3× 1G + 双 USB + 16-bit 前面板移位 LED + 默认内置 `MT7916` Wi-Fi 6（`mtwifi` + 0-CPU WOE + `wlan` JFFS2 校准自动提取；下行 FTTR mini-OLT 暂未适配）
 - **引导特点**：**开启 SecBoot 的 `nand-ubi` 方案**（`16 MiB kernel @ 0x01700000` + `217 MiB ubi @ 0x02700000`，裸 FIT `config-1`），**首次刷机须先通过内存版完成备份与正式包升级，最后在重启进入 U-Boot 时修改并保存 `mtdparts` 与 `bootcmd`**
 
 ---

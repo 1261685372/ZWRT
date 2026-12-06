@@ -10,8 +10,12 @@
  *  - RAM:     512 MiB DDR3 (cmdline mem=512M)
  *  - Flash:   256 MiB SPI-NAND, boot strap 0x10e10170[1:0] == 3 (from the
  *             vendor bdinfo boot-mode property), 128 KiB eraseblock
- *  - 2.5G:    RTL8226B @ MDIO0 PHY1. dmesg: "r8226b_phy_probe",
- *             "xmac0 type rlt8226, xmac_phy_id[0] 1", "mdio_sel=0".
+ *  - 2.5G:    RTL8226B @ MDIO0 PHY1 (PHY_RST = GPIO16 / gpio1.0, active-low),
+ *             attached to XMAC3/SerDes3 on the ZX279201A companion switch
+ *             (reached over SSP0 in spi-cpha mode 1 with split 4B writes and
+ *             12 us inter-frame gap). SoC XMAC0/XPCS0/uni_serdes links to
+ *             companion XMAC2 over 10GBASE-R with hardware 0x0703 tagging
+ *             (UNI57, PPU D-19/D-20 full flowtable + L2BR hardware offload).
  *             This is NOT the SG350H GPY211C@MDIO1 PHY7 design.
  *  - 1G:      3x internal GE PHY 0xb/0xc/0xd @ MDIO0 -> SMAC1..3
  *             (vendor mdio0 "uni-phy" list, "init done lan port 1..4")
@@ -34,7 +38,13 @@
  *             invent a downstream port node that no driver can bind.
  *  - Optical calibration blobs on the board: GN28L95 (upstream), UX3326,
  *             GN25L95 and GN28L96. UX3326.ko is loaded by S99modules.
- *  - Wi-Fi:   MT7916 (two bands, wlan0/1 + wlan4/5 in vendor dmesg)
+ *  - Wi-Fi:   MT7916 DBDC Wi-Fi 6 (PCIe + 32 MiB woe-ddr @ 0x93000000,
+ *             192 KiB JFFS2 0x7916 caldata in "wlan", 0-CPU WOE + D-15..D-21
+ *             coexisting orthogonally with ZX279201 UNI57 offload).
+ *  - USB:     2x xHCI (&usb2 + &usb3).
+ *  - LEDs:    16-bit active-low serial shift register (data=gpio1.7,
+ *             clock=gpio1.10, latch=gpio1.11); all visible front-panel LEDs
+ *             hardware-verified.
  *
  * Known limitation: the FTTR downstream mini-OLT is not brought up by this
  * build tree (no open-source driver in ZWRT). The upstream PON, 2.5G and
@@ -56,8 +66,8 @@
 #include "zx279133-xgpon-onu.dtsi"
 
 / {
-	model = "ZTE G7615AV5";
-	compatible = "zte,g7615av5", "zte,zx279133";
+	model = "ZTE ZXHN G7615AV5";
+	compatible = "zte,g7615av5", "zte,zxhn-g7615av5", "zte,zx279133";
 
 	reserved-memory {
 		/*
@@ -88,13 +98,143 @@
 			debounce-interval = <60>;
 		};
 	};
+
+	/*
+	 * Front-panel 16-bit active-low serial shift-register LEDs
+	 * (OEM ex_led_action_temp(); bit map hardware-verified on G7615AV5).
+	 * OEM OE line shares gpio0.0 with button-reset, so it is left unbound.
+	 */
+	panel_leds: panel-leds {
+		compatible = "zte,zx279133-led-sr";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		data-gpios = <&gpio1 7 GPIO_ACTIVE_HIGH>;
+		clock-gpios = <&gpio1 10 GPIO_ACTIVE_HIGH>;
+		latch-gpios = <&gpio1 11 GPIO_ACTIVE_HIGH>;
+		num-leds = <16>;
+
+		led@0 {
+			reg = <0>;
+			label = "green:usb";
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+		};
+
+		led@1 {
+			reg = <1>;
+			label = "green:wps";
+		};
+
+		led@2 {
+			reg = <2>;
+			label = "green:wlan";
+			linux,default-trigger = "phy0tpt";
+		};
+
+		led@3 {
+			reg = <3>;
+			label = "green:lan4";
+		};
+
+		led@4 {
+			reg = <4>;
+			label = "green:phone";
+		};
+
+		led@5 {
+			reg = <5>;
+			label = "green:lan3";
+		};
+
+		led@8 {
+			reg = <8>;
+			label = "green:pon";
+		};
+
+		led@9 {
+			reg = <9>;
+			label = "red:los";
+		};
+
+		led@10 {
+			reg = <10>;
+			label = "green:net";
+		};
+
+		led@11 {
+			reg = <11>;
+			label = "green:fttr";
+		};
+
+		led@12 {
+			reg = <12>;
+			label = "green:lan1";
+		};
+
+		led@13 {
+			reg = <13>;
+			label = "green:lan2";
+		};
+	};
+
+	soc {
+		/*
+		 * Fallback hardware metadata for zte-pon-tools (vid=104 / 0x68).
+		 * Keep vendor-neutral so BOSA auto-detection remains authoritative.
+		 */
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_id = <0x68>;
+			board_info_name = "G7615AV5", "V2.0";
+			outerphy_desc_name = "", "phy_RTL8226", "";
+		};
+	};
+};
+
+/*
+ * OEM S45BSP_power_and_driver_cap (vid=104):
+ *  - 0x10e2006c = 0x228a2890: PON TX burst-enable (p2-2) pad drive/bias
+ *  - 0x10e2007c = 0x228924a2: GPIO/I2C pad drive/bias
+ */
+&pinctrl {
+	zte,pad-cfg = <0x6c 0x228a2890 0x7c 0x228924a2>;
+};
+
+/*
+ * Release p1-1 (gpio1.0 = GPIO16) for RTL8226B MDIO0 PHY reset; SSP0 reaches
+ * ZX279201A on CS0 over the remaining four lines (strict pinmux safe).
+ */
+&ssp0_pins {
+	pins = "p1-0", "p1-2", "p1-3", "p1-4";
+};
+
+&ssp0 {
+	status = "okay";
+
+	zx279201: ethernet-switch@0 {
+		compatible = "zte,zx279201";
+		reg = <0>;
+		spi-max-frequency = <500000>;
+		spi-cpha;
+		zte,split-write;
+		zte,frame-gap-us = <12>;
+		phy-handle = <&rtl8221b>;
+	};
 };
 
 &mdio0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mdio0_pins>;
 	status = "okay";
 
-	/* RTL8226B (RTL8221B-class C45 PHY) at MDIO0 PHY1.
-	 * Vendor dmesg: "xmac0 type rlt8226, xmac_phy_id[0] 1". */
+	/* G7615AV5 PHY_RST = GPIO16 = gpio1.0 (p1-1), active-low;
+	 * gpio0.8 is reserved for upstream PON I2C0 SDA. */
+	reset-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
+	reset-delay-us = <50000>;
+	reset-post-delay-us = <300000>;
+
+	/* RTL8226B (RTL8221B-class C45 PHY) at MDIO0 PHY1, owned by
+	 * zx279201 XMAC3/SerDes3 in 2500BASE-X rate-adapter mode. */
 	rtl8221b: ethernet-phy@1 {
 		compatible = "ethernet-phy-ieee802.3-c45";
 		reg = <0x1>;
@@ -107,9 +247,21 @@
 	status = "disabled";
 };
 
+/*
+ * 2.5G lan1 (RTL8226B @ MDIO0 PHY1) hangs off ZX279201A XMAC3/SerDes3;
+ * SoC XMAC0/XPCS0/uni_serdes runs 10GBASE-R with hardware 0x0703 tagging
+ * (UNI57, PPU D-19/D-20) to companion XMAC2. Do NOT set zte,woe-ext-desc-32b
+ * here so MT7916 uses 16B WOE (patch 428) cleanly alongside UNI57 (patch 431).
+ */
 &nppt {
 	label = "lan1";
-	phy-handle = <&rtl8221b>;
+	zte,companion-port;
+	phy-mode = "10gbase-r";
+
+	fixed-link {
+		speed = <10000>;
+		full-duplex;
+	};
 };
 
 &direct_ge_ports {
@@ -223,6 +375,10 @@
 };
 
 &pcie1 {
+	status = "okay";
+};
+
+&usb2 {
 	status = "okay";
 };
 

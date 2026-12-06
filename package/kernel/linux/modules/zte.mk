@@ -52,6 +52,22 @@ endef
 
 $(eval $(call KernelPackage,zte-zx279201))
 
+define KernelPackage/leds-zx279133-sr
+  SUBMENU:=$(LEDS_MENU)
+  TITLE:=ZTE ZX279133 front-panel shift-register LEDs
+  DEPENDS:=@TARGET_zte @GPIO_SUPPORT
+  KCONFIG:=CONFIG_LEDS_ZX279133_SR=m
+  FILES:=$(LINUX_DIR)/drivers/leds/leds-zx279133-sr.ko
+  AUTOLOAD:=$(call AutoLoad,45,leds-zx279133-sr,1)
+endef
+
+define KernelPackage/leds-zx279133-sr/description
+ GPIO-driven serial shift-register LED driver for ZTE ZX279133 boards
+ with multi-LED front panels driven over DATA/CLK/LATCH lines.
+endef
+
+$(eval $(call KernelPackage,leds-zx279133-sr))
+
 define KernelPackage/zte-fnoffload
   SUBMENU:=Network Devices
   TITLE:=ZTE ZX279133 NPPT flowtable hardware offload
