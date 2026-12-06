@@ -37,7 +37,7 @@ Wi-Fi-populated board device trees.
  # pci_root.c driver but don't support standard ECAM config access.
 --- /dev/null
 +++ b/drivers/pci/controller/dwc/pcie-zx279133.c
-@@ -0,0 +1,1281 @@
+@@ -0,0 +1,1282 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PCIe Root Complex and MSI controller driver for ZTE ZX279133 / ZX279132 SoCs
@@ -293,6 +293,7 @@ Wi-Fi-populated board device trees.
 +	{ 0x184, 0x00190287 },
 +	{ 0x188, 0x00190028 },
 +	{ 0x2e0, 0x60000d10 },
++	{ 0x2e4, 0x08330100 },
 +	{ 0x264, 0x183e0000 },
 +	{ 0x274, 0x0000d009 },
 +	{ 0x320, 0x07d55000 },
@@ -860,7 +861,7 @@ Wi-Fi-populated board device trees.
 +
 +	val = readl(pcie->phy_base + 0x000);
 +	writel(val | 0x00000707, pcie->phy_base + 0x000);
-+	msleep(100);
++	msleep(500);
 +
 +	/* Bounded poll for PHY ready bits clearing in CSR + 0x10cc */
 +	ret = readl_poll_timeout(pcie->csr_base + ZX_PCIE_CSR_PHY_STATUS,

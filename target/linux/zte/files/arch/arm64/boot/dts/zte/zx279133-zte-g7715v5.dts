@@ -383,6 +383,7 @@
 };
 
 &watchdog1 {
+	timeout-sec = <60>;
 	zte,restart-watchdog;
 	status = "okay";
 };

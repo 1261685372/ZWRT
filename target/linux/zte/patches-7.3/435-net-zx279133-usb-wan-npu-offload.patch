@@ -1211,7 +1211,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  }
  
  int zx279133_sg351_ports_bringup(struct zx279133_eth *eth)
-@@ -5482,6 +5591,36 @@
+@@ -5480,6 +5589,36 @@
  		return ret;
  
  	return zx279133_spa_indirect_write(eth, vport, 19, attr19 | BIT(18));
@@ -1248,7 +1248,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  }
  
  int zx279133_np_qca_woe_mode_sync_locked(struct zx279133_eth *eth, bool active)
-@@ -7719,6 +7858,67 @@
+@@ -7717,6 +7856,67 @@
  	return 0;
  }
  
@@ -1316,7 +1316,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
  {
  	const struct firmware *fw;
-@@ -7733,6 +7933,7 @@
+@@ -7731,6 +7931,7 @@
  	int ret;
  
  	WRITE_ONCE(eth->ppu_firmware_crc32, 0);
@@ -1324,7 +1324,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	WRITE_ONCE(eth->vid_key_active, false);
  	WRITE_ONCE(eth->ipv6_vid_key_active, false);
  	eth->ppu_version_valid = false;
-@@ -7882,6 +8083,9 @@
+@@ -7880,6 +8081,9 @@
  		if (ret)
  			goto out_gate;
  		ret = zx279133_ppu_wifi_d15_prepare(eth, fw);
@@ -1334,7 +1334,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  		if (ret)
  			goto out_gate;
  		if (eth->zx201_tagging) {
-@@ -8005,6 +8209,7 @@
+@@ -8003,6 +8207,7 @@
  
  static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
  {
@@ -1362,7 +1362,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  		valid_dma = eth->xsk_pool ||
  			    (dma >= ZX279133_IDM_RX_PAYLOAD_OFFSET &&
  			     IS_ALIGNED(dma - ZX279133_IDM_RX_PAYLOAD_OFFSET,
-@@ -1147,7 +1151,7 @@
+@@ -1183,7 +1187,7 @@
  			xsk_buff_set_size(xdp, len);
  			xsk_buff_dma_sync_for_cpu(xdp);
  			data = xdp->data;
@@ -1371,7 +1371,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  			    ((word1 >> 16) & 0x3fU) < ZX279133_WIFI_VPORT_BASE)
  				xdp_prog = rcu_dereference_bh(eth->xdp_prog);
  			if (xdp_prog) {
-@@ -1234,7 +1238,7 @@
+@@ -1270,7 +1274,7 @@
  		zx279133_idm_rx_prefetch_payload(page);
  		data = page_address(page) + ZX279133_IDM_RX_PAYLOAD_OFFSET;
  
@@ -1380,7 +1380,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  		    ((word1 >> 16) & 0x3fU) < ZX279133_WIFI_VPORT_BASE) {
  			struct bpf_prog *xdp_prog =
  				rcu_dereference_bh(eth->xdp_prog);
-@@ -1321,11 +1325,11 @@
+@@ -1357,11 +1361,11 @@
  				    (eth->woe_ext_desc_32b &&
  				     ((src_wifi >= 49U && src_wifi <= 54U) ||
  				      (src_wifi >= ZX279133_WIFI_VPORT_BASE &&
@@ -1394,7 +1394,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  			    zx279133_idm_rx_try_tun(eth, tun_ctx, secondary,
  						    queue, page, data, len,
  						    word1, desc, stats))
-@@ -1372,6 +1376,16 @@
+@@ -1408,6 +1412,16 @@
  				READ_ONCE(eth->wifi_woe_ppu_armed) ||
  				rcu_access_pointer(eth->woe_rx_client) != NULL);
  
@@ -1411,7 +1411,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  			if (static_branch_unlikely(&zte_wifi_offload_needed_key) ||
  			    woe_active) {
  				u32 meta0_wifi = le32_to_cpu(READ_ONCE(desc->metadata[0]));
-@@ -1464,8 +1478,21 @@
+@@ -1489,8 +1503,21 @@
  				goto release_desc;
  			}
  
@@ -1435,7 +1435,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  				if (eth->woe_ext_desc_32b) {
  					if (!zx279133_qca_woe_rx_copy(eth, napi,
  								      desc, skb))
-@@ -1598,7 +1625,8 @@
+@@ -1623,7 +1650,8 @@
  							       skb);
  			skb->protocol = eth_type_trans(skb, rx_ndev);
  			napi_gro_receive(napi, skb);
@@ -1445,7 +1445,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  		}
  		goto release_desc;
  
-@@ -2601,6 +2629,96 @@
+@@ -2626,6 +2654,96 @@
  }
  EXPORT_SYMBOL_GPL(zx279133_idm_omci_xmit_ppu);
  
@@ -1542,7 +1542,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  int zx279133_idm_wifi_xmit_ppu(struct zx279133_eth *eth, struct sk_buff *skb,
  			       u8 vport)
  {
-@@ -2647,7 +2765,12 @@
+@@ -2672,7 +2790,12 @@
  	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL);
  	desc->metadata[1] = cpu_to_le32(ZX279133_IDM_TX_META1_WIFI_UP |
  					((u32)(vport & 0x3fU) << 16));
