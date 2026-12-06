@@ -1150,7 +1150,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	struct ieee80211_key_conf *keys[WMI_MAX_KEY_INDEX + 1];
 --- /dev/null
 +++ b/drivers/net/wireless/ath/ath12k/woe.c
-@@ -0,0 +1,978 @@
+@@ -0,0 +1,981 @@
 +// SPDX-License-Identifier: BSD-3-Clause-Clear
 +/*
 + * ZTE ZX279133 Stock Direct WOE client (REO8 + TCL3/WBM4) for ath12k.
@@ -1254,7 +1254,8 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	spin_lock_bh(&ab->base_lock);
 +	peer = ath12k_peer_find(ab, arvif->vdev_id, addr);
 +	eligible = ab->woe && ab->woe->rx_prepared && ab->woe->rx_chunks && peer &&
-+		   peer->sta && !peer->mlo && peer->is_authorized && peer->woe_tid_group;
++		   peer->sta && !peer->mlo && peer->is_authorized &&
++		   peer->woe_pairwise_key && peer->woe_tid_group;
 +	spin_unlock_bh(&ab->base_lock);
 +	if (!eligible)
 +		return;
@@ -1524,7 +1525,8 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	if (!woe || !woe->tids_enabled)
 +		goto out;
 +	peer = ath12k_peer_find(ab, arvif->vdev_id, addr);
-+	if (!peer || peer->woe_tid_group || peer->mlo || (peer->sta && !peer->is_authorized))
++	if (!peer || peer->woe_tid_group || peer->mlo ||
++	    (peer->sta && (!peer->is_authorized || !peer->woe_pairwise_key)))
 +		goto out;
 +	if (ab->dp.peer_metadata_ver != ATH12K_PEER_METADATA_V1B ||
 +	    peer->vdev_id < 0 || peer->vdev_id > 15 ||
@@ -2067,7 +2069,8 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	struct ath12k_woe *woe = ab->woe;
 +
 +	if (woe && woe->queue_prepared)
-+		woe->ops->tx_stop(woe->lease, can_wait);
++		woe->ops->tx_stop(woe->lease, can_wait &&
++				  test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags));
 +}
 +
 +void ath12k_woe_pool_free(struct ath12k_base *ab)
@@ -2081,7 +2084,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +		u32 base = ring->hwreg_base[HAL_SRNG_REG_GRP_R0];
 +		u32 value = ath12k_hif_read32(ab, base + HAL_TCL1_RING_MISC_OFFSET(ab));
 +
-+		ath12k_woe_tx_stop(ab, true);
++		ath12k_woe_tx_stop(ab, false);
 +		ath12k_hif_irq_disable(ab);
 +		WARN_ON(test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags));
 +		ath12k_hif_write32(ab, base + HAL_TCL1_RING_MISC_OFFSET(ab),

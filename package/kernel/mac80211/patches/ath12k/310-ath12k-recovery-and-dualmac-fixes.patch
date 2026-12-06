@@ -584,6 +584,15 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		} else if (board_id & OTP_VALID_DUALMAC_BOARD_ID_MASK) {
  			dualmac = true;
  			ath12k_dbg(ab, ATH12K_DBG_BOOT,
+@@ -631,6 +641,8 @@
+ 	 */
+ 	if (is_suspend)
+ 		ath12k_mhi_set_state(ab_pci, ATH12K_MHI_POWER_OFF_KEEP_DEV);
++	else if (test_bit(ATH12K_FLAG_QMI_FAIL, &ab_pci->ab->dev_flags))
++		ath12k_mhi_set_state(ab_pci, ATH12K_MHI_FORCE_POWER_OFF);
+ 	else
+ 		ath12k_mhi_set_state(ab_pci, ATH12K_MHI_POWER_OFF);
+ 
 --- a/drivers/net/wireless/ath/ath12k/peer.h
 +++ b/drivers/net/wireless/ath/ath12k/peer.h
 @@ -38,7 +38,6 @@
