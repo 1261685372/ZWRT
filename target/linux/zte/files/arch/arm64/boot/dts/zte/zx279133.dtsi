@@ -399,6 +399,21 @@
 			status = "disabled";
 		};
 
+		usb_top: syscon@15000000 {
+			compatible = "zte,zx279133-usb-top", "syscon";
+			reg = <0x0 0x15000000 0x0 0x100>;
+		};
+
+		usb2_phy: syscon@15004000 {
+			compatible = "zte,zx279133-usb-phy", "syscon";
+			reg = <0x0 0x15004000 0x0 0x1000>;
+		};
+
+		usb3_phy: syscon@1500c000 {
+			compatible = "zte,zx279133-usb-phy", "syscon";
+			reg = <0x0 0x1500c000 0x0 0x1000>;
+		};
+
 		usb2: usb@15008000 {
 			compatible = "zte,zx279133-xhci";
 			reg = <0x0 0x15008000 0x0 0x4000>;
@@ -407,6 +422,10 @@
 				 <&topcrm ZX279133_TOPCRM_CLK_USB_PCLK>,
 				 <&topcrm ZX279133_TOPCRM_CLK_USB_CCI_ACLK>;
 			clock-names = "core", "reg", "cci";
+			resets = <&top_reset ZX279133_TOP_RESET_USB>;
+			zte,usb-top = <&usb_top>;
+			zte,usb-phy = <&usb2_phy>;
+			zte,usb-port = <0>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			dma-coherent;
@@ -426,6 +445,10 @@
 				 <&topcrm ZX279133_TOPCRM_CLK_USB_PCLK>,
 				 <&topcrm ZX279133_TOPCRM_CLK_USB_CCI_ACLK>;
 			clock-names = "core", "reg", "cci";
+			resets = <&top_reset ZX279133_TOP_RESET_USB>;
+			zte,usb-top = <&usb_top>;
+			zte,usb-phy = <&usb3_phy>;
+			zte,usb-port = <1>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			dma-coherent;
