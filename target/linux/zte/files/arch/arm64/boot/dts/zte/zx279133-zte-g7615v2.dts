@@ -48,18 +48,111 @@
  *                FPGA + UX3326 / TSO40421 / TSO40201 on I2C1 and internal switch
  *                PORT2MINIOLT) and VoIP POTS (tdm.ko / voip_codec.ko / dsp_dev.ko):
  *                no open-source drivers in ZWRT; omitted without placeholder bindings.
- *              * Front-panel LEDs / buttons: OEM encrypted kernel holds the
- *                vid=77 GPIO table; left undescribed to avoid colliding with
- *                pon_i2c (gpio0.7/0.8) or BOSA txp (gpio2.2) until probed on
- *                unlocked hardware.
+ *              * Front-panel LEDs: all 11 GPIO LEDs probed on real hardware
+ *                (power=gpio1.13, wps=gpio0.5, usb=gpio0.13, wlan=gpio1.6,
+ *                phone=gpio1.10, los=gpio1.11, pon=gpio1.12, lan1..4=gpio4.2..5,
+ *                all active-low). Note p2-0 = gpio1.13 is the power LED, so
+ *                &mdio1 (p2-0/p2-1) MUST stay disabled on G7615V2.
  */
 /dts-v1/;
 
+#include <dt-bindings/leds/common.h>
 #include "zx279133-xgpon-onu.dtsi"
 
 / {
 	model = "ZTE ZXHN G7615V2";
 	compatible = "zte,g7615v2", "zte,zxhn-g7615v2", "zte,zx279133";
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led_power: led-power {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led-pon {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "pon";
+			gpios = <&gpio1 12 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-los {
+			color = <LED_COLOR_ID_RED>;
+			function = "los";
+			gpios = <&gpio1 11 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-wlan {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WLAN;
+			gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "phy0tpt";
+			default-state = "off";
+		};
+
+		led-wps {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WPS;
+			gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-usb {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_USB;
+			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "usbport";
+			trigger-sources = <&usb2_port1>, <&usb3_port1>;
+			default-state = "off";
+		};
+
+		led-phone {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "phone";
+			gpios = <&gpio1 10 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan1 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan1";
+			gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan2 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan2";
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan3 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan3";
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan4 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan4";
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
 
 	reserved-memory {
 		/*
@@ -107,6 +200,9 @@
 };
 
 &mdio0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mdio0_pins>;
+
 	/*
 	 * Realtek RTL8226B / RTL8221B 2.5GbE PHY at MDIO0 C45 address 1
 	 * (rlt8226b.ko .data+0x0 = 0x1_00000000, plat_132.ko xmac_phy_id =
@@ -122,6 +218,11 @@
 	};
 };
 
+/*
+ * Keep MDIO1 disabled on G7615V2: p2-0 (mdio1) is wired to gpio1.13
+ * (front-panel power LED). Enabling mdio1 without pinmux leaves its internal
+ * MDI tied low and reads 0x0000, while muxing p2-0 to mdio1 breaks power LED.
+ */
 &mdio1 {
 	status = "disabled";
 };

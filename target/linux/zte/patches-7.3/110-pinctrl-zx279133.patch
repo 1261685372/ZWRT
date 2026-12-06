@@ -3,7 +3,7 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 ---
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/pinctrl/zte,zx279133-pinctrl.yaml
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,248 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -36,7 +36,7 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +
 +    properties:
 +      function:
-+        enum: [gpio, i2c0, i2c1, mdio0, pcie0, pcie1, pcie2, pon_ben, pwm, spifc, ssp0]
++        enum: [gpio, i2c0, i2c1, mdio0, mdio1, pcie0, pcie1, pcie2, pon_ben, pwm, spifc, ssp0]
 +
 +      pins:
 +        minItems: 1
@@ -176,6 +176,16 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +      - if:
 +          properties:
 +            function:
++              const: mdio1
++        then:
++          properties:
++            pins:
++              items:
++                enum: [p2-0, p2-1]
++
++      - if:
++          properties:
++            function:
 +              const: pcie0
 +        then:
 +          properties:
@@ -274,7 +284,7 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
  
 --- /dev/null
 +++ b/drivers/pinctrl/pinctrl-zx279133.c
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,493 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitops.h>
@@ -354,6 +364,7 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +
 +static const char * const zx279133_pon_ben_groups[] = { "p2-2" };
 +static const char * const zx279133_mdio0_groups[] = { "p2-10", "p2-11" };
++static const char * const zx279133_mdio1_groups[] = { "p2-0", "p2-1" };
 +static const char * const zx279133_pcie0_groups[] = { "p4-2", "p4-3" };
 +static const char * const zx279133_pcie1_groups[] = {
 +	"p4-4", "p4-5", "p4-6", "p4-7",
@@ -371,6 +382,7 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +	ZX279133_MUX_I2C1,
 +	ZX279133_MUX_PON_BEN,
 +	ZX279133_MUX_MDIO0,
++	ZX279133_MUX_MDIO1,
 +	ZX279133_MUX_PCIE0,
 +	ZX279133_MUX_PCIE1,
 +	ZX279133_MUX_PCIE2,
@@ -392,6 +404,8 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +			    ARRAY_SIZE(zx279133_pon_ben_groups)),
 +	PINCTRL_PINFUNCTION("mdio0", zx279133_mdio0_groups,
 +			    ARRAY_SIZE(zx279133_mdio0_groups)),
++	PINCTRL_PINFUNCTION("mdio1", zx279133_mdio1_groups,
++			    ARRAY_SIZE(zx279133_mdio1_groups)),
 +	PINCTRL_PINFUNCTION("pcie0", zx279133_pcie0_groups,
 +			    ARRAY_SIZE(zx279133_pcie0_groups)),
 +	PINCTRL_PINFUNCTION("pcie1", zx279133_pcie1_groups,
@@ -562,6 +576,10 @@ Subject: [PATCH] pinctrl: zte: add ZX279133 pin controller (spifc, pwm, i2c0, po
 +		return zx279133_set_pin_mux(pctldev, group, 0);
 +	case ZX279133_MUX_MDIO0:
 +		if (group != 35 && group != 36)
++			return -EINVAL;
++		return zx279133_set_pin_mux(pctldev, group, 0);
++	case ZX279133_MUX_MDIO1:
++		if (group != 25 && group != 26)
 +			return -EINVAL;
 +		return zx279133_set_pin_mux(pctldev, group, 0);
 +	case ZX279133_MUX_PCIE0:

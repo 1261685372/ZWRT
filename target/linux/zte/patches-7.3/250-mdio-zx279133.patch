@@ -100,7 +100,7 @@ Subject: [PATCH] net: mdio: add ZX279133 MDIO bus controller with OF PHY enumera
  obj-$(CONFIG_MDIO_IPQ8064)		+= mdio-ipq8064.o
 --- /dev/null
 +++ b/drivers/net/mdio/mdio-zx279133.c
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,289 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -217,13 +217,18 @@ Subject: [PATCH] net: mdio: add ZX279133 MDIO bus controller with OF PHY enumera
 +	if (addr < 0 || addr > 0x1f || devnum < 0 || devnum > 0x1f)
 +		return -EINVAL;
 +
-+	/* The factory C45 sequence retains bit 12 and other non-command bits. */
++	/*
++	 * The factory C45 sequence requires bit 12 set while preserving any
++	 * other non-command bits; set it explicitly so a C45-first bus after
++	 * hardware reset (before any C22 access) does not stall with bit 12=0.
++	 */
 +	*control = readl(priv->base + ZX279133_MDIO_CONTROL);
 +	*control &= ~(ZX279133_MDIO_CONTROL_REG |
 +		      ZX279133_MDIO_CONTROL_PHY |
 +		      ZX279133_MDIO_CONTROL_OP |
 +		      ZX279133_MDIO_CONTROL_START);
 +	*control |= ZX279133_MDIO_CONTROL_C45 |
++		    ZX279133_MDIO_CONTROL_FACTORY_BIT12 |
 +		    FIELD_PREP(ZX279133_MDIO_CONTROL_PHY, addr) |
 +		    FIELD_PREP(ZX279133_MDIO_CONTROL_REG, devnum);
 +

@@ -269,6 +269,11 @@
 				pins = "p2-10", "p2-11";
 			};
 
+			mdio1_pins: mdio1-pins {
+				function = "mdio1";
+				pins = "p2-0", "p2-1";
+			};
+
 			pcie0_pins: pcie0-pins {
 				function = "pcie0";
 				pins = "p4-2", "p4-3";
