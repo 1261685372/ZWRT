@@ -166,6 +166,8 @@ HT_BW=1
 VHT_BW=0
 TxPower=100
 WmmCapable=1
+WdsEnable=0
+WdsNum=0
 RED_Enable=1
 SKUenable=0
 EOF
@@ -188,6 +190,8 @@ HT_BW=1
 VHT_BW=2
 TxPower=100
 WmmCapable=1
+WdsEnable=0
+WdsNum=0
 APAifsn=3;7;1;1
 APCwmin=4;4;3;2
 APTxop=94;0;94;47

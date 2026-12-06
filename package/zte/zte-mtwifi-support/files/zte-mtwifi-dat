@@ -389,6 +389,8 @@ gen_band_dat() {
 		echo "HideSSID=${list_hide}"
 		echo "NoForwarding=${list_nofwd}"
 		echo "WmmCapable=${list_wmm}"
+		echo "WdsEnable=0"
+		echo "WdsNum=0"
 		echo "FtSupport=${list_ft}"
 		echo "RRMEnable=${list_rrm}"
 		echo "MbssMaxStaNum=${list_maxsta}"
@@ -596,6 +598,30 @@ cmd_apply() {
 
 		apply_band_vifs "2g"
 		apply_band_vifs "5g"
+
+		# Sync board-agnostic *:wlan LED via netdev trigger on vendor mt_wifi
+		# (where mac80211 phy0tpt trigger is absent).
+		local wlan_led="" wlan_if=""
+		for cand in /sys/class/leds/*:wlan; do
+			[ -e "$cand" ] && { wlan_led="$cand"; break; }
+		done
+		if [ -n "$wlan_led" ] && [ -w "$wlan_led/trigger" ]; then
+			for cand_if in ra0 rax0; do
+				[ -d "/sys/class/net/${cand_if}" ] &&
+					[ "$(cat "/sys/class/net/${cand_if}/operstate" 2>/dev/null)" != "down" ] &&
+					{ wlan_if="$cand_if"; break; }
+			done
+			if [ -n "$wlan_if" ]; then
+				echo netdev > "$wlan_led/trigger" 2>/dev/null || true
+				echo "$wlan_if" > "$wlan_led/device_name" 2>/dev/null || true
+				echo 1 > "$wlan_led/link" 2>/dev/null || true
+				echo 1 > "$wlan_led/tx" 2>/dev/null || true
+				echo 1 > "$wlan_led/rx" 2>/dev/null || true
+			else
+				echo none > "$wlan_led/trigger" 2>/dev/null || true
+				echo 0 > "$wlan_led/brightness" 2>/dev/null || true
+			fi
+		fi
 
 		if [ -r /lib/preinit/81_zte_mtwifi_caldata ]; then
 			boot_hook_add() { :; }

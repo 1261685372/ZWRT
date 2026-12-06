@@ -359,6 +359,46 @@ static void read_woe_debugfs(int *active, int *offloaded_stas)
 	fclose(fp);
 }
 
+static void fill_from_dat_fallback(const char *ifn, int is_5g,
+				   char *ssid, size_t ssid_sz,
+				   int *channel, int *freq_mhz)
+{
+	const char *dat_path = is_5g
+		? "/etc/wireless/mt7916/mt7916.dbdc.b1.dat"
+		: "/etc/wireless/mt7916/mt7916.dbdc.b0.dat";
+	const char *p = is_5g ? ifn + 3 : ifn + 2;
+	int idx = atoi(p);
+	char ssid_key[24];
+	FILE *fp;
+	char line[256];
+
+	if (idx < 0 || idx > 15)
+		idx = 0;
+	snprintf(ssid_key, sizeof(ssid_key), "SSID%d=", idx + 1);
+
+	fp = fopen(dat_path, "r");
+	if (!fp)
+		return;
+
+	while (fgets(line, sizeof(line), fp)) {
+		size_t n = strlen(line);
+		while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+			line[--n] = '\0';
+
+		if (ssid[0] == '\0' && strncmp(line, ssid_key, strlen(ssid_key)) == 0) {
+			snprintf(ssid, ssid_sz, "%s", line + strlen(ssid_key));
+		} else if (*channel == 0 && strncmp(line, "Channel=", 8) == 0) {
+			int ch = atoi(line + 8);
+			if (ch > 0) {
+				*channel = ch;
+				if (*freq_mhz == 0)
+					*freq_mhz = channel_to_freq(ch, is_5g);
+			}
+		}
+	}
+	fclose(fp);
+}
+
 int main(void)
 {
 	DIR *dir;
@@ -472,6 +512,10 @@ int main(void)
 			if (ioctl(sock, SIOCGIWTXPOW, &wrq) == 0)
 				txpower_dbm = wrq.u.txpower.value;
 		}
+
+		if (is_up && (ssid[0] == '\0' || channel == 0))
+			fill_from_dat_fallback(ifn, is_5g, ssid, sizeof(ssid),
+					       &channel, &freq_mhz);
 
 		if (i > 0)
 			putchar(',');

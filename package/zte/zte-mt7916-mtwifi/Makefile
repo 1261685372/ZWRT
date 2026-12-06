@@ -5,7 +5,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=zte-mt7916-mtwifi
 PKG_VERSION:=7.6.7.3
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 
 PKG_SOURCE:=mt79xx_20250408-705eb4.tar.xz
 PKG_SOURCE_URL:=https://raw.githubusercontent.com/hanwckf/immortalwrt-mt798x/refs/heads/openwrt-21.02/dl
@@ -76,7 +76,7 @@ MT7916_MAKE_FLAGS := \
 	CONFIG_WIFI_FW_BIN_LOAD=y \
 	CONFIG_DBDC_MODE=y \
 	CONFIG_MULTI_PROFILE_SUPPORT=y \
-	CONFIG_DEFAULT_5G_PROFILE=y \
+	CONFIG_DEFAULT_5G_PROFILE=n \
 	CONFIG_DOT11_N_SUPPORT=y \
 	CONFIG_DOT11_VHT_AC=y \
 	CONFIG_DOT11_HE_AX=y \

@@ -55,7 +55,10 @@ export function handler_load(path, cb)
 		chdir(prev_dir);
 		f.seek();
 		while (!f.error()) {
-			let data = trim(f.read("line"));
+			let line = f.read("line");
+			if (!line)
+				break;
+			let data = trim(line);
 			try {
 				data = json(data);
 			} catch (e) {

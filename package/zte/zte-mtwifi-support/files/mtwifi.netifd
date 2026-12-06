@@ -14,7 +14,7 @@ drv_mtwifi_init_device_config() {
 }
 
 drv_mtwifi_init_iface_config() {
-	config_add_string network ifname
+	config_add_string ifname
 	config_add_boolean disabled hidden isolate wmm ieee80211r ieee80211k multicast_to_unicast
 	config_add_int ieee80211w maxassoc
 }

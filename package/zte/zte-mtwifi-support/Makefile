@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-mtwifi-support
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=6
+PKG_RELEASE:=7
 
 PKG_MAINTAINER:=ZWRT Project <dev@zwrt.local>
 PKG_LICENSE:=GPL-2.0-only
